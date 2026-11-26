@@ -903,7 +903,7 @@ fn codex_fork_rollout_checkpoint_tracks_one_stream_keyed_by_filename() {
         .join(".git-ai")
         .join("internal")
         .join("metrics-db");
-    let metrics = rusqlite::Connection::open(metrics_path).unwrap();
+    let metrics = git_ai::sqlite::open_with_memory_limits(metrics_path).unwrap();
     let token_rows: i64 = metrics
         .query_row(
             "SELECT COUNT(*) FROM metrics WHERE event_kind = 5 AND event_json LIKE '%token_count%'",
