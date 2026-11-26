@@ -2578,17 +2578,7 @@ impl TestRepo {
         args: &[&str],
         envs: &[(&str, &str)],
     ) -> Result<String, String> {
-        let mut command = Command::new(real_git_executable());
-        command.arg("-C").arg(&self.path).args(args);
-        self.configure_command_env(&mut command);
-
-        if let Some(patch) = &self.config_patch
-            && let Ok(patch_json) = serde_json::to_string(patch)
-        {
-            command.env("GIT_AI_TEST_CONFIG_PATCH", patch_json);
-        }
-        command.env("GIT_AI_TEST_DB_PATH", self.test_db_path.to_str().unwrap());
-        command.env("GITAI_TEST_DB_PATH", self.test_db_path.to_str().unwrap());
+        let mut command = self.git_command_without_test_sync_for_test(args);
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -2608,6 +2598,22 @@ impl TestRepo {
         } else {
             Err(combined)
         }
+    }
+
+    /// Real Git with the test daemon's Trace2 socket, suitable for spawning
+    /// a command that stays in a hook while another checkpoint is admitted.
+    pub fn git_command_without_test_sync_for_test(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(real_git_executable());
+        command.arg("-C").arg(&self.path).args(args);
+        self.configure_command_env(&mut command);
+        if let Some(patch) = &self.config_patch
+            && let Ok(patch_json) = serde_json::to_string(patch)
+        {
+            command.env("GIT_AI_TEST_CONFIG_PATCH", patch_json);
+        }
+        command.env("GIT_AI_TEST_DB_PATH", self.test_db_path.to_str().unwrap());
+        command.env("GITAI_TEST_DB_PATH", self.test_db_path.to_str().unwrap());
+        command
     }
 
     /// Run a git command from a working directory (without using -C flag)
