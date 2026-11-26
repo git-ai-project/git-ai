@@ -5,7 +5,8 @@ use jsonc_parser::cst::CstRootNode;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 // Minimum version requirements
 pub const MIN_CURSOR_VERSION: (u32, u32) = (1, 7);
@@ -33,19 +34,50 @@ pub fn get_binary_version(binary: &str) -> Result<String, GitAiError> {
 
 /// Get version from an editor CLI command's --version output
 pub fn get_editor_version(cli: &EditorCliCommand) -> Result<String, GitAiError> {
-    let output = cli.command(&["--version"]).output().map_err(|e| {
-        GitAiError::Generic(format!("Failed to run {} --version: {}", cli.program, e))
+    get_editor_version_with_timeout(cli, Duration::from_secs(10))
+}
+
+fn get_editor_version_with_timeout(
+    cli: &EditorCliCommand,
+    timeout: Duration,
+) -> Result<String, GitAiError> {
+    let mut command = cli.command(&["--version"]);
+    command.stdin(Stdio::null());
+    let output = crate::process_timeout::run_prepared_command_with_timeout(
+        command,
+        timeout,
+        Duration::from_millis(20),
+    )
+    .map_err(|error| {
+        GitAiError::Generic(format!("Failed to run {} --version: {error}", cli.program))
     })?;
 
-    if !output.status.success() {
+    if output.timed_out {
+        return Err(GitAiError::Generic(
+            "editor version check timed out".to_string(),
+        ));
+    }
+
+    if !output.output_complete {
+        return Err(GitAiError::Generic(
+            "editor version output incomplete".to_string(),
+        ));
+    }
+
+    if let Some(error) = output.wait_error {
         return Err(GitAiError::Generic(format!(
-            "{} --version failed with status: {}",
+            "editor version check failed: {error}"
+        )));
+    }
+
+    if output.status != Some(0) {
+        return Err(GitAiError::Generic(format!(
+            "{} --version failed with status: {:?}",
             cli.program, output.status
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout.trim().to_string())
+    Ok(output.stdout)
 }
 
 /// Parse version string to extract major.minor version
@@ -614,26 +646,60 @@ pub fn is_vsc_editor_extension_installed(
     cli: &EditorCliCommand,
     id_or_vsix: &str,
 ) -> Result<bool, GitAiError> {
+    is_vsc_editor_extension_installed_with_timeout(cli, id_or_vsix, Duration::from_secs(10))
+}
+
+fn is_vsc_editor_extension_installed_with_timeout(
+    cli: &EditorCliCommand,
+    id_or_vsix: &str,
+    timeout: Duration,
+) -> Result<bool, GitAiError> {
     // NOTE: We try up to 3 times, because the editor CLI can be flaky (throws intermittent JS errors)
+    let deadline = Instant::now() + timeout;
     let mut last_error_message: Option<String> = None;
     for attempt in 1..=3 {
-        let cmd_result = cli.command(&["--list-extensions"]).output();
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(GitAiError::Generic(
+                "editor extension list timed out".to_string(),
+            ));
+        }
+        let mut command = cli.command(&["--list-extensions"]);
+        command.stdin(Stdio::null());
+        let cmd_result = crate::process_timeout::run_prepared_command_with_timeout(
+            command,
+            remaining,
+            Duration::from_millis(20),
+        );
 
         match cmd_result {
             Ok(output) => {
-                if !output.status.success() {
-                    last_error_message = Some(String::from_utf8_lossy(&output.stderr).to_string());
+                if output.timed_out {
+                    return Err(GitAiError::Generic(
+                        "editor extension list timed out".to_string(),
+                    ));
+                }
+                if !output.output_complete {
+                    return Err(GitAiError::Generic(
+                        "editor extension list output incomplete".to_string(),
+                    ));
+                }
+                if let Some(error) = output.wait_error {
+                    last_error_message = Some(error);
+                } else if output.status != Some(0) {
+                    last_error_message = Some(output.stderr);
                 } else {
-                    let stdout = String::from_utf8_lossy(&output.stdout);
-                    return Ok(stdout.contains(id_or_vsix));
+                    return Ok(output.stdout.contains(id_or_vsix));
                 }
             }
-            Err(e) => {
-                last_error_message = Some(e.to_string());
+            Err(error) => {
+                last_error_message = Some(error);
             }
         }
         if attempt < 3 {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(
+                Duration::from_millis(300).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
     }
     Err(GitAiError::Generic(last_error_message.unwrap_or_else(
@@ -1127,6 +1193,132 @@ mod tests {
             k.to_string_lossy() == "ELECTRON_RUN_AS_NODE"
                 && v.map(|v| v.to_string_lossy() == "1").unwrap_or(false)
         }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_version_times_out_a_hanging_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("hanging-editor");
+        fs::write(&binary, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = EditorCliCommand::from_path(binary.to_str().unwrap());
+
+        let started = Instant::now();
+        let error = get_editor_version_with_timeout(&cli, Duration::from_millis(100)).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_version_keeps_cli_js_argument_and_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("fake-editor");
+        let cli_js = dir.path().join("cli.js");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s:%s:%s\\n' \"$ELECTRON_RUN_AS_NODE\" \"$1\" \"$2\"\n",
+        )
+        .unwrap();
+        fs::write(&cli_js, "").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = EditorCliCommand::from_cli_js(&binary, &cli_js);
+
+        assert_eq!(
+            get_editor_version(&cli).unwrap(),
+            format!("1:{}:--version", cli_js.display())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_extension_list_times_out_a_hanging_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("hanging-editor");
+        fs::write(&binary, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = EditorCliCommand::from_path(binary.to_str().unwrap());
+
+        let started = Instant::now();
+        let error = is_vsc_editor_extension_installed_with_timeout(
+            &cli,
+            "git-ai.git-ai-vscode",
+            Duration::from_millis(100),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_extension_list_keeps_cli_js_argument_and_environment() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("fake-editor");
+        let cli_js = dir.path().join("cli.js");
+        fs::write(
+            &binary,
+            "#!/bin/sh\nprintf '%s:%s:%s\\n' \"$ELECTRON_RUN_AS_NODE\" \"$1\" \"$2\"\n",
+        )
+        .unwrap();
+        fs::write(&cli_js, "").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = EditorCliCommand::from_cli_js(&binary, &cli_js);
+
+        assert!(
+            is_vsc_editor_extension_installed(
+                &cli,
+                &format!("1:{}:--list-extensions", cli_js.display())
+            )
+            .unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_probes_reject_success_with_incomplete_descendant_output() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("editor-with-delayed-child");
+        fs::write(
+            &binary,
+            "#!/bin/sh\n(sleep 1; printf 'git-ai.git-ai-vscode\\n') &\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let cli = EditorCliCommand::from_path(binary.to_str().unwrap());
+
+        let started = Instant::now();
+        let version = get_editor_version(&cli).unwrap_err();
+        assert!(version.to_string().contains("incomplete"), "{version}");
+        let extension =
+            is_vsc_editor_extension_installed(&cli, "git-ai.git-ai-vscode").unwrap_err();
+        assert!(extension.to_string().contains("incomplete"), "{extension}");
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn editor_version_keeps_cmd_wrapper_for_batch_cli() {
+        let dir = TempDir::new().unwrap();
+        let binary = dir.path().join("fake-editor.cmd");
+        fs::write(&binary, "@echo off\r\necho 1.99.0\r\n").unwrap();
+        let cli = EditorCliCommand::from_path(binary.to_str().unwrap());
+
+        assert_eq!(get_editor_version(&cli).unwrap(), "1.99.0");
     }
 
     #[test]

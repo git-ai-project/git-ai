@@ -560,8 +560,10 @@ mod range_count_tests {
             }],
             metadata: Default::default(),
         };
-        let mut diff = DiffAiAcceptedStats::default();
-        diff.total_ai_accepted = 1;
+        let mut diff = DiffAiAcceptedStats {
+            total_ai_accepted: 1,
+            ..Default::default()
+        };
         diff.added_lines_by_file
             .insert("file.txt".to_string(), vec![1, 2]);
         diff.ai_lines_by_file

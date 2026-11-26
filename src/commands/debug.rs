@@ -1634,6 +1634,7 @@ mod tests {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
+            output_complete: false,
             diagnostics: vec!["output collection did not finish".to_string()],
             wait_error: None,
         })
