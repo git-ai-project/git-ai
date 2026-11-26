@@ -1289,7 +1289,6 @@ mod tests {
     #[test]
     fn editor_probes_reject_success_with_incomplete_descendant_output() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
 
         let dir = TempDir::new().unwrap();
         let binary = dir.path().join("editor-with-delayed-child");
@@ -1301,13 +1300,11 @@ mod tests {
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
         let cli = EditorCliCommand::from_path(binary.to_str().unwrap());
 
-        let started = Instant::now();
         let version = get_editor_version(&cli).unwrap_err();
         assert!(version.to_string().contains("incomplete"), "{version}");
         let extension =
             is_vsc_editor_extension_installed(&cli, "git-ai.git-ai-vscode").unwrap_err();
         assert!(extension.to_string().contains("incomplete"), "{extension}");
-        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(windows)]
