@@ -2132,10 +2132,42 @@ impl TestRepo {
     }
 
     pub(crate) fn wait_for_next_daemon_checkpoint_completion(&self, baseline_count: u64) -> u64 {
-        self.wait_for_daemon_total_completion_count(
-            baseline_count,
-            baseline_count.saturating_add(1),
-        )
+        let family_key = self.daemon_family_key();
+        let start = Instant::now();
+        let mut last_progress = start;
+        let mut last_observed_count = baseline_count;
+        loop {
+            let entries = self.daemon_completion_entries_for_family(&family_key);
+            let mut new_entries = entries.iter().skip(baseline_count as usize);
+            if let Some(error_entry) = new_entries.clone().find(|entry| entry.status == "error") {
+                panic!(
+                    "daemon completion log reported an error for family {}: {}",
+                    family_key,
+                    error_entry
+                        .error
+                        .as_deref()
+                        .unwrap_or("unknown completion error")
+                );
+            }
+            if new_entries.any(|entry| entry.kind == "checkpoint" && entry.status == "ok") {
+                return entries.len() as u64;
+            }
+            if entries.len() as u64 > last_observed_count {
+                last_progress = Instant::now();
+                last_observed_count = entries.len() as u64;
+            }
+            if start.elapsed() >= DAEMON_TEST_SYNC_TOTAL_TIMEOUT
+                || last_progress.elapsed() >= DAEMON_TEST_SYNC_IDLE_TIMEOUT
+            {
+                panic!(
+                    "daemon completion log for family {} did not observe a successful checkpoint after entry {} (observed {})",
+                    family_key,
+                    baseline_count,
+                    entries.len()
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn daemon_family_key_for_repo_path(&self, repo_path: &Path) -> String {
