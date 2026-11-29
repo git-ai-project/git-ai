@@ -298,6 +298,61 @@ fn test_status_gives_known_human_working_tree_evidence_precedence_over_unknown()
 }
 
 #[test]
+fn test_status_keeps_format_on_save_replacement_lines_known_human() {
+    let repo = TestRepo::new();
+    let original = r#""""In-memory priority queue with stable ordering for equal priorities.
+
+Lower priority values are served first. Items sharing a priority are served
+in insertion (FIFO) order.
+"""
+from __future__ import annotations
+
+class RetentionQueue:
+    """A min-priority queue with FIFO tie-breaking and item removal."""
+
+    def __init__(self) -> None:
+        # Heap entries are [priority, sequence, item, alive].
+        self._heap = []
+
+    @staticmethod
+    def _validate_priority(priority) -> None:
+        if not isinstance(priority, (int, float)):
+            raise TypeError(f"priority must be an int or float, got {type(priority).__name__}")
+"#;
+    write_file(&repo, "retention_queue.py", original);
+    repo.git_ai(&["checkpoint", "mock_ai", "retention_queue.py"])
+        .unwrap();
+    repo.stage_all_and_commit("AI-authored base").unwrap();
+
+    let formatted = r#""""In-memory priority queue with stable ordering for equal priorities."""
+from __future__ import annotations
+
+class RetentionQueue:
+    """A min-priority queue with FIFO tie-breaking and item removal."""
+
+    def __init__(self) -> None:
+        self._heap = []
+
+    @staticmethod
+    def _validate_priority(priority) -> None:
+        if not isinstance(priority, (int, float)):
+            raise TypeError(
+                f"priority must be an int or float, got {type(priority).__name__}"
+            )
+"#;
+    write_file(&repo, "retention_queue.py", formatted);
+    repo.git_ai(&["checkpoint", "mock_known_human", "retention_queue.py"])
+        .unwrap();
+
+    let status = status_json(&repo);
+    assert_eq!(status.stats.git_diff_added_lines, 4);
+    assert_eq!(status.stats.git_diff_deleted_lines, 7);
+    assert_eq!(status.stats.human_additions, 4);
+    assert_eq!(status.stats.unknown_additions, 0);
+    assert_eq!(status.stats.ai_additions, 0);
+}
+
+#[test]
 fn test_status_marks_known_human_working_tree_deletion_as_human() {
     let repo = TestRepo::new();
     write_file(&repo, "human-delete.txt", "keep\ndelete manually\n");
