@@ -554,14 +554,17 @@ fn macos_cleanup_wrapper_runs_cleanup_and_reports_each_half() {
         std::fs::set_permissions(path, permissions).unwrap();
     }
 
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
-    std::fs::copy(
-        manifest.join("mdm/macos/cleanup-endpoint.sh"),
-        dir.join("cleanup-endpoint.sh"),
-    )
-    .unwrap();
+    // Exercise the non-root branch against a disposable admin directory even
+    // when the test host has managed Numbat installed (or runs as root).
+    let source = macos_cleanup_script()
+        .replace("$(id -u)", "${FAKE_UID:-$(id -u)}")
+        .replace(
+            "NUMBAT_ADMIN_DIR=\"/Library/Application Support/TrackAI/Endpoint\"",
+            &format!("NUMBAT_ADMIN_DIR=\"{}\"", dir.join("endpoint").display()),
+        );
+    std::fs::write(dir.join("cleanup-endpoint.sh"), source).unwrap();
     // Fake git-ai: records its arguments and exits as directed.
     write_executable(
         &dir.join("git-ai"),
@@ -580,6 +583,7 @@ fn macos_cleanup_wrapper_runs_cleanup_and_reports_each_half() {
             .arg("--bin")
             .arg(dir.join("git-ai"))
             .env("HOME", dir)
+            .env("FAKE_UID", "501")
             .env("FAKE_LOG", dir.join("calls.log"))
             .env("FAKE_GIT_AI_EXIT", cleanup_exit.to_string())
             .output()
@@ -587,10 +591,16 @@ fn macos_cleanup_wrapper_runs_cleanup_and_reports_each_half() {
         assert_eq!(
             output.status.code(),
             Some(expected),
-            "uninstall={uninstall_exit} cleanup={cleanup_exit}"
+            "uninstall={uninstall_exit} cleanup={cleanup_exit}; stderr={}",
+            String::from_utf8_lossy(&output.stderr)
         );
         // Cleanup always runs, even when uninstall fails.
-        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap();
+        let calls = std::fs::read_to_string(dir.join("calls.log")).unwrap_or_else(|error| {
+            panic!(
+                "fake git-ai was not called: {error}; stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            )
+        });
         assert!(
             calls.contains("fleet cleanup --apply"),
             "cleanup must run despite uninstall failure: {calls}"
@@ -602,6 +612,95 @@ fn macos_cleanup_wrapper_runs_cleanup_and_reports_each_half() {
             "non-root cleanup must disclose that the package receipt remains"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn task17_macos_offboarding_dry_run_and_daemon_status_refusal_retain_security() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("user-home");
+    let security = home.join(".git-ai/internal/security");
+    fs::create_dir_all(&security).unwrap();
+    fs::write(security.join("retained"), "sentinel").unwrap();
+    let admin = root.join("endpoint");
+    fs::create_dir_all(admin.join("bin")).unwrap();
+    let script = root.join("cleanup-endpoint.sh");
+    let fake_id = root.join("id");
+    let fake_dscl = root.join("dscl");
+    let fake_sudo = root.join("sudo");
+    let binary = root.join("git-ai");
+    let numbat = admin.join("bin/numbat");
+    for (path, contents) in [
+        (&fake_id, "#!/bin/sh\n[ \"$1\" = -u ] && echo 0\nexit 0\n".to_string()),
+        (&fake_dscl, format!("#!/bin/sh\necho 'NFSHomeDirectory: {}'\n", home.display())),
+        (&fake_sudo, "#!/bin/sh\nshift 3\nexec \"$@\"\n".to_string()),
+        (&binary, "#!/bin/sh\ncase \"$*\" in\n  'bg status --repo /') printf '%s\\n' \"$FAKE_STATUS\";;\n  'fleet cleanup --dry-run') echo 'fleet dry run';;\nesac\n".to_string()),
+        (&numbat, "#!/bin/sh\nexit 0\n".to_string()),
+    ] {
+        fs::write(path, contents).unwrap();
+        let mut mode = fs::metadata(path).unwrap().permissions();
+        mode.set_mode(0o755);
+        fs::set_permissions(path, mode).unwrap();
+    }
+    let source = macos_cleanup_script()
+        .replace("id -u", &format!("\"{}\" -u", fake_id.display()))
+        .replace("/usr/bin/id", &format!("\"{}\"", fake_id.display()))
+        .replace("/usr/bin/dscl", &format!("\"{}\"", fake_dscl.display()))
+        .replace("/usr/bin/sudo", &format!("\"{}\"", fake_sudo.display()))
+        .replace(
+            "/Library/Application Support/TrackAI/Endpoint",
+            &admin.to_string_lossy(),
+        );
+    fs::write(&script, source).unwrap();
+
+    let invoke = |mode: &str, status: &str| {
+        std::process::Command::new("sh")
+            .arg(&script)
+            .args([mode, "--user", "testuser", "--bin"])
+            .arg(&binary)
+            .env("FAKE_STATUS", status)
+            .output()
+            .unwrap()
+    };
+    let dry_run = invoke("--dry-run", "");
+    assert!(
+        dry_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&dry_run.stdout).contains("fleet dry run"));
+    assert!(security.join("retained").exists());
+
+    for status in ["{}", "{\"daemon_running\": true}"] {
+        let apply = invoke("--apply", status);
+        assert!(
+            !apply.status.success(),
+            "status {status} must block removal"
+        );
+        let stderr = String::from_utf8_lossy(&apply.stderr);
+        assert!(
+            stderr.contains("daemon still running"),
+            "status {status} must fail at the shutdown gate, not an earlier check: {stderr}"
+        );
+        assert!(security.join("retained").exists());
+        assert!(numbat.exists());
+    }
+
+    // The same fixture must pass the shutdown gate when status is false.
+    // With no agents.tsv, the next guard refuses managed hook removal.
+    let stopped = invoke("--apply", "{\"daemon_running\": false}");
+    assert!(!stopped.status.success());
+    let stderr = String::from_utf8_lossy(&stopped.stderr);
+    assert!(
+        stderr.contains("managed agent map missing"),
+        "status=false must reach the managed-agent guard: {stderr}"
+    );
+    assert!(!stderr.contains("daemon still running"), "{stderr}");
+    assert!(security.join("retained").exists());
+    assert!(numbat.exists());
 }
 
 /// Exercise the root-only receipt path without privileges by rewriting only

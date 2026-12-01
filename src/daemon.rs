@@ -46,11 +46,11 @@ use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(any(target_os = "macos", windows))]
 use std::sync::{OnceLock, Weak};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio::time::Duration;
 
@@ -65,6 +65,7 @@ pub mod domain;
 pub mod family_actor;
 pub mod git_backend;
 pub mod global_actor;
+pub mod health;
 pub mod reducer;
 pub mod ref_cursor;
 pub mod rewrite_metrics;
@@ -89,6 +90,12 @@ const TRACE_ROOT_STARTED_AT_NS_FIELD: &str = "git_ai_root_started_at_ns";
 const TRACE_ROOT_WORKTREE_FIELD: &str = "git_ai_root_worktree";
 pub(crate) const TRACE_ROOT_REFLOG_START_OFFSETS_FIELD: &str = "git_ai_root_reflog_start_offsets";
 const TRACE_CONNECTION_CLOSED_EVENT: &str = "git_ai_connection_closed";
+// Synthetic frame written by the socket-health loop; recognized at parse time
+// on the reader thread and never enqueued, so it proves the drain path
+// (accept → reader spawn → read → parse) without perturbing ingest ordering
+// or restarting a daemon that is merely busy with legitimate side effects.
+const TRACE_DRAIN_PROBE_EVENT: &str = "git_ai_drain_probe";
+const TRACE_DRAIN_PROBE_ID_FIELD: &str = "git_ai_probe_id";
 const DAEMON_CONTROL_CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
 const DAEMON_CONTROL_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_CONTROL_RECEIVE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -97,6 +104,32 @@ const DAEMON_SOCKET_PROBE_TIMEOUT: Duration = Duration::from_millis(100);
 const CHECKPOINT_INGRESS_REQUEST_LIMIT: usize = 1_024;
 const CHECKPOINT_INGRESS_BYTE_LIMIT: usize = 64 * 1024 * 1024;
 const CHECKPOINT_FAMILY_DRAIN_CONCURRENCY: usize = 2;
+/// Global bound on concurrently executing command side-effect passes. They
+/// do blocking git work directly on the daemon runtime's 4 worker threads,
+/// and with drains running on detached tasks an unbounded number of
+/// simultaneously grinding families could otherwise occupy every worker and
+/// starve the runtime (#2252). Checkpoint side effects keep their own
+/// semaphore: they run on the blocking pool and must not be starved by
+/// long command passes.
+const COMMAND_SIDE_EFFECT_CONCURRENCY: usize = 2;
+/// How long an accepted checkpoint may wait on the trace-ingest watermark
+/// before the delay is logged, and the cadence of repeat logs while it keeps
+/// waiting. Healthy admission takes milliseconds; a wait this long means
+/// trace ingestion is stalled and must be visible in the logs (#2252).
+/// How long a completed sequencer entry (or a sync/await request) waits for an
+/// older, still-open mutating trace root of its family before that root's
+/// process is examined: long enough for a git process that just changed refs
+/// to get its `exit`/`atexit` frames to the reader. Overridable via
+/// `GIT_AI_DAEMON_CAUSAL_GRACE_MS`.
+const FAMILY_CAUSAL_GRACE: Duration = Duration::from_secs(1);
+/// Multiple of the grace after which a fence is released although the root is
+/// finishing (its final frames never got processed) or its process is gone or
+/// unknown (frames lost, or a socket fd leaked to a hook's background child).
+const FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER: u32 = 30;
+/// Multiple of the grace for which a root that has already changed refs (its
+/// worktree HEAD reflog grew since it started) may hold the fence while it is
+/// still running, e.g. through a post-write hook.
+const FAMILY_WRITTEN_ROOT_FENCE_CAP_MULTIPLIER: u32 = 600;
 // Trace2 frames are written synchronously by Git to the daemon's Unix socket.
 // With small kernel socket buffers (macOS defaults to ~8 KiB), a bursty trace2
 // stream can fill the buffer and block the raw `git` process in `write()` until
@@ -107,8 +140,6 @@ const CHECKPOINT_FAMILY_DRAIN_CONCURRENCY: usize = 2;
 #[cfg(not(windows))]
 const TRACE_SOCKET_RECV_BUFFER_BYTES: usize = 512 * 1024;
 const TRACE_INGEST_QUEUE_CAPACITY: usize = 16_384;
-#[cfg(not(windows))]
-const TRACE_CONNECTION_BOOTSTRAP_READ_TIMEOUT: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const WINDOWS_TRACE_PIPE_WORKERS: usize = 16;
 #[cfg(windows)]
@@ -215,6 +246,13 @@ impl CheckpointIngressQuota {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         (state.requests, state.bytes)
+    }
+
+    fn try_outstanding(&self) -> Option<(usize, usize)> {
+        self.state
+            .try_lock()
+            .ok()
+            .map(|state| (state.requests, state.bytes))
     }
 }
 
@@ -473,6 +511,40 @@ fn is_trace_payload(payload: &Value) -> bool {
 
 fn trace_root_sid(sid: &str) -> &str {
     sid.split('/').next().unwrap_or(sid)
+}
+
+/// Git encodes its pid in the trace2 session id
+/// (`<timestamp>-H<host hash>-P<hex pid>`); child sids append `/<child sid>`.
+fn trace_sid_pid(sid: &str) -> Option<u32> {
+    let root = trace_root_sid(sid);
+    let pid_hex = &root[root.rfind("-P")? + 2..];
+    u32::from_str_radix(pid_hex, 16).ok()
+}
+
+/// HEAD-moving commands can be checked against the worktree HEAD reflog.
+fn moves_head_command(command: &str) -> bool {
+    matches!(
+        command,
+        "am" | "checkout"
+            | "cherry-pick"
+            | "commit"
+            | "merge"
+            | "pull"
+            | "rebase"
+            | "reset"
+            | "revert"
+            | "stash"
+            | "switch"
+    )
+}
+
+/// Sleeps until `deadline`, or forever when there is no timer to wait for
+/// (for `select!` arms that only sometimes have a deadline).
+pub(crate) async fn sleep_until_or_pending(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 fn is_terminal_root_trace_event(event: &str, sid: &str, root: &str) -> bool {
@@ -1050,6 +1122,12 @@ fn apply_checkpoint_side_effect(mut request: CheckpointRequest) -> Result<(), Gi
 
     if request.files.is_empty() {
         return Ok(());
+    }
+
+    if request.checkpoint_kind.is_ai()
+        && let Some(agent_id) = request.agent_id.as_mut()
+    {
+        crate::streams::model_extraction::enrich_copilot_agent_model(agent_id, &request.metadata);
     }
 
     let repo_work_dir = &request.files[0].repo_work_dir;
@@ -2617,7 +2695,7 @@ fn prune_stale_daemon_logs(log_dir: &Path) {
             Some(s) => s,
             None => continue,
         };
-        let _pid: u32 = match stem.parse() {
+        let pid: u32 = match stem.parse() {
             Ok(p) => p,
             Err(_) => continue,
         };
@@ -2630,20 +2708,64 @@ fn prune_stale_daemon_logs(log_dir: &Path) {
         if !dominated {
             continue;
         }
-        #[cfg(unix)]
-        {
-            if process_alive(_pid) {
-                continue;
-            }
+        if process_alive(pid) {
+            continue;
         }
         let _ = fs::remove_file(&path);
     }
 }
 
+/// Whether `pid` is a running process. Exited-but-unreaped (zombie) processes
+/// count as gone: they have finished writing. Processes we may not signal
+/// (another user's) count as alive.
 #[cfg(unix)]
 fn process_alive(pid: u32) -> bool {
     // kill(pid, 0) checks existence without sending a signal.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    let exists = unsafe { libc::kill(pid as libc::pid_t, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && !process_is_zombie(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn process_is_zombie(pid: u32) -> bool {
+    // `/proc/<pid>/stat`: "<pid> (<comm>) <state> ..."; comm may contain
+    // spaces and parentheses, so read the state after the last ')'.
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let after_comm = &stat[stat.rfind(')')? + 1..];
+            after_comm
+                .split_whitespace()
+                .next()
+                .map(|state| state == "Z")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn process_is_zombie(_pid: u32) -> bool {
+    false
+}
+
+#[cfg(windows)]
+fn process_alive(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_ACCESS_DENIED, GetLastError, STILL_ACTIVE,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code = 0u32;
+        let queried = GetExitCodeProcess(handle, &mut exit_code) != 0;
+        CloseHandle(handle);
+        queried && exit_code == STILL_ACTIVE as u32
+    }
 }
 
 fn read_json_line<R: BufRead>(reader: &mut R) -> Result<Option<String>, GitAiError> {
@@ -2661,14 +2783,16 @@ fn read_checkpoint_body<R: BufRead>(
 ) -> Result<Vec<u8>, GitAiError> {
     let mut body = vec![0; body_bytes];
     reader.read_exact(&mut body).map_err(|error| {
-        GitAiError::Generic(format!(
-            "failed receiving {body_bytes}-byte checkpoint body: {error}"
+        GitAiError::IoError(io::Error::new(
+            error.kind(),
+            format!("failed receiving {body_bytes}-byte checkpoint body: {error}"),
         ))
     })?;
     let mut delimiter = [0u8; 1];
     reader.read_exact(&mut delimiter).map_err(|error| {
-        GitAiError::Generic(format!(
-            "failed receiving checkpoint body delimiter: {error}"
+        GitAiError::IoError(io::Error::new(
+            error.kind(),
+            format!("failed receiving checkpoint body delimiter: {error}"),
         ))
     })?;
     if delimiter != [b'\n'] {
@@ -2683,6 +2807,14 @@ fn read_checkpoint_body<R: BufRead>(
 enum FamilySequencerEntry {
     PendingRoot,
     ReadyCommand(Box<crate::daemon::domain::NormalizedCommand>),
+    /// A command already applied to family state (it did not participate in
+    /// the sequencer, e.g. `git am`) whose side-effect pass is still pending.
+    /// Sequencing the pass keeps it ordered with, and serialized against,
+    /// the family's other passes (#2252).
+    AppliedSideEffects {
+        applied: Box<crate::daemon::domain::AppliedCommand>,
+        commit_file_timestamp_snapshots: CommitFileTimestampSnapshotHandles,
+    },
     Checkpoint {
         request: Box<CheckpointRequest>,
         receipt_seq: u64,
@@ -2697,10 +2829,127 @@ struct FamilySequencerOrder {
     ordinal: u64,
 }
 
+/// A sequenced entry plus the daemon-side moment it became ready. The causal
+/// fence measures its wait from `enqueued_at`, never from git's own
+/// timestamps in the order key.
+#[derive(Debug)]
+struct FamilySequencerSlot {
+    enqueued_at: Instant,
+    entry: FamilySequencerEntry,
+}
+
 #[derive(Debug, Default)]
 struct FamilySequencerState {
     next_ordinal: u64,
-    entries: BTreeMap<FamilySequencerOrder, FamilySequencerEntry>,
+    entries: BTreeMap<FamilySequencerOrder, FamilySequencerSlot>,
+}
+
+/// One open root's standing against the causal fence for some waiting work
+/// (see `classify_root_fence`).
+enum RootFence {
+    /// Still holds; its time bound next changes the answer after this long.
+    Held(Duration),
+    /// Held past its bound, or judged not causally prior by the fallback
+    /// heuristics: release it, and say so once.
+    Release(&'static str),
+    /// Fences nothing: it has not changed refs.
+    Open,
+}
+
+/// What the causal fence needs to know about one open root. Gathered under
+/// the ingress lock (cheap map reads and clones); the filesystem and process
+/// observations run after the lock is dropped, so a slow worktree or a
+/// liveness syscall never stalls trace ingestion.
+#[derive(Clone)]
+struct RootFenceProbe {
+    root_sid: String,
+    waited: Duration,
+    /// Its atexit is queued (or its socket closed): the worker will clear it.
+    finishing: bool,
+    /// Worktree HEAD reflog start offsets and worktree, for commands that move
+    /// HEAD; `None` when that reflog cannot reveal the root's writes.
+    head_reflog: Option<(HashMap<String, u64>, Option<PathBuf>)>,
+    /// The root's start on git's clock, which a reflog modified later reveals
+    /// as written even when its length was recorded late.
+    started_at_ns: Option<u128>,
+    pid: Option<u32>,
+    wrote_refs: Option<bool>,
+    alive: Option<bool>,
+}
+
+impl RootFenceProbe {
+    /// Performs the observations the classification needs: the reflog stat
+    /// when there is one to consult, else a liveness probe once the grace has
+    /// passed. Runs without any daemon lock held.
+    fn observe(&mut self, grace: Duration) {
+        if self.finishing {
+            return;
+        }
+        self.observe_reflog();
+        if self.wrote_refs.is_none() && self.waited >= grace {
+            self.alive = self.pid.map(process_alive);
+        }
+    }
+
+    /// Performs every observation at once, for a status peek that judges the
+    /// root against several waits without touching the file system or the
+    /// process table again. Runs without any daemon lock held.
+    fn observe_all(&mut self) {
+        if self.finishing {
+            return;
+        }
+        self.observe_reflog();
+        if self.wrote_refs.is_none() {
+            self.alive = self.pid.map(process_alive);
+        }
+    }
+
+    /// Whether the root has written its worktree HEAD reflog since it started.
+    fn observe_reflog(&mut self) {
+        self.wrote_refs = self.head_reflog.as_ref().and_then(|(offsets, worktree)| {
+            crate::daemon::ref_cursor::worktree_head_reflog_grew_since(
+                offsets,
+                worktree.as_deref(),
+                self.started_at_ns,
+            )
+        });
+    }
+}
+
+/// A fence release to log once the ingress lock is dropped.
+struct FenceRelease {
+    reason: &'static str,
+    context: &'static str,
+    root_age_ms: Option<u64>,
+    waited_ms: u64,
+}
+
+impl FenceRelease {
+    fn log(&self) {
+        tracing::warn!(
+            component = "daemon",
+            phase = "checkpoint_processing",
+            reason = self.reason,
+            context = self.context,
+            root_age_ms = self.root_age_ms,
+            waited_ms = self.waited_ms,
+            "proceeding past an open mutating trace root"
+        );
+    }
+}
+
+/// What a drain would do with a family's sequencer front right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FamilyFrontDisposition {
+    /// Nothing to pop, or checkpoint admission is in progress: the event that
+    /// appends or admits an entry schedules its own drain.
+    Idle,
+    Ready,
+    /// Fenced behind an older open root; look again after `retry_in` or when
+    /// a root clears or is released (`trace_root_fence_notify`).
+    Fenced {
+        retry_in: Duration,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -2716,6 +2965,30 @@ type CommitFileTimestampSnapshotHandles = HashMap<String, CommitFileTimestampSna
 const COMMIT_FILE_TIMESTAMP_SNAPSHOT_WAIT: Duration = Duration::from_millis(500);
 const SESSION_EVENT_RECOVERY_PREFLIGHT_WAIT: Duration = Duration::from_secs(2);
 const SESSION_EVENT_RECOVERY_PREFLIGHT_POLL: Duration = Duration::from_millis(100);
+
+/// RAII registration of an in-flight family side-effect pass; see
+/// [`ActorDaemonCoordinator::begin_family_effect_guarded`].
+struct FamilyEffectGuard<'a> {
+    coordinator: &'a ActorDaemonCoordinator,
+    family: String,
+}
+
+impl Drop for FamilyEffectGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.coordinator.end_family_effect(&self.family);
+    }
+}
+
+/// Extracts a printable message from a `catch_unwind` panic payload.
+fn panic_payload_message(panic_payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = panic_payload.downcast_ref::<String>() {
+        message.clone()
+    } else if let Some(message) = panic_payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else {
+        "unknown panic".to_string()
+    }
+}
 
 fn run_blocking_side_effect<T>(operation: impl FnOnce() -> T) -> T {
     if tokio::runtime::Handle::try_current()
@@ -2769,6 +3042,13 @@ struct TraceIngressState {
     root_open_connections: HashMap<String, usize>,
     unidentified_open_connections: usize,
     root_close_markers_enqueued: HashSet<String>,
+    /// Mutating roots whose `atexit` the reader has already consumed: the git
+    /// process is done and its final frame is queued for the ingest worker,
+    /// which clears the root (and lifts its fence) when it reaches it. Socket
+    /// EOF must not clear such a root first, and needs no close marker for it.
+    root_finishing: HashSet<String>,
+    /// Roots whose fence release has been logged and counted already.
+    root_fence_release_logged: HashSet<String>,
 }
 
 #[doc(hidden)]
@@ -2791,13 +3071,29 @@ pub struct ActorDaemonCoordinator {
     pending_ai_edits_by_family: Mutex<HashMap<String, HashMap<String, u128>>>,
     family_sequencers_by_family: Mutex<HashMap<String, FamilySequencerState>>,
     pending_root_slots_by_root: Mutex<HashMap<String, PendingRootSlot>>,
+    started_at: Instant,
+    /// See [`FAMILY_CAUSAL_GRACE`].
+    causal_grace: Duration,
+    /// Fences released because the root's process was alive past the grace
+    /// and had written nothing.
+    causal_grace_expirations: AtomicU64,
+    /// Fences released at a time bound (hard cap, written-root cap).
+    causal_fence_hard_cap_releases: AtomicU64,
+    /// Fired when a root clears or is released: fenced drains and waits
+    /// re-evaluate. Distinct from the per-frame ingest progress notify so a
+    /// fenced family does not wake on every trace frame the daemon sees.
+    trace_root_fence_notify: Notify,
     commit_file_timestamp_snapshots_by_root:
         Mutex<HashMap<String, CommitFileTimestampSnapshotHandles>>,
     recent_replay_prerequisites_by_family:
         Mutex<HashMap<String, VecDeque<RecentReplayPrerequisite>>>,
     side_effect_errors_by_family: Mutex<HashMap<String, BTreeMap<u64, String>>>,
     side_effect_exec_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Families with a scheduled-or-running coalesced drain task; see
+    /// [`Self::schedule_family_drain`].
+    scheduled_family_drains: Mutex<HashSet<String>>,
     checkpoint_side_effect_semaphore: Semaphore,
+    command_side_effect_semaphore: Semaphore,
     checkpoint_ingress_quota: Arc<CheckpointIngressQuota>,
     checkpoint_ingress_tx: std::sync::OnceLock<mpsc::Sender<AcceptedCheckpoint>>,
     next_checkpoint_receipt_seq: AtomicUsize,
@@ -2821,6 +3117,23 @@ pub struct ActorDaemonCoordinator {
     processed_trace_ingest_seq: AtomicUsize,
     trace_ingest_progress_notify: Notify,
     trace_ingress_state: Mutex<TraceIngressState>,
+    // Trace drain probe bookkeeping: ids issued by the socket-health loop and
+    // the highest id observed by a trace reader thread. A completed round
+    // trip proves accept → reader spawn → read → parse is still draining.
+    next_trace_drain_probe_id: AtomicU64,
+    observed_trace_drain_probe_id: AtomicU64,
+    trace_payloads_dropped_queue_full: AtomicU64,
+    trace_connections_dropped: AtomicU64,
+    // Duplicated fds of accepted trace connections, so shutdown can actively
+    // close them: a blocked git writer is released the instant its socket is
+    // shut down instead of waiting for process exit.
+    #[cfg(not(windows))]
+    trace_connection_registry: Mutex<HashMap<u64, std::os::fd::OwnedFd>>,
+    #[cfg(not(windows))]
+    next_trace_connection_id: AtomicU64,
+    teardown_complete: AtomicBool,
+    /// Successful budgeted self-heals in the persisted restart window.
+    self_heal_count: AtomicU64,
     shutting_down: AtomicBool,
     shutdown_action: AtomicU8,
     shutdown_notify: Notify,
@@ -2862,7 +3175,6 @@ impl DaemonExitAction {
 
 enum TracePayloadApplyOutcome {
     None,
-    Applied(Box<crate::daemon::domain::AppliedCommand>),
     QueuedFamily,
 }
 
@@ -2885,11 +3197,18 @@ impl ActorDaemonCoordinator {
             pending_ai_edits_by_family: Mutex::new(HashMap::new()),
             family_sequencers_by_family: Mutex::new(HashMap::new()),
             pending_root_slots_by_root: Mutex::new(HashMap::new()),
+            started_at: Instant::now(),
+            causal_grace: family_causal_grace(),
+            causal_grace_expirations: AtomicU64::new(0),
+            causal_fence_hard_cap_releases: AtomicU64::new(0),
+            trace_root_fence_notify: Notify::new(),
             commit_file_timestamp_snapshots_by_root: Mutex::new(HashMap::new()),
             recent_replay_prerequisites_by_family: Mutex::new(HashMap::new()),
             side_effect_errors_by_family: Mutex::new(HashMap::new()),
             side_effect_exec_locks: Mutex::new(HashMap::new()),
+            scheduled_family_drains: Mutex::new(HashSet::new()),
             checkpoint_side_effect_semaphore: Semaphore::new(CHECKPOINT_FAMILY_DRAIN_CONCURRENCY),
+            command_side_effect_semaphore: Semaphore::new(COMMAND_SIDE_EFFECT_CONCURRENCY),
             checkpoint_ingress_quota: Arc::new(CheckpointIngressQuota::new(
                 CHECKPOINT_INGRESS_REQUEST_LIMIT,
                 CHECKPOINT_INGRESS_BYTE_LIMIT,
@@ -2923,6 +3242,16 @@ impl ActorDaemonCoordinator {
             processed_trace_ingest_seq: AtomicUsize::new(0),
             trace_ingest_progress_notify: Notify::new(),
             trace_ingress_state: Mutex::new(TraceIngressState::default()),
+            next_trace_drain_probe_id: AtomicU64::new(0),
+            observed_trace_drain_probe_id: AtomicU64::new(0),
+            trace_payloads_dropped_queue_full: AtomicU64::new(0),
+            trace_connections_dropped: AtomicU64::new(0),
+            #[cfg(not(windows))]
+            trace_connection_registry: Mutex::new(HashMap::new()),
+            #[cfg(not(windows))]
+            next_trace_connection_id: AtomicU64::new(0),
+            teardown_complete: AtomicBool::new(false),
+            self_heal_count: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             shutdown_action: AtomicU8::new(DaemonExitAction::Stop.as_u8()),
             shutdown_notify: Notify::new(),
@@ -3113,10 +3442,85 @@ impl ActorDaemonCoordinator {
         }
     }
 
+    fn issue_trace_drain_probe_id(&self) -> u64 {
+        self.next_trace_drain_probe_id
+            .fetch_add(1, Ordering::AcqRel)
+            + 1
+    }
+
+    fn record_trace_drain_probe(&self, probe_id: u64) {
+        // Only ids the health loop actually issued may advance the watermark.
+        // An arbitrary local writer forging a huge probe id would otherwise
+        // make every future drain probe appear satisfied, silently disabling
+        // self-healing.
+        if probe_id > self.next_trace_drain_probe_id.load(Ordering::Acquire) {
+            return;
+        }
+        self.observed_trace_drain_probe_id
+            .fetch_max(probe_id, Ordering::Release);
+    }
+
+    fn trace_drain_probe_watermark(&self) -> u64 {
+        self.observed_trace_drain_probe_id.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(windows))]
+    fn register_trace_connection(&self, fd: std::os::fd::OwnedFd) -> Option<u64> {
+        let id = self
+            .next_trace_connection_id
+            .fetch_add(1, Ordering::Relaxed)
+            + 1;
+        let mut registry = self
+            .trace_connection_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.insert(id, fd);
+        Some(id)
+    }
+
+    #[cfg(not(windows))]
+    fn deregister_trace_connection(&self, id: u64) {
+        let mut registry = self
+            .trace_connection_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.remove(&id);
+    }
+
+    /// Actively close every accepted trace connection so blocked git writers
+    /// get EPIPE (git disables its trace2 target and completes) and reader
+    /// threads wake with EOF instead of parking in read until process exit.
+    ///
+    /// Platform note: Linux releases a blocked peer writer directly from this
+    /// shutdown; macOS only releases it once the reader's fd closes, so the
+    /// release path there is sever → reader wakes from read → stream dropped.
+    /// A reader wedged somewhere other than read keeps the writer blocked
+    /// until process exit, which the shutdown deadline enforcer bounds.
+    #[cfg(not(windows))]
+    fn shutdown_registered_trace_connections(&self) {
+        use std::os::fd::AsRawFd;
+
+        let registry = self
+            .trace_connection_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for fd in registry.values() {
+            unsafe {
+                libc::shutdown(fd.as_raw_fd(), libc::SHUT_RDWR);
+            }
+        }
+    }
+
     fn request_shutdown(&self) {
         // Release ensures that any writes made before this store are visible to
         // threads that subsequently load with Acquire (is_shutting_down).
         self.shutting_down.store(true, Ordering::Release);
+        // No shutdown path may keep accepting checkpoints it can no longer
+        // process; the graceful control handler closes this gate too, but
+        // internal shutdown requests must not depend on it.
+        self.accepting_checkpoints.store(false, Ordering::Release);
+        #[cfg(not(windows))]
+        self.shutdown_registered_trace_connections();
         // The ingest worker exits via its select! shutdown arm (watching
         // shutdown_notify); we no longer rely on channel closure to stop it.
         self.shutdown_notify.notify_waiters();
@@ -3176,6 +3580,65 @@ impl ActorDaemonCoordinator {
         let entry = map.entry(family.to_string()).or_insert(0);
         *entry = entry.saturating_add(1);
         Ok(())
+    }
+
+    /// Registers an in-flight family side-effect pass for the guard's
+    /// lifetime. Sync, await, and graceful shutdown fence on this
+    /// registration, so it must be released on every exit path — early
+    /// returns, panics, and dropped tasks included — which only a Drop
+    /// impl can guarantee.
+    fn begin_family_effect_guarded<'a>(&'a self, family: &str) -> FamilyEffectGuard<'a> {
+        let _ = self.begin_family_effect(family);
+        FamilyEffectGuard {
+            coordinator: self,
+            family: family.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_causal_grace(causal_grace: Duration) -> Self {
+        let mut coordinator = Self::new();
+        coordinator.causal_grace = causal_grace;
+        coordinator
+    }
+
+    /// Attribution work an automatic restart would abandon mid-flight:
+    /// accepted checkpoints, queued trace payloads, actionable sequencer
+    /// entries, and executing side-effect passes. PendingRoot placeholders
+    /// are deliberately excluded so an idle interactive command (e.g. a
+    /// rebase waiting on an editor) cannot defer restarts forever (#2252).
+    fn has_pending_attribution_work(&self) -> bool {
+        if self.outstanding_checkpoint_state().0 > 0 {
+            return true;
+        }
+        if self.queued_trace_payloads.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
+        if self.has_inflight_family_effects() {
+            return true;
+        }
+        if let Ok(map) = self.family_sequencers_by_family.lock()
+            && map.values().any(|state| {
+                state
+                    .entries
+                    .values()
+                    .any(|slot| !matches!(slot.entry, FamilySequencerEntry::PendingRoot))
+            })
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Whether any detached side-effect pass is currently in flight, in any
+    /// family. Passes register via `begin_family_effect` before the trace
+    /// ingest watermark advances, so this is a valid completion fence for
+    /// work the watermark no longer covers (#2252).
+    fn has_inflight_family_effects(&self) -> bool {
+        self.inflight_effects_by_family
+            .lock()
+            .map(|map| !map.is_empty())
+            .unwrap_or(false)
     }
 
     fn end_family_effect(&self, family: &str) -> Result<(), GitAiError> {
@@ -3332,9 +3795,13 @@ impl ActorDaemonCoordinator {
                 ordinal: state.next_ordinal,
             };
             state.next_ordinal = state.next_ordinal.saturating_add(1);
-            state
-                .entries
-                .insert(order, FamilySequencerEntry::PendingRoot);
+            state.entries.insert(
+                order,
+                FamilySequencerSlot {
+                    enqueued_at: Instant::now(),
+                    entry: FamilySequencerEntry::PendingRoot,
+                },
+            );
             order
         };
 
@@ -3408,45 +3875,55 @@ impl ActorDaemonCoordinator {
         self.append_pending_root_entry(&family, root_sid, started_at_ns)
     }
 
-    async fn append_ready_command_entry(
+    /// Appends an entry to the family sequencer, ordered by the originating
+    /// command's start time. The caller is responsible for scheduling a
+    /// drain of the family afterwards — this must stay a constant-time map
+    /// insert because it runs on the serial trace ingest worker, whose
+    /// watermark checkpoint admission waits on (#2252).
+    fn append_family_sequencer_entry(
         &self,
         family: &str,
-        command: crate::daemon::domain::NormalizedCommand,
+        started_at_ns: u128,
+        entry: FamilySequencerEntry,
     ) -> Result<(), GitAiError> {
+        let mut sequencers = self
+            .family_sequencers_by_family
+            .lock()
+            .map_err(|_| GitAiError::Generic("family sequencer map lock poisoned".to_string()))?;
+        let state = sequencers
+            .entry(family.to_string())
+            .or_insert_with(|| FamilySequencerState {
+                next_ordinal: 1,
+                entries: BTreeMap::new(),
+            });
+        let order = FamilySequencerOrder {
+            started_at_ns,
+            ordinal: state.next_ordinal,
+        };
+        state.next_ordinal = state.next_ordinal.saturating_add(1);
+        state.entries.insert(
+            order,
+            FamilySequencerSlot {
+                enqueued_at: Instant::now(),
+                entry,
+            },
+        );
+        Ok(())
+    }
+
+    /// Drains the family's ready entries; when an older open root still holds
+    /// the front, returns how long until that fence's time bound is next due.
+    async fn drain_ready_family_sequencer_entries(
+        &self,
+        family: &str,
+    ) -> Result<Option<Duration>, GitAiError> {
         let exec_lock = self.side_effect_exec_lock(family)?;
         let _guard = exec_lock.lock().await;
-        {
-            let mut sequencers = self.family_sequencers_by_family.lock().map_err(|_| {
-                GitAiError::Generic("family sequencer map lock poisoned".to_string())
-            })?;
-            let state =
-                sequencers
-                    .entry(family.to_string())
-                    .or_insert_with(|| FamilySequencerState {
-                        next_ordinal: 1,
-                        entries: BTreeMap::new(),
-                    });
-            let order = FamilySequencerOrder {
-                started_at_ns: command.started_at_ns,
-                ordinal: state.next_ordinal,
-            };
-            state.next_ordinal = state.next_ordinal.saturating_add(1);
-            state
-                .entries
-                .insert(order, FamilySequencerEntry::ReadyCommand(Box::new(command)));
-        }
         self.drain_ready_family_sequencer_entries_locked(family)
             .await
     }
 
-    async fn drain_ready_family_sequencer_entries(&self, family: &str) -> Result<(), GitAiError> {
-        let exec_lock = self.side_effect_exec_lock(family)?;
-        let _guard = exec_lock.lock().await;
-        self.drain_ready_family_sequencer_entries_locked(family)
-            .await
-    }
-
-    async fn drain_all_ready_family_sequencers(&self) -> Result<(), GitAiError> {
+    async fn drain_all_ready_family_sequencers(self: &Arc<Self>) -> Result<(), GitAiError> {
         let families = {
             let map = self.family_sequencers_by_family.lock().map_err(|_| {
                 GitAiError::Generic("family sequencer map lock poisoned".to_string())
@@ -3456,31 +3933,375 @@ impl ActorDaemonCoordinator {
                 .map(|(family, _)| family.clone())
                 .collect::<Vec<_>>()
         };
-        let first_error = stream::iter(families)
-            .map(|family| async move { self.drain_ready_family_sequencer_entries(&family).await })
-            .buffer_unordered(CHECKPOINT_FAMILY_DRAIN_CONCURRENCY)
-            .fold(None, |first_error, result| async move {
-                first_error.or_else(|| result.err())
+        let outcomes = stream::iter(families)
+            .map(|family| async move {
+                let outcome = self.drain_ready_family_sequencer_entries(&family).await;
+                (family, outcome)
             })
+            .buffer_unordered(CHECKPOINT_FAMILY_DRAIN_CONCURRENCY)
+            .collect::<Vec<_>>()
             .await;
-        if let Some(error) = first_error {
-            return Err(error);
+        let mut first_error = None;
+        for (family, outcome) in outcomes {
+            match outcome {
+                // A fence lifts on a timer as much as on a root clearing; the
+                // coalesced per-family drain task owns that wait.
+                Ok(Some(_)) => self.schedule_family_drain(family),
+                Ok(None) => {}
+                Err(error) => first_error = first_error.or(Some(error)),
+            }
         }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
-    async fn drain_ready_family_sequencers_after_root_cleared(
-        &self,
-        family: Option<String>,
-    ) -> Result<(), GitAiError> {
+    /// Schedules drains for sequencer entries unblocked by a cleared trace
+    /// root. Drains run detached: side-effect passes are unbounded-duration
+    /// git work and must never execute inline on the trace ingest worker,
+    /// whose watermark checkpoint admission waits on (#2252).
+    fn schedule_ready_family_drains_after_root_cleared(self: &Arc<Self>, family: Option<String>) {
         if let Some(family) = family {
-            self.drain_ready_family_sequencer_entries(&family).await
+            self.schedule_family_drain(family);
         } else {
-            self.drain_all_ready_family_sequencers().await
+            self.schedule_all_ready_family_drains();
         }
     }
 
-    async fn replace_pending_root_entry(
+    /// Schedules a detached drain for one family, coalescing to at most one
+    /// scheduled-or-running drain task per family. The marker is released
+    /// only after a pass that ends with no actionable front entry (checked
+    /// atomically with the release), so an entry appended before this call
+    /// is always covered: either the running task's next pass pops it, or
+    /// this call spawns a fresh task.
+    fn schedule_family_drain(self: &Arc<Self>, family: String) {
+        {
+            let Ok(mut scheduled) = self.scheduled_family_drains.lock() else {
+                return;
+            };
+            if !scheduled.insert(family.clone()) {
+                return;
+            }
+        }
+        let coordinator = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                // Enroll before draining so a root clearing or releasing
+                // between the pass and the wait below cannot be lost.
+                let fence_changed = coordinator.trace_root_fence_notify.notified();
+                tokio::pin!(fence_changed);
+                fence_changed.as_mut().enable();
+                let fenced = match coordinator
+                    .drain_ready_family_sequencer_entries(&family)
+                    .await
+                {
+                    Ok(Some(retry_in)) => Some(retry_in),
+                    Ok(None) => {
+                        // Deregister atomically with the front check: an entry
+                        // appended after the pass but before deregistration
+                        // must either be seen here (loop again) or by the
+                        // fresh task its own schedule call spawns after we
+                        // release the marker.
+                        let Ok(mut scheduled) = coordinator.scheduled_family_drains.lock() else {
+                            return;
+                        };
+                        match coordinator.family_front_entry_disposition(&family) {
+                            FamilyFrontDisposition::Idle => {
+                                scheduled.remove(&family);
+                                return;
+                            }
+                            FamilyFrontDisposition::Ready => continue,
+                            FamilyFrontDisposition::Fenced { retry_in } => Some(retry_in),
+                        }
+                    }
+                    Err(_) => {
+                        tracing::error!(
+                            component = "daemon",
+                            phase = "checkpoint_processing",
+                            reason = "family_drain_failed",
+                            "failed draining family sequencer"
+                        );
+                        if let Ok(mut scheduled) = coordinator.scheduled_family_drains.lock() {
+                            scheduled.remove(&family);
+                        }
+                        return;
+                    }
+                };
+                // Keep the marker: this task owns the family's re-drain. The
+                // fence lifts when its root clears or is released (notified)
+                // or when its time bound expires (timer).
+                let deadline = fenced.map(|retry_in| tokio::time::Instant::now() + retry_in);
+                tokio::select! {
+                    _ = &mut fence_changed => {}
+                    _ = sleep_until_or_pending(deadline) => {}
+                    _ = coordinator.wait_for_shutdown() => {
+                        if let Ok(mut scheduled) = coordinator.scheduled_family_drains.lock() {
+                            scheduled.remove(&family);
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    /// What a drain would do with the family's sequencer front right now —
+    /// mirrors the gates of `drain_ready_family_sequencer_entries_locked`
+    /// (unadmitted checkpoints, prior-open-root fencing). Entries gated on
+    /// admission are `Idle`: admission completion schedules its own drain.
+    fn family_front_entry_disposition(&self, family: &str) -> FamilyFrontDisposition {
+        if self.unadmitted_checkpoints.load(Ordering::Acquire) > 0 {
+            return FamilyFrontDisposition::Idle;
+        }
+        let Ok(map) = self.family_sequencers_by_family.lock() else {
+            return FamilyFrontDisposition::Idle;
+        };
+        let Some(state) = map.get(family) else {
+            return FamilyFrontDisposition::Idle;
+        };
+        let Some((order, slot)) = state.entries.first_key_value() else {
+            return FamilyFrontDisposition::Idle;
+        };
+        if matches!(slot.entry, FamilySequencerEntry::PendingRoot) {
+            return FamilyFrontDisposition::Idle;
+        }
+        let (entry_root_sid, entry_kind) = Self::sequencer_entry_identity(&slot.entry);
+        match self.family_entry_blocked_by_prior_open_trace_root(
+            family,
+            order.started_at_ns,
+            entry_root_sid,
+            slot.enqueued_at.elapsed(),
+            entry_kind,
+        ) {
+            Ok(None) => FamilyFrontDisposition::Ready,
+            Ok(Some(retry_in)) => FamilyFrontDisposition::Fenced { retry_in },
+            Err(_) => FamilyFrontDisposition::Idle,
+        }
+    }
+
+    /// The trace root an entry came from (so it never fences itself) and a
+    /// label for logs.
+    fn sequencer_entry_identity(entry: &FamilySequencerEntry) -> (Option<&str>, &'static str) {
+        match entry {
+            FamilySequencerEntry::PendingRoot => (None, "pending_root"),
+            FamilySequencerEntry::ReadyCommand(command) => {
+                (Some(command.root_sid.as_str()), "command")
+            }
+            FamilySequencerEntry::AppliedSideEffects { applied, .. } => (
+                Some(applied.command.root_sid.as_str()),
+                "applied_side_effects",
+            ),
+            FamilySequencerEntry::Checkpoint { .. } => (None, "checkpoint"),
+            FamilySequencerEntry::Canceled => (None, "canceled"),
+        }
+    }
+
+    /// Whether an open trace root could still change refs that matter to
+    /// `family` (`None`: any family): open, not definitely read-only,
+    /// mutating or not yet classified, and attributed to `family` or to no
+    /// family yet (unattributed roots fail closed and count for everyone).
+    fn open_root_may_mutate_family(
+        ingress: &TraceIngressState,
+        root_sid: &str,
+        family: Option<&str>,
+    ) -> bool {
+        ingress
+            .root_open_connections
+            .get(root_sid)
+            .is_some_and(|count| *count > 0)
+            && !ingress.root_definitely_read_only.contains(root_sid)
+            && ingress.root_mutating.get(root_sid).copied().unwrap_or(true)
+            && family.is_none_or(|family| {
+                ingress
+                    .root_families
+                    .get(root_sid)
+                    .is_none_or(|root_family| root_family == family)
+            })
+    }
+
+    /// Gathers what the fence needs about open root `root_sid` for work that
+    /// has waited `waited`; see [`RootFenceProbe::observe`] for the rest.
+    fn root_fence_probe(
+        ingress: &TraceIngressState,
+        root_sid: &str,
+        waited: Duration,
+    ) -> RootFenceProbe {
+        let moves_head = ingress
+            .root_argv
+            .get(root_sid)
+            .and_then(|argv| trace_argv_primary_command(argv))
+            .is_some_and(|primary| moves_head_command(&primary));
+        RootFenceProbe {
+            root_sid: root_sid.to_string(),
+            waited,
+            finishing: ingress.root_finishing.contains(root_sid)
+                || ingress.root_close_markers_enqueued.contains(root_sid),
+            head_reflog: moves_head
+                .then(|| ingress.root_reflog_start_offsets.get(root_sid).cloned())
+                .flatten()
+                .map(|offsets| (offsets, ingress.root_worktrees.get(root_sid).cloned())),
+            started_at_ns: ingress.root_started_at_ns.get(root_sid).copied(),
+            pid: trace_sid_pid(root_sid),
+            wrote_refs: None,
+            alive: None,
+        }
+    }
+
+    /// Whether an observed open root holds the causal fence. Decides from
+    /// data first and heuristics last, and applies no bookkeeping itself, so
+    /// status probes can ask too (releases are recorded by `evaluate_fence`).
+    ///
+    /// The fence exists for one hazard: a git process that has changed refs
+    /// while its final frame has not reached the sequencer. So:
+    /// - a *finishing* root (atexit read, or socket closed) holds until the
+    ///   worker processes its queued frame, which always clears it; should
+    ///   that somehow not happen, the hard cap releases it with a warning;
+    /// - a HEAD-moving root whose worktree HEAD reflog has grown or been
+    ///   modified since it started has changed refs and holds until it
+    ///   finishes (a post-write hook, say), bounded by the written-root cap;
+    /// - a HEAD-moving root whose worktree HEAD reflog is untouched has
+    ///   changed nothing: it fences nothing, and nobody waits for an editor or
+    ///   a pre-commit hook;
+    /// - any other root (no reflog to consult, or a command whose ref writes
+    ///   that reflog cannot reveal) falls back to time and liveness: it holds
+    ///   for the causal grace, then is released if its process is alive and
+    ///   held until the hard cap if it is gone.
+    fn classify_root_fence(&self, probe: &RootFenceProbe) -> RootFence {
+        let grace = self.causal_grace;
+        let hard_cap = grace * FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER;
+        let hold_until = |bound: Duration, release: &'static str| {
+            if probe.waited < bound {
+                RootFence::Held(bound - probe.waited)
+            } else {
+                RootFence::Release(release)
+            }
+        };
+        if probe.finishing {
+            return hold_until(hard_cap, "finishing_root_cap");
+        }
+        match probe.wrote_refs {
+            Some(true) => {
+                return hold_until(
+                    grace * FAMILY_WRITTEN_ROOT_FENCE_CAP_MULTIPLIER,
+                    "written_root_cap",
+                );
+            }
+            Some(false) => return RootFence::Open,
+            None => {}
+        }
+        if probe.waited < grace {
+            return hold_until(grace, "causal_grace_expired");
+        }
+        match probe.alive {
+            Some(true) => RootFence::Release("causal_grace_expired"),
+            _ => hold_until(hard_cap, "causal_fence_hard_cap"),
+        }
+    }
+
+    /// Evaluates every open root accepted by `candidate` against the causal
+    /// fence for work that has waited `waited_for(root)`: gathers probes under
+    /// the ingress lock, observes them with the lock dropped, then applies
+    /// (and logs, once per root) any heuristic release. Returns the
+    /// earliest-expiring hold, if any root still holds.
+    fn evaluate_fence(
+        &self,
+        candidate: impl Fn(&TraceIngressState, &str) -> bool,
+        waited_for: impl Fn(&TraceIngressState, &str) -> Duration,
+        context: &'static str,
+    ) -> Result<Option<Duration>, GitAiError> {
+        let lock_ingress = || {
+            self.trace_ingress_state
+                .lock()
+                .map_err(|_| GitAiError::Generic("trace ingress state lock poisoned".to_string()))
+        };
+        let mut probes = {
+            let ingress = lock_ingress()?;
+            ingress
+                .root_open_connections
+                .keys()
+                .filter(|root_sid| candidate(&ingress, root_sid))
+                .map(|root_sid| {
+                    Self::root_fence_probe(&ingress, root_sid, waited_for(&ingress, root_sid))
+                })
+                .collect::<Vec<_>>()
+        };
+        if probes.is_empty() {
+            return Ok(None);
+        }
+        for probe in &mut probes {
+            probe.observe(self.causal_grace);
+        }
+
+        let mut ingress = lock_ingress()?;
+        let mut held: Option<Duration> = None;
+        let mut releases = Vec::new();
+        for probe in probes {
+            // Cleared while we were observing: it fences nothing any more.
+            if !Self::open_root_may_mutate_family(&ingress, &probe.root_sid, None) {
+                continue;
+            }
+            match self.classify_root_fence(&probe) {
+                RootFence::Held(retry_in) => {
+                    if held.is_none_or(|earliest| retry_in < earliest) {
+                        held = Some(retry_in);
+                    }
+                }
+                RootFence::Release(reason) => {
+                    if ingress
+                        .root_fence_release_logged
+                        .insert(probe.root_sid.clone())
+                    {
+                        releases.push(self.fence_release(
+                            &ingress,
+                            probe.root_sid,
+                            reason,
+                            probe.waited,
+                            context,
+                        ));
+                    }
+                }
+                RootFence::Open => {}
+            }
+        }
+        drop(ingress);
+        if !releases.is_empty() {
+            for release in &releases {
+                release.log();
+            }
+            self.trace_root_fence_notify.notify_waiters();
+        }
+        Ok(held)
+    }
+
+    fn fence_release(
+        &self,
+        ingress: &TraceIngressState,
+        root_sid: String,
+        reason: &'static str,
+        waited: Duration,
+        context: &'static str,
+    ) -> FenceRelease {
+        let counter = if reason == "causal_grace_expired" {
+            &self.causal_grace_expirations
+        } else {
+            &self.causal_fence_hard_cap_releases
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        FenceRelease {
+            reason,
+            context,
+            root_age_ms: ingress
+                .root_started_at_ns
+                .get(&root_sid)
+                .map(|started| (now_unix_nanos().saturating_sub(*started) / 1_000_000) as u64),
+            waited_ms: waited.as_millis() as u64,
+        }
+    }
+
+    /// Replaces a root's PendingRoot sequencer entry with `replacement` and
+    /// returns the family whose sequencer changed. The caller is responsible
+    /// for scheduling a drain of that family afterwards — this must stay a
+    /// constant-time map mutation because it runs on the serial trace ingest
+    /// worker, whose watermark checkpoint admission waits on (#2252).
+    fn replace_pending_root_entry(
         &self,
         root_sid: &str,
         replacement: FamilySequencerEntry,
@@ -3489,8 +4310,6 @@ impl ActorDaemonCoordinator {
             return Ok(None);
         };
         let family = slot.family.clone();
-        let exec_lock = self.side_effect_exec_lock(&family)?;
-        let _guard = exec_lock.lock().await;
         {
             let mut sequencers = self.family_sequencers_by_family.lock().map_err(|_| {
                 GitAiError::Generic("family sequencer map lock poisoned".to_string())
@@ -3507,9 +4326,10 @@ impl ActorDaemonCoordinator {
                     root_sid, family, slot.order
                 )));
             };
-            match entry {
+            match &mut entry.entry {
                 FamilySequencerEntry::PendingRoot => {
-                    *entry = replacement;
+                    entry.entry = replacement;
+                    entry.enqueued_at = Instant::now();
                 }
                 _ => {
                     return Err(GitAiError::Generic(format!(
@@ -3519,50 +4339,55 @@ impl ActorDaemonCoordinator {
                 }
             }
         }
-        self.drain_ready_family_sequencer_entries_locked(&family)
-            .await?;
         Ok(Some(family))
     }
 
+    /// Open mutating roots that hold the causal fence right now: `await`
+    /// treats them as pending work. Roots without a reflog to consult are
+    /// judged on how long the daemon has heard nothing from them.
+    fn has_open_mutating_roots_holding_fence(&self) -> bool {
+        let now = now_unix_nanos();
+        self.evaluate_fence(
+            |ingress, root_sid| Self::open_root_may_mutate_family(ingress, root_sid, None),
+            |ingress, root_sid| {
+                ingress
+                    .root_last_activity_ns
+                    .get(root_sid)
+                    .map(|last| Duration::from_nanos(now.saturating_sub(u128::from(*last)) as u64))
+                    .unwrap_or(Duration::ZERO)
+            },
+            "await",
+        )
+        .ok()
+        .flatten()
+        .is_some()
+    }
+
+    /// Whether a sequencer entry positioned at `started_at_ns`, ready for
+    /// `waited`, must still wait for an older mutating trace root that is open
+    /// (see `classify_root_fence` for how long a root can hold). Roots that
+    /// started after the entry cannot precede it. Unattributed roots (no
+    /// family yet) fail closed and fence every family.
     fn family_entry_blocked_by_prior_open_trace_root(
         &self,
         family: &str,
         started_at_ns: u128,
         entry_root_sid: Option<&str>,
-    ) -> Result<bool, GitAiError> {
-        let ingress = self
-            .trace_ingress_state
-            .lock()
-            .map_err(|_| GitAiError::Generic("trace ingress state lock poisoned".to_string()))?;
-
-        for (root_sid, open_count) in &ingress.root_open_connections {
-            if *open_count == 0 || entry_root_sid == Some(root_sid.as_str()) {
-                continue;
-            }
-            if ingress.root_definitely_read_only.contains(root_sid) {
-                continue;
-            }
-            if !ingress.root_mutating.get(root_sid).copied().unwrap_or(true) {
-                continue;
-            }
-            if ingress
-                .root_started_at_ns
-                .get(root_sid)
-                .copied()
-                .is_some_and(|root_started| root_started > started_at_ns)
-            {
-                continue;
-            }
-            if ingress
-                .root_families
-                .get(root_sid)
-                .is_none_or(|root_family| root_family == family)
-            {
-                return Ok(true);
-            }
-        }
-
-        Ok(false)
+        waited: Duration,
+        entry_kind: &'static str,
+    ) -> Result<Option<Duration>, GitAiError> {
+        self.evaluate_fence(
+            |ingress, root_sid| {
+                entry_root_sid != Some(root_sid)
+                    && Self::open_root_may_mutate_family(ingress, root_sid, Some(family))
+                    && ingress
+                        .root_started_at_ns
+                        .get(root_sid)
+                        .is_none_or(|root_started| *root_started <= started_at_ns)
+            },
+            |_, _| waited,
+            entry_kind,
+        )
     }
 
     fn record_side_effect_error(
@@ -3716,6 +4541,8 @@ impl ActorDaemonCoordinator {
         ingress.root_definitely_read_only.remove(root_sid);
         ingress.root_open_connections.remove(root_sid);
         ingress.root_close_markers_enqueued.remove(root_sid);
+        ingress.root_finishing.remove(root_sid);
+        ingress.root_fence_release_logged.remove(root_sid);
     }
 
     fn record_trace_connection_close(&self, roots: &[String]) -> Result<Vec<String>, GitAiError> {
@@ -3725,20 +4552,30 @@ impl ActorDaemonCoordinator {
             .lock()
             .map_err(|_| GitAiError::Generic("trace ingress state lock poisoned".to_string()))?;
         for root_sid in roots {
-            if let Some(count) = ingress.root_open_connections.get_mut(root_sid) {
-                if *count > 1 {
-                    *count -= 1;
-                    continue;
-                }
-                ingress.root_open_connections.remove(root_sid);
+            if let Some(count) = ingress.root_open_connections.get_mut(root_sid)
+                && *count > 1
+            {
+                *count -= 1;
+                continue;
+            }
+            if ingress.root_finishing.contains(root_sid) {
+                continue;
             }
             if !Self::trace_root_needs_close_marker(&ingress, root_sid) {
+                ingress.root_open_connections.remove(root_sid);
                 Self::clear_trace_ingress_root_locked(&mut ingress, root_sid);
                 continue;
             }
             if ingress.root_close_markers_enqueued.contains(root_sid) {
                 continue;
             }
+            // Keep the root registered as open until the ingest worker has
+            // processed its queued frames and this close marker
+            // (clear_trace_root_tracking removes the registration then). The
+            // reader runs ahead of the worker; clearing here would drop the
+            // open-root fence while the root's own command is still queued,
+            // letting a detached drain execute a later command's pass first
+            // and invert per-family side-effect order (#2252).
             ingress.root_close_markers_enqueued.insert(root_sid.clone());
             close_marker_candidates.push(root_sid.clone());
         }
@@ -3833,18 +4670,19 @@ impl ActorDaemonCoordinator {
         })?;
         queued.remove(root_sid);
         self.trace_ingest_progress_notify.notify_waiters();
+        self.trace_root_fence_notify.notify_waiters();
         Ok(())
     }
 
+    #[cfg(test)]
     fn has_open_trace_roots_that_may_mutate_refs(&self) -> bool {
         let Ok(ingress) = self.trace_ingress_state.lock() else {
             return false;
         };
-        ingress.root_open_connections.iter().any(|(root, count)| {
-            *count > 0
-                && !ingress.root_definitely_read_only.contains(root)
-                && ingress.root_mutating.get(root).copied().unwrap_or(true)
-        })
+        ingress
+            .root_open_connections
+            .keys()
+            .any(|root| Self::open_root_may_mutate_family(&ingress, root, None))
     }
 
     fn next_trace_ingest_seq(&self) -> u64 {
@@ -3973,14 +4811,7 @@ impl ActorDaemonCoordinator {
                                 Err(error)
                             }
                             Err(panic_payload) => {
-                                let panic_msg =
-                                    if let Some(s) = panic_payload.downcast_ref::<String>() {
-                                        s.clone()
-                                    } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                                        s.to_string()
-                                    } else {
-                                        "unknown panic".to_string()
-                                    };
+                                let panic_msg = panic_payload_message(panic_payload.as_ref());
                                 tracing::error!(
                                     component = "daemon",
                                     phase = "trace_ingest_worker",
@@ -4115,14 +4946,7 @@ impl ActorDaemonCoordinator {
                         }
                     }
                     Err(panic_payload) => {
-                        let panic_msg =
-                            if let Some(message) = panic_payload.downcast_ref::<String>() {
-                                message.clone()
-                            } else if let Some(message) = panic_payload.downcast_ref::<&str>() {
-                                message.to_string()
-                            } else {
-                                "unknown panic".to_string()
-                            };
+                        let panic_msg = panic_payload_message(panic_payload.as_ref());
                         tracing::error!(
                             component = "daemon",
                             phase = "checkpoint_ingress_worker",
@@ -4252,10 +5076,13 @@ impl ActorDaemonCoordinator {
             state.next_ordinal = state.next_ordinal.saturating_add(1);
             state.entries.insert(
                 order,
-                FamilySequencerEntry::Checkpoint {
-                    request: Box::new(prepared.request),
-                    receipt_seq: prepared.receipt_seq,
-                    reservation: prepared.reservation,
+                FamilySequencerSlot {
+                    enqueued_at: Instant::now(),
+                    entry: FamilySequencerEntry::Checkpoint {
+                        request: Box::new(prepared.request),
+                        receipt_seq: prepared.receipt_seq,
+                        reservation: prepared.reservation,
+                    },
                 },
             );
             self.unadmitted_checkpoints
@@ -4329,11 +5156,15 @@ impl ActorDaemonCoordinator {
                 ));
             }
             Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
+                self.trace_payloads_dropped_queue_full
+                    .fetch_add(1, Ordering::Relaxed);
                 tracing::error!(
                     component = "daemon",
                     phase = "enqueue_trace_payload",
                     reason = "ingest_worker_queue_full",
-                    "trace ingest queue is full"
+                    queue_capacity = Self::trace_ingest_queue_capacity(),
+                    queued_payloads = self.queued_trace_payloads.load(Ordering::Relaxed),
+                    "trace ingest queue is full; payload lost and daemon shutting down"
                 );
                 self.request_shutdown();
                 return Err(GitAiError::Generic(
@@ -4379,19 +5210,38 @@ impl ActorDaemonCoordinator {
     }
 
     /// Waits until all trace payloads enqueued up to now have been processed
-    /// by the ingest worker, and any identified trace root that may mutate refs
-    /// has closed. This is a causal drain fence: it guarantees that trace2 data
+    /// by the ingest worker, and no identified trace root that may mutate refs
+    /// still holds the causal fence (see `classify_root_fence`): it has
+    /// closed, or it has been open past the grace with its process provably
+    /// still running and nothing written. This guarantees that trace2 data
     /// already visible to the daemon for prior mutating git operations has
-    /// reached the family sequencer before returning.
+    /// reached the family sequencer.
     ///
     /// Accepted sockets with no complete trace2 root are not causal evidence for
     /// any repository family. They are tracked for connection cleanup, but must
     /// not globally block checkpoint/sync control requests.
-    ///
-    /// Used by checkpoint entry to ensure ordering: a checkpoint must not be
-    /// processed until all causally-prior git operations have been ingested
-    /// through their root `atexit`/connection-close boundary.
     async fn wait_for_trace_ingest_processed_through(&self) {
+        self.wait_for_trace_ingest_processed_through_scope(None, "global")
+            .await
+    }
+
+    /// As [`Self::wait_for_trace_ingest_processed_through`], but scoped to one
+    /// family: open mutating roots already attributed to a different family do
+    /// not hold this fence, so a long-running git command in one repository
+    /// does not delay `sync.family` for every other repository. Unattributed
+    /// roots still fail closed and count until their `def_repo` arrives.
+    async fn wait_for_trace_ingest_processed_through_family(&self, family: &str) {
+        self.wait_for_trace_ingest_processed_through_scope(Some(family), "sync")
+            .await
+    }
+
+    async fn wait_for_trace_ingest_processed_through_scope(
+        &self,
+        family: Option<&str>,
+        context: &'static str,
+    ) {
+        let started = Instant::now();
+        let started_ns = now_unix_nanos();
         loop {
             // Read the current high-water mark. Any payload enqueued before this
             // point has a seq <= this value. We need to wait until the ingest
@@ -4399,16 +5249,30 @@ impl ActorDaemonCoordinator {
             let target = self.next_trace_ingest_seq.load(Ordering::Acquire) as u64;
             self.wait_for_trace_ingest_seq(target).await;
 
-            if !self.has_open_trace_roots_that_may_mutate_refs() {
+            // Enroll before checking (see wait_for_trace_ingest_seq): a root
+            // clearing or releasing must not race the evaluation.
+            let fence_changed = self.trace_root_fence_notify.notified();
+            tokio::pin!(fence_changed);
+            fence_changed.as_mut().enable();
+            // Roots that started after this wait began cannot precede the
+            // work it certifies, and must not be judged on this wait's clock.
+            let hold = self.evaluate_fence(
+                |ingress, root_sid| {
+                    Self::open_root_may_mutate_family(ingress, root_sid, family)
+                        && ingress
+                            .root_started_at_ns
+                            .get(root_sid)
+                            .is_none_or(|root_started| *root_started <= started_ns)
+                },
+                |_, _| started.elapsed(),
+                context,
+            );
+            let Ok(Some(retry_in)) = hold else {
                 return;
-            }
-
-            let progress = self.trace_ingest_progress_notify.notified();
-            if !self.has_open_trace_roots_that_may_mutate_refs() {
-                return;
-            }
+            };
             tokio::select! {
-                _ = progress => {}
+                _ = &mut fence_changed => {}
+                _ = tokio::time::sleep(retry_in) => {}
                 _ = self.wait_for_shutdown() => return,
             }
         }
@@ -4461,6 +5325,14 @@ impl ActorDaemonCoordinator {
             trace_payload_primary_command(payload).or_else(|| trace_argv_primary_command(&argv));
         let event_is_read_only =
             trace_invocation_is_definitely_read_only(early_primary.as_deref(), &argv);
+        // Family resolution can touch the filesystem. Keep it outside the
+        // process-wide ingress lock used by every Trace2 reader.
+        let resolved_family = worktree_hint.as_ref().and_then(|worktree| {
+            common_dir_for_worktree(worktree).map(|common_dir| {
+                let family = common_dir.canonicalize().unwrap_or(common_dir);
+                family.to_string_lossy().to_string()
+            })
+        });
 
         let mut ingress = match self.trace_ingress_state.lock() {
             Ok(guard) => guard,
@@ -4479,11 +5351,8 @@ impl ActorDaemonCoordinator {
         }
 
         if let Some(worktree) = worktree_hint.clone() {
-            if let Some(common_dir) = common_dir_for_worktree(&worktree) {
-                let family = common_dir.canonicalize().unwrap_or(common_dir);
-                ingress
-                    .root_families
-                    .insert(root.clone(), family.to_string_lossy().to_string());
+            if let Some(family) = resolved_family {
+                ingress.root_families.insert(root.clone(), family);
             }
             ingress.root_worktrees.insert(root.clone(), worktree);
         }
@@ -4517,18 +5386,34 @@ impl ActorDaemonCoordinator {
         }
 
         let terminal = is_terminal_root_trace_event(&event, &sid, &root);
-        if command_mutates_refs
+        let capture_worktree = if command_mutates_refs
             && !terminal
+            && !ingress.root_finishing.contains(&root)
             && !ingress.root_reflog_start_offsets.contains_key(&root)
-            && let Some(worktree) = worktree_hint
+        {
+            worktree_hint
                 .clone()
                 .or_else(|| ingress.root_worktrees.get(&root).cloned())
-        {
+        } else {
+            None
+        };
+        if let Some(worktree) = capture_worktree {
+            drop(ingress);
             let offsets =
                 crate::daemon::ref_cursor::capture_reflog_start_offsets_for_worktree(&worktree);
-            ingress
-                .root_reflog_start_offsets
-                .insert(root.clone(), offsets);
+            ingress = match self.trace_ingress_state.lock() {
+                Ok(guard) => guard,
+                Err(_) => return false,
+            };
+            // A terminal frame may have closed the root while the lock was
+            // released. Do not resurrect its offsets, and preserve first
+            // capture if multiple frames raced.
+            if ingress.root_last_activity_ns.contains_key(&root) {
+                ingress
+                    .root_reflog_start_offsets
+                    .entry(root.clone())
+                    .or_insert(offsets);
+            }
         }
 
         let read_only_root =
@@ -4539,13 +5424,14 @@ impl ActorDaemonCoordinator {
             ingress.root_reflog_start_offsets.get(&root).cloned(),
             ingress.root_worktrees.get(&root).cloned(),
         );
+        if terminal && !read_only_root {
+            ingress.root_finishing.insert(root.clone());
+        }
         if terminal {
+            // Keep family and mutating classification until the ingest worker
+            // clears the root, so its final queued frames retain their fence.
             ingress.root_worktrees.remove(&root);
-            ingress.root_families.remove(&root);
-            ingress.root_argv.remove(&root);
-            ingress.root_started_at_ns.remove(&root);
             ingress.root_reflog_start_offsets.remove(&root);
-            ingress.root_mutating.remove(&root);
             ingress.root_target_repo_only.remove(&root);
             ingress.root_last_activity_ns.remove(&root);
             ingress.root_definitely_read_only.remove(&root);
@@ -4605,52 +5491,48 @@ impl ActorDaemonCoordinator {
     async fn drain_ready_family_sequencer_entries_locked(
         &self,
         family: &str,
-    ) -> Result<(), GitAiError> {
+    ) -> Result<Option<Duration>, GitAiError> {
+        // Register the in-flight pass BEFORE popping entries: completion
+        // fences must never observe an empty sequencer with no registered
+        // pass while popped entries are about to execute (#2252).
+        let _family_effect = self.begin_family_effect_guarded(family);
         let mut ready: Vec<(u64, FamilySequencerEntry)> = Vec::new();
-        let mut progressed = false;
+        let mut fenced = None;
         {
             let mut map = self.family_sequencers_by_family.lock().map_err(|_| {
                 GitAiError::Generic("family sequencer map lock poisoned".to_string())
             })?;
             if self.unadmitted_checkpoints.load(Ordering::Acquire) > 0 {
-                return Ok(());
+                return Ok(None);
             }
             let Some(state) = map.get_mut(family) else {
-                return Ok(());
+                return Ok(None);
             };
             while let Some(first_entry) = state.entries.first_entry() {
-                if matches!(first_entry.get(), FamilySequencerEntry::PendingRoot) {
+                let slot = first_entry.get();
+                if matches!(slot.entry, FamilySequencerEntry::PendingRoot) {
                     break;
                 }
-                let entry_root_sid = match first_entry.get() {
-                    FamilySequencerEntry::ReadyCommand(command) => Some(command.root_sid.as_str()),
-                    _ => None,
-                };
-                if self.family_entry_blocked_by_prior_open_trace_root(
+                let (entry_root_sid, entry_kind) = Self::sequencer_entry_identity(&slot.entry);
+                fenced = self.family_entry_blocked_by_prior_open_trace_root(
                     family,
                     first_entry.key().started_at_ns,
                     entry_root_sid,
-                )? {
+                    slot.enqueued_at.elapsed(),
+                    entry_kind,
+                )?;
+                if fenced.is_some() {
                     break;
                 }
-                let (order, entry) = first_entry.remove_entry();
-                match entry {
-                    FamilySequencerEntry::PendingRoot => {
-                        unreachable!("pending root should not be removed from sequencer front");
-                    }
-                    other => {
-                        ready.push((order.ordinal, other));
-                        progressed = true;
-                    }
-                }
+                let (order, slot) = first_entry.remove_entry();
+                ready.push((order.ordinal, slot.entry));
             }
         }
 
         if ready.is_empty() {
-            return Ok(());
+            return Ok(fenced);
         }
 
-        let _ = self.begin_family_effect(family);
         for (order, ready_entry) in ready {
             // Per-family drains must be strictly serialized; overlapping or
             // order-regressing exec windows in a wltrace capture indicate a
@@ -4661,6 +5543,14 @@ impl ActorDaemonCoordinator {
                         "command:{}",
                         command.primary_command.as_deref().unwrap_or("unknown")
                     ),
+                    FamilySequencerEntry::AppliedSideEffects { applied, .. } => format!(
+                        "applied:{}",
+                        applied
+                            .command
+                            .primary_command
+                            .as_deref()
+                            .unwrap_or("unknown")
+                    ),
                     FamilySequencerEntry::Checkpoint { receipt_seq, .. } => {
                         format!("checkpoint:seq={receipt_seq}")
                     }
@@ -4670,6 +5560,13 @@ impl ActorDaemonCoordinator {
             });
             match ready_entry {
                 FamilySequencerEntry::ReadyCommand(command) => {
+                    let _side_effect_permit = self
+                        .command_side_effect_semaphore
+                        .acquire()
+                        .await
+                        .map_err(|_| {
+                            GitAiError::Generic("command side-effect semaphore closed".to_string())
+                        })?;
                     // Wrap the entire command + side-effect pipeline in catch_unwind
                     // so that a panic (e.g. from UTF-8 boundary issues in diff parsing)
                     // does not kill the daemon process.
@@ -4727,14 +5624,7 @@ impl ActorDaemonCoordinator {
                             );
                         }
                         Err(panic_payload) => {
-                            let panic_msg = if let Some(s) = panic_payload.downcast_ref::<String>()
-                            {
-                                s.clone()
-                            } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                                s.to_string()
-                            } else {
-                                "unknown panic".to_string()
-                            };
+                            let panic_msg = panic_payload_message(panic_payload.as_ref());
                             let error = GitAiError::Generic(format!(
                                 "daemon command side effect panic: {}",
                                 panic_msg
@@ -4750,6 +5640,49 @@ impl ActorDaemonCoordinator {
                                 "command side effect panic"
                             );
                         }
+                    }
+                }
+                FamilySequencerEntry::AppliedSideEffects {
+                    applied,
+                    mut commit_file_timestamp_snapshots,
+                } => {
+                    let _side_effect_permit = self
+                        .command_side_effect_semaphore
+                        .acquire()
+                        .await
+                        .map_err(|_| {
+                            GitAiError::Generic("command side-effect semaphore closed".to_string())
+                        })?;
+                    let side_effect_result = {
+                        let future = self.maybe_apply_side_effects_for_applied_command(
+                            Some(family),
+                            &applied,
+                            &mut commit_file_timestamp_snapshots,
+                        );
+                        let caught = std::panic::AssertUnwindSafe(future);
+                        match futures::FutureExt::catch_unwind(caught).await {
+                            Ok(result) => result,
+                            Err(panic_payload) => {
+                                let panic_msg = panic_payload_message(panic_payload.as_ref());
+                                Err(GitAiError::Generic(format!(
+                                    "daemon command side effect panic: {}",
+                                    panic_msg
+                                )))
+                            }
+                        }
+                    };
+                    if let Err(error) = &side_effect_result {
+                        let _ = self.record_side_effect_error(family, order, error);
+                        tracing::error!(seq = applied.seq, "command side effect failed");
+                    }
+                    if let Err(error) = self.append_command_completion_log(
+                        family,
+                        &applied,
+                        &side_effect_result,
+                        order,
+                    ) {
+                        let _ = self.record_side_effect_error(family, order, &error);
+                        tracing::error!(order, "command completion log write failed");
                     }
                 }
                 FamilySequencerEntry::Checkpoint {
@@ -4876,14 +5809,7 @@ impl ActorDaemonCoordinator {
                     let result = match checkpoint_request {
                         Ok(inner) => inner,
                         Err(panic_payload) => {
-                            let panic_msg = if let Some(s) = panic_payload.downcast_ref::<String>()
-                            {
-                                s.clone()
-                            } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                                s.to_string()
-                            } else {
-                                "unknown panic".to_string()
-                            };
+                            let panic_msg = panic_payload_message(panic_payload.as_ref());
                             tracing::error!(
                                 component = "daemon",
                                 phase = "checkpoint_side_effect",
@@ -5028,10 +5954,8 @@ impl ActorDaemonCoordinator {
                 FamilySequencerEntry::PendingRoot => {}
             }
         }
-        let _ = self.end_family_effect(family);
 
-        let _ = progressed;
-        Ok(())
+        Ok(fenced)
     }
 
     fn worktree_state_key(worktree: &Path) -> String {
@@ -5641,6 +6565,9 @@ impl ActorDaemonCoordinator {
                     && let Ok(delay_ms) = delay_ms.parse::<u64>()
                     && delay_ms > 0
                 {
+                    // Lets tests poll for the grind having actually started
+                    // instead of guessing with fixed sleeps.
+                    tracing::info!(op = primary, delay_ms, "test side-effect delay started");
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     break;
                 }
@@ -6465,7 +7392,7 @@ impl ActorDaemonCoordinator {
     }
 
     async fn apply_trace_payload_to_state(
-        &self,
+        self: &Arc<Self>,
         payload: Value,
     ) -> Result<TracePayloadApplyOutcome, GitAiError> {
         let payload_root_sid = Self::trace_payload_root_sid(&payload);
@@ -6482,17 +7409,15 @@ impl ActorDaemonCoordinator {
                 let mut normalizer = self.normalizer.lock().await;
                 let _ = normalizer.sweep_orphans_for_roots(&[root_sid.to_string()]);
             }
-            let replaced_family = self
-                .replace_pending_root_entry(root_sid, FamilySequencerEntry::Canceled)
-                .await?;
+            let replaced_family =
+                self.replace_pending_root_entry(root_sid, FamilySequencerEntry::Canceled)?;
             let outcome = if replaced_family.is_some() {
                 TracePayloadApplyOutcome::QueuedFamily
             } else {
                 TracePayloadApplyOutcome::None
             };
             self.clear_trace_root_tracking(root_sid)?;
-            self.drain_ready_family_sequencers_after_root_cleared(replaced_family)
-                .await?;
+            self.schedule_ready_family_drains_after_root_cleared(replaced_family);
             return Ok(outcome);
         }
 
@@ -6510,13 +7435,11 @@ impl ActorDaemonCoordinator {
                     .unwrap_or_default(),
                 payload_root_sid.as_deref().unwrap_or_default(),
             ) && let Some(root_sid) = payload_root_sid.as_deref()
-                && let Some(family) = self
-                    .replace_pending_root_entry(root_sid, FamilySequencerEntry::Canceled)
-                    .await?
+                && let Some(family) =
+                    self.replace_pending_root_entry(root_sid, FamilySequencerEntry::Canceled)?
             {
                 self.clear_trace_root_tracking(root_sid)?;
-                self.drain_ready_family_sequencers_after_root_cleared(Some(family))
-                    .await?;
+                self.schedule_ready_family_drains_after_root_cleared(Some(family));
                 return Ok(TracePayloadApplyOutcome::QueuedFamily);
             }
             return Ok(TracePayloadApplyOutcome::None);
@@ -6524,13 +7447,10 @@ impl ActorDaemonCoordinator {
         let root_sid = command.root_sid.clone();
 
         let mut family_to_drain_after_clear = None;
-        let outcome = if let Some(family) = self
-            .replace_pending_root_entry(
-                &root_sid,
-                FamilySequencerEntry::ReadyCommand(Box::new(command.clone())),
-            )
-            .await?
-        {
+        let outcome = if let Some(family) = self.replace_pending_root_entry(
+            &root_sid,
+            FamilySequencerEntry::ReadyCommand(Box::new(command.clone())),
+        )? {
             self.cache_commit_file_timestamp_snapshots_for_command(&command)?;
             family_to_drain_after_clear = Some(family);
             TracePayloadApplyOutcome::QueuedFamily
@@ -6541,12 +7461,44 @@ impl ActorDaemonCoordinator {
             )
         {
             self.cache_commit_file_timestamp_snapshots_for_command(&command)?;
-            self.append_ready_command_entry(&family, command).await?;
+            let started_at_ns = command.started_at_ns;
+            self.append_family_sequencer_entry(
+                &family,
+                started_at_ns,
+                FamilySequencerEntry::ReadyCommand(Box::new(command)),
+            )?;
             family_to_drain_after_clear = Some(family);
             TracePayloadApplyOutcome::QueuedFamily
         } else {
             match self.coordinator.route_command(command).await {
-                Ok(applied) => TracePayloadApplyOutcome::Applied(Box::new(applied)),
+                Ok(applied) => {
+                    if let Some(family) =
+                        applied.command.family_key.as_ref().map(|key| key.0.clone())
+                    {
+                        // The command is applied to family state, but its
+                        // side-effect pass is unbounded git work: sequence it
+                        // so drains execute it off-worker, ordered by the
+                        // command's start time and serialized with the
+                        // family's other passes (#2252).
+                        let commit_file_timestamp_snapshots =
+                            Self::start_commit_file_timestamp_snapshots_for_command(
+                                &applied.command,
+                            );
+                        let started_at_ns = applied.command.started_at_ns;
+                        self.append_family_sequencer_entry(
+                            &family,
+                            started_at_ns,
+                            FamilySequencerEntry::AppliedSideEffects {
+                                applied: Box::new(applied),
+                                commit_file_timestamp_snapshots,
+                            },
+                        )?;
+                        family_to_drain_after_clear = Some(family);
+                        TracePayloadApplyOutcome::QueuedFamily
+                    } else {
+                        TracePayloadApplyOutcome::None
+                    }
+                }
                 Err(error) => {
                     let _ = self.clear_trace_root_tracking(&root_sid);
                     return Err(error);
@@ -6554,8 +7506,7 @@ impl ActorDaemonCoordinator {
             }
         };
         self.clear_trace_root_tracking(&root_sid)?;
-        self.drain_ready_family_sequencers_after_root_cleared(family_to_drain_after_clear)
-            .await?;
+        self.schedule_ready_family_drains_after_root_cleared(family_to_drain_after_clear);
         Ok(outcome)
     }
 
@@ -6563,45 +7514,7 @@ impl ActorDaemonCoordinator {
         if !is_trace_payload(&payload) {
             return Ok(());
         }
-        match self.apply_trace_payload_to_state(payload).await? {
-            TracePayloadApplyOutcome::None | TracePayloadApplyOutcome::QueuedFamily => {}
-            TracePayloadApplyOutcome::Applied(applied) => {
-                if let Some(family) = applied.command.family_key.as_ref().map(|key| key.0.clone()) {
-                    self.begin_family_effect(&family)?;
-                    let mut commit_file_timestamp_snapshots =
-                        Self::start_commit_file_timestamp_snapshots_for_command(&applied.command);
-                    let result = self
-                        .maybe_apply_side_effects_for_applied_command(
-                            Some(&family),
-                            &applied,
-                            &mut commit_file_timestamp_snapshots,
-                        )
-                        .await;
-                    let _ = self.end_family_effect(&family);
-                    if let Err(error) = &result {
-                        let _ = self.record_side_effect_error(&family, applied.seq, error);
-                        tracing::error!(
-                            %error,
-                            %family,
-                            seq = applied.seq,
-                            "async side-effect error"
-                        );
-                    }
-                    if let Err(error) =
-                        self.append_command_completion_log(&family, &applied, &result, applied.seq)
-                    {
-                        let _ = self.record_side_effect_error(&family, applied.seq, &error);
-                        tracing::error!(
-                            %error,
-                            %family,
-                            seq = applied.seq,
-                            "async completion log write failed"
-                        );
-                    }
-                }
-            }
-        }
-
+        let _ = self.apply_trace_payload_to_state(payload).await?;
         Ok(())
     }
 
@@ -6670,31 +7583,44 @@ impl ActorDaemonCoordinator {
         }
     }
 
-    async fn sync_family(&self, repo_working_dir: String) -> Result<FamilyStatus, GitAiError> {
+    async fn sync_family(
+        self: &Arc<Self>,
+        repo_working_dir: String,
+    ) -> Result<FamilyStatus, GitAiError> {
         let checkpoint_target = self.next_checkpoint_receipt_seq.load(Ordering::Acquire) as u64;
         self.wait_for_checkpoint_admission_through(checkpoint_target)
             .await;
         self.wait_for_no_unadmitted_checkpoints().await;
         let family = self.backend.resolve_family(Path::new(&repo_working_dir))?;
-        self.wait_for_trace_ingest_processed_through().await;
+        self.wait_for_trace_ingest_processed_through_family(&family.0)
+            .await;
 
-        let exec_lock = self.side_effect_exec_lock(&family.0)?;
         loop {
             self.wait_for_no_unadmitted_checkpoints().await;
-            let guard = exec_lock.lock().await;
-            self.drain_ready_family_sequencer_entries_locked(&family.0)
-                .await?;
-            if self.unadmitted_checkpoints.load(Ordering::Acquire) == 0 {
-                drop(guard);
+            // Drain every family, not just the synced one: side-effect
+            // passes can write into other repositories (`git push <path>`
+            // pushes authorship notes into the destination repo), and before
+            // side effects ran detached the global ingest watermark implied
+            // all already-ingested passes had completed. Ready entries are
+            // executed here or by their detached drains (serialized per
+            // family by the exec lock); passes already handed off are
+            // visible via the effect registrations they take before the
+            // watermark advances (#2252). Entries fail-closed behind a
+            // still-open trace root stay queued without blocking this loop,
+            // exactly as they did pre-detachment.
+            self.drain_all_ready_family_sequencers().await?;
+            if self.unadmitted_checkpoints.load(Ordering::Acquire) == 0
+                && !self.has_inflight_family_effects()
+            {
                 break;
             }
-            drop(guard);
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
         self.status_for_family(repo_working_dir).await
     }
 
-    async fn drain_accepted_checkpoints(&self) -> Result<(), GitAiError> {
+    async fn drain_accepted_checkpoints(self: &Arc<Self>) -> Result<(), GitAiError> {
         loop {
             let checkpoint_target = self.next_checkpoint_receipt_seq.load(Ordering::Acquire) as u64;
             self.wait_for_checkpoint_admission_through(checkpoint_target)
@@ -6703,7 +7629,11 @@ impl ActorDaemonCoordinator {
             self.wait_for_trace_ingest_processed_through().await;
             self.drain_all_ready_family_sequencers().await?;
 
-            if self.outstanding_checkpoint_state().0 == 0 {
+            // Detached side-effect passes (drains and non-sequencer
+            // commands) are invisible to the sequencer map once their
+            // entries are popped; exiting while one is in flight would let
+            // process teardown kill it mid-write (#2252).
+            if self.outstanding_checkpoint_state().0 == 0 && !self.has_inflight_family_effects() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -6715,7 +7645,7 @@ impl ActorDaemonCoordinator {
     /// Progress is logged every few seconds. Returns an `AwaitResult` describing
     /// whether the daemon was idle before the timeout and how much telemetry
     /// (if any) is still pending.
-    async fn await_completion(&self, timeout_secs: u64) -> AwaitResult {
+    async fn await_completion(self: &Arc<Self>, timeout_secs: u64) -> AwaitResult {
         use tokio::time::{Duration, Instant, timeout};
 
         let start = Instant::now();
@@ -6875,7 +7805,7 @@ impl ActorDaemonCoordinator {
         {
             return true;
         }
-        if self.has_open_trace_roots_that_may_mutate_refs() {
+        if self.has_open_mutating_roots_holding_fence() {
             return true;
         }
         if let Ok(map) = self.inflight_effects_by_family.lock()
@@ -6910,9 +7840,14 @@ impl ActorDaemonCoordinator {
         Ok(())
     }
 
-    async fn handle_control_request(&self, request: ControlRequest) -> ControlResponse {
+    async fn handle_control_request(self: &Arc<Self>, request: ControlRequest) -> ControlResponse {
         let result = match request {
             ControlRequest::Ping => Ok(ControlResponse::ok(None, None)),
+            ControlRequest::StatusDaemon => {
+                serde_json::to_value(crate::daemon::health::DaemonHealthSnapshot::capture(self))
+                    .map(|v| ControlResponse::ok(None, Some(v)))
+                    .map_err(GitAiError::from)
+            }
             ControlRequest::CheckpointRun { .. } => Err(GitAiError::Generic(
                 "checkpoint.run requires the framed checkpoint transport".to_string(),
             )),
@@ -7266,13 +8201,7 @@ fn control_listener_loop_actor(
             if std::thread::Builder::new()
                 .spawn(move || {
                     if let Err(e) = handle_control_connection_actor(stream, coord, handle) {
-                        tracing::error!(
-                            component = "daemon",
-                            phase = "control_receive",
-                            reason = "connection_error",
-                            error = %e,
-                            "daemon control connection failed"
-                        );
+                        log_control_connection_failure(&e);
                     }
                 })
                 .is_err()
@@ -7438,11 +8367,40 @@ fn handle_windows_control_pipe_connection(
     let mut reader = BufReader::new(&mut server);
     if let Err(e) = handle_control_connection_actor_reader(&mut reader, coordinator, runtime_handle)
     {
+        log_control_connection_failure(&e);
+    }
+}
+
+fn connection_error_is_peer_disconnect(error: &GitAiError) -> bool {
+    matches!(
+        error,
+        GitAiError::IoError(io_error)
+            if matches!(
+                io_error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+            ) || (cfg!(target_os = "macos") && io_error.kind() == io::ErrorKind::InvalidInput)
+    )
+}
+
+fn log_control_connection_failure(error: &GitAiError) {
+    if connection_error_is_peer_disconnect(error) {
+        tracing::warn!(
+            component = "daemon",
+            phase = "control_receive",
+            reason = "peer_gone",
+            "daemon control connection dropped by peer"
+        );
+    } else {
         tracing::error!(
             component = "daemon",
             phase = "control_receive",
             reason = "connection_error",
-            error = %e,
+            error = %error,
             "daemon control connection failed"
         );
     }
@@ -7456,11 +8414,7 @@ fn handle_control_connection_actor(
 ) -> Result<(), GitAiError> {
     stream
         .set_recv_timeout(Some(DAEMON_CONTROL_RECEIVE_TIMEOUT))
-        .map_err(|error| {
-            GitAiError::Generic(format!(
-                "failed setting daemon control receive timeout: {error}"
-            ))
-        })?;
+        .map_err(GitAiError::IoError)?;
     let mut reader = BufReader::new(stream);
     handle_control_connection_actor_reader(&mut reader, coordinator, runtime_handle)
 }
@@ -7561,14 +8515,24 @@ fn handle_control_connection_actor_reader<R: Read + Write>(
                 let body = match read_checkpoint_body(reader, reservation.body_bytes()) {
                     Ok(body) => body,
                     Err(error) => {
-                        tracing::error!(
-                            component = "daemon",
-                            phase = "checkpoint_receive",
-                            reason = "body_receive_failed",
-                            body_bytes,
-                            %error,
-                            "failed receiving checkpoint body"
-                        );
+                        if connection_error_is_peer_disconnect(&error) {
+                            tracing::warn!(
+                                component = "daemon",
+                                phase = "checkpoint_receive",
+                                reason = "peer_gone",
+                                body_bytes,
+                                "checkpoint sender disconnected during body receive"
+                            );
+                        } else {
+                            tracing::error!(
+                                component = "daemon",
+                                phase = "checkpoint_receive",
+                                reason = "body_receive_failed",
+                                body_bytes,
+                                %error,
+                                "failed receiving checkpoint body"
+                            );
+                        }
                         return Err(error);
                     }
                 };
@@ -7721,7 +8685,10 @@ fn write_control_response<W: Write>(
 fn trace_listener_loop_actor(
     trace_socket_path: PathBuf,
     coordinator: Arc<ActorDaemonCoordinator>,
+    restart_history_path: PathBuf,
 ) -> Result<(), GitAiError> {
+    #[cfg(windows)]
+    let _ = restart_history_path;
     #[cfg(not(windows))]
     {
         remove_socket_if_exists(&trace_socket_path)?;
@@ -7730,6 +8697,7 @@ fn trace_listener_loop_actor(
             .create_sync()
             .map_err(|e| GitAiError::Generic(format!("failed binding trace socket: {}", e)))?;
         set_socket_owner_only(&trace_socket_path)?;
+        let mut consecutive_spawn_failures = 0usize;
         for stream in listener.incoming() {
             if coordinator.is_shutting_down() {
                 break;
@@ -7737,98 +8705,26 @@ fn trace_listener_loop_actor(
             let Ok(stream) = stream else {
                 continue;
             };
-            // Raise the receive buffer on each accepted connection. Unlike TCP,
-            // a Unix-domain listener's SO_RCVBUF is not inherited by accepted
-            // connections, so this per-connection call is what takes effect.
-            if let Err(error) = set_trace_socket_recv_buffer(&stream) {
-                tracing::debug!(%error, "trace connection recv buffer setup failed");
-            }
-            if let Err(error) = coordinator.trace_unidentified_connection_opened() {
-                tracing::debug!(%error, "trace connection open bookkeeping error");
-                continue;
-            }
-            if let Err(error) =
-                stream.set_recv_timeout(Some(TRACE_CONNECTION_BOOTSTRAP_READ_TIMEOUT))
-            {
-                tracing::debug!(%error, "trace connection bootstrap timeout setup failed");
-            }
-            let mut reader = BufReader::new(stream);
-            let mut observed_roots = std::collections::BTreeSet::new();
-            match bootstrap_trace_connection_actor_reader(
-                &mut reader,
-                coordinator.clone(),
-                &mut observed_roots,
-            ) {
-                Ok(TraceConnectionBootstrap::Eof) => {
-                    if let Err(error) =
-                        finalize_trace_connection_roots(coordinator.clone(), observed_roots)
-                    {
-                        tracing::debug!(
-                            %error,
-                            "trace connection close bookkeeping error"
-                        );
-                    }
-                    continue;
-                }
-                Ok(TraceConnectionBootstrap::Stop) => {
-                    if let Err(error) =
-                        finalize_trace_connection_roots(coordinator.clone(), observed_roots)
-                    {
-                        tracing::debug!(
-                            %error,
-                            "trace connection close bookkeeping error"
-                        );
-                    }
-                    continue;
-                }
-                Ok(TraceConnectionBootstrap::Continue) => {}
-                Err(error) => {
-                    tracing::debug!(%error, "trace connection bootstrap error");
-                    if let Err(error) =
-                        finalize_trace_connection_roots(coordinator.clone(), observed_roots)
-                    {
-                        tracing::debug!(
-                            %error,
-                            "trace connection close bookkeeping error"
-                        );
-                    }
-                    continue;
-                }
-            }
-            if let Err(error) = reader.get_ref().set_recv_timeout(None) {
-                tracing::debug!(%error, "trace connection bootstrap timeout clear failed");
-            }
+            // Accept must not read, lock, or touch the filesystem: Git writes
+            // Trace2 synchronously and a silent peer can otherwise stall all
+            // later connections behind the listener backlog.
             #[cfg(feature = "test-support")]
-            if let Ok(raw_delay_ms) =
-                std::env::var("GIT_AI_TEST_TRACE_LISTENER_WORKER_SPAWN_DELAY_MS")
-                && let Ok(delay_ms) = raw_delay_ms.parse::<u64>()
-                && delay_ms > 0
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            let coord = coordinator.clone();
-            let observed_roots_on_spawn_failure = observed_roots.clone();
-            if std::thread::Builder::new()
-                .spawn(move || {
-                    if let Err(e) =
-                        handle_trace_connection_actor_reader(reader, coord, observed_roots)
-                    {
-                        tracing::debug!(%e, "trace connection error");
+            maybe_stall_trace_accept_loop_for_test();
+            match spawn_trace_connection_reader(stream, coordinator.clone()) {
+                Ok(()) => consecutive_spawn_failures = 0,
+                Err(_error) => {
+                    coordinator
+                        .trace_connections_dropped
+                        .fetch_add(1, Ordering::Relaxed);
+                    tracing::error!("trace listener: failed to spawn reader");
+                    consecutive_spawn_failures += 1;
+                    if consecutive_spawn_failures >= TRACE_SPAWN_FAILURE_SHUTDOWN_THRESHOLD {
+                        if let Err(error) = spawn_self_restart(&restart_history_path) {
+                            tracing::error!("failed to spawn self-restart: {}", error);
+                        }
+                        break;
                     }
-                })
-                .is_err()
-            {
-                tracing::error!("trace listener: failed to spawn handler thread");
-                if let Err(error) = finalize_trace_connection_roots(
-                    coordinator.clone(),
-                    observed_roots_on_spawn_failure,
-                ) {
-                    tracing::debug!(
-                        %error,
-                        "trace connection close bookkeeping error"
-                    );
                 }
-                break;
             }
         }
         Ok(())
@@ -7910,6 +8806,9 @@ fn windows_trace_pipe_worker_loop(
                 handle_windows_trace_pipe_connection(server, coord);
             })
             .map_err(|e| {
+                coordinator
+                    .trace_connections_dropped
+                    .fetch_add(1, Ordering::Relaxed);
                 GitAiError::Generic(format!(
                     "failed spawning trace pipe handler for {}: {}",
                     trace_socket_path.display(),
@@ -7939,72 +8838,131 @@ fn handle_windows_trace_pipe_connection(
 }
 
 #[cfg(not(windows))]
-#[allow(dead_code)]
-fn handle_trace_connection_actor(
+const TRACE_SPAWN_FAILURE_SHUTDOWN_THRESHOLD: usize = 16;
+
+#[cfg(not(windows))]
+fn spawn_trace_connection_reader(
     stream: LocalSocketStream,
     coordinator: Arc<ActorDaemonCoordinator>,
-) -> Result<(), GitAiError> {
-    coordinator.trace_unidentified_connection_opened()?;
-    let reader = BufReader::new(stream);
-    handle_trace_connection_actor_reader(reader, coordinator, std::collections::BTreeSet::new())
+) -> io::Result<()> {
+    #[cfg(feature = "test-support")]
+    if test_trace_connection_spawn_failure_injected() {
+        return Err(io::Error::other("injected trace reader spawn failure"));
+    }
+    std::thread::Builder::new()
+        .name("git-ai-trace-conn".to_string())
+        .spawn(move || run_trace_connection_reader(stream, coordinator))
+        .map(|_| ())
+}
+
+/// Test hook: wedge the accept loop on the first accepted connection, the way
+/// a production stall does (the listening socket keeps queueing connects into
+/// the backlog while nothing drains them).
+#[cfg(all(not(windows), feature = "test-support"))]
+fn maybe_stall_trace_accept_loop_for_test() {
+    use std::sync::atomic::AtomicBool;
+
+    static STALLED: AtomicBool = AtomicBool::new(false);
+    if let Ok(raw_secs) = std::env::var("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS")
+        && let Ok(secs) = raw_secs.parse::<u64>()
+        && secs > 0
+        && !STALLED.swap(true, Ordering::SeqCst)
+    {
+        std::thread::sleep(std::time::Duration::from_secs(secs));
+    }
+}
+
+#[cfg(all(not(windows), feature = "test-support"))]
+fn test_trace_connection_spawn_failure_injected() -> bool {
+    use std::sync::atomic::AtomicUsize;
+
+    static REMAINING: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+    let remaining = REMAINING.get_or_init(|| {
+        let configured = std::env::var("GIT_AI_TEST_TRACE_CONNECTION_SPAWN_FAILURES")
+            .ok()
+            .and_then(|raw| raw.parse::<usize>().ok())
+            .unwrap_or(0);
+        AtomicUsize::new(configured)
+    });
+    remaining
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+            value.checked_sub(1)
+        })
+        .is_ok()
 }
 
 #[cfg(not(windows))]
-enum TraceConnectionBootstrap {
-    Continue,
-    Stop,
-    Eof,
+fn run_trace_connection_reader(
+    stream: LocalSocketStream,
+    coordinator: Arc<ActorDaemonCoordinator>,
+) {
+    // Preserve the existing test delay but move it off the accept loop.
+    // Register before anything that can delay this thread, so a shutdown can
+    // sever the connection even while the reader is still starting up.
+    let _registration = TraceConnectionRegistration::register(&stream, coordinator.clone());
+    #[cfg(feature = "test-support")]
+    if let Ok(raw_delay_ms) = std::env::var("GIT_AI_TEST_TRACE_LISTENER_WORKER_SPAWN_DELAY_MS")
+        && let Ok(delay_ms) = raw_delay_ms.parse::<u64>()
+        && delay_ms > 0
+    {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+    }
+    if let Err(error) = set_trace_socket_recv_buffer(&stream) {
+        tracing::debug!(%error, "trace connection recv buffer setup failed");
+    }
+    if let Err(error) = coordinator.trace_unidentified_connection_opened() {
+        tracing::debug!(%error, "trace connection open bookkeeping error");
+        return;
+    }
+    // A shutdown requested before registration completed has already swept
+    // the registry; close this connection ourselves instead of parking in
+    // read until process exit.
+    if coordinator.is_shutting_down() {
+        let _ = finalize_trace_connection_roots(coordinator, std::collections::BTreeSet::new());
+        return;
+    }
+    let reader = BufReader::new(stream);
+    if let Err(error) =
+        handle_trace_connection_actor_reader(reader, coordinator, std::collections::BTreeSet::new())
+    {
+        tracing::debug!(%error, "trace connection error");
+    }
+}
+
+/// Keeps a duplicated fd of an accepted trace connection in the coordinator's
+/// registry for the lifetime of its reader thread, so shutdown can actively
+/// close the socket out from under a blocked reader/writer.
+#[cfg(not(windows))]
+struct TraceConnectionRegistration {
+    coordinator: Arc<ActorDaemonCoordinator>,
+    id: Option<u64>,
+}
+
+#[cfg(not(windows))]
+impl TraceConnectionRegistration {
+    fn register(stream: &LocalSocketStream, coordinator: Arc<ActorDaemonCoordinator>) -> Self {
+        let id = match stream {
+            LocalSocketStream::UdSocket(inner) => inner
+                .as_fd()
+                .try_clone_to_owned()
+                .ok()
+                .and_then(|fd| coordinator.register_trace_connection(fd)),
+        };
+        Self { coordinator, id }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for TraceConnectionRegistration {
+    fn drop(&mut self) {
+        if let Some(id) = self.id.take() {
+            self.coordinator.deregister_trace_connection(id);
+        }
+    }
 }
 
 struct TraceLineOutcome {
     continue_reading: bool,
-    #[cfg(not(windows))]
-    bootstrap_complete: bool,
-}
-
-#[cfg(not(windows))]
-const TRACE_CONNECTION_BOOTSTRAP_MAX_LINES: usize = 8;
-
-#[cfg(not(windows))]
-fn bootstrap_trace_connection_actor_reader<R: Read>(
-    reader: &mut BufReader<R>,
-    coordinator: Arc<ActorDaemonCoordinator>,
-    observed_roots: &mut std::collections::BTreeSet<String>,
-) -> Result<TraceConnectionBootstrap, GitAiError> {
-    for _ in 0..TRACE_CONNECTION_BOOTSTRAP_MAX_LINES {
-        let line = match read_json_line(reader) {
-            Ok(Some(line)) => line,
-            Ok(None) => return Ok(TraceConnectionBootstrap::Eof),
-            Err(error) if trace_bootstrap_read_timed_out(&error) => {
-                return Ok(TraceConnectionBootstrap::Continue);
-            }
-            Err(error) => return Err(error),
-        };
-        let Some(outcome) =
-            process_trace_connection_line(&line, coordinator.clone(), observed_roots)?
-        else {
-            continue;
-        };
-        if !outcome.continue_reading {
-            return Ok(TraceConnectionBootstrap::Stop);
-        }
-        if outcome.bootstrap_complete {
-            return Ok(TraceConnectionBootstrap::Continue);
-        }
-    }
-    Ok(TraceConnectionBootstrap::Continue)
-}
-
-#[cfg(not(windows))]
-fn trace_bootstrap_read_timed_out(error: &GitAiError) -> bool {
-    matches!(
-        error,
-        GitAiError::IoError(io_error)
-            if matches!(
-                io_error.kind(),
-                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-            )
-    )
 }
 
 fn handle_trace_connection_actor_reader<R: Read>(
@@ -8012,15 +8970,31 @@ fn handle_trace_connection_actor_reader<R: Read>(
     coordinator: Arc<ActorDaemonCoordinator>,
     mut observed_roots: std::collections::BTreeSet<String>,
 ) -> Result<(), GitAiError> {
-    while let Some(line) = read_json_line(&mut reader)? {
-        if process_trace_connection_line(&line, coordinator.clone(), &mut observed_roots)?
-            .is_some_and(|outcome| !outcome.continue_reading)
-        {
-            break;
+    let read_result = (|| {
+        while let Some(line) = read_json_line(&mut reader)? {
+            if process_trace_connection_line(&line, coordinator.clone(), &mut observed_roots)?
+                .is_some_and(|outcome| !outcome.continue_reading)
+            {
+                break;
+            }
         }
-    }
+        Ok(())
+    })();
+    // An errored read must still release root bookkeeping; otherwise a
+    // family can remain blocked behind a root that no longer has a peer.
+    let finalize_result = finalize_trace_connection_roots(coordinator, observed_roots);
+    read_result.and(finalize_result)
+}
 
-    finalize_trace_connection_roots(coordinator, observed_roots)
+fn reader_should_ingest_trace_event(event: &str) -> bool {
+    crate::daemon::trace_normalizer::INGESTED_TRACE_EVENTS.contains(&event)
+}
+
+// Git's Trace2 writer puts event first. Any other shape falls through to the
+// parsed check, so embedded user content can never be mistaken for the key.
+fn raw_trace_event_type(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix("{\"event\":\"")?;
+    Some(rest.split_once('"')?.0)
 }
 
 fn process_trace_connection_line(
@@ -8032,29 +9006,38 @@ fn process_trace_connection_line(
     if trimmed.is_empty() {
         return Ok(None);
     }
+    if let Some(event) = raw_trace_event_type(trimmed)
+        && event != TRACE_DRAIN_PROBE_EVENT
+        && !reader_should_ingest_trace_event(event)
+    {
+        return Ok(None);
+    }
     let mut parsed: Value = match serde_json::from_str(trimmed) {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
-    #[cfg(not(windows))]
-    let event = parsed
-        .get("event")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string();
-    #[cfg(not(windows))]
-    let mut bootstrap_complete = false;
+    if parsed.get("event").and_then(Value::as_str) == Some(TRACE_DRAIN_PROBE_EVENT) {
+        if let Some(probe_id) = parsed
+            .get(TRACE_DRAIN_PROBE_ID_FIELD)
+            .and_then(Value::as_u64)
+        {
+            coordinator.record_trace_drain_probe(probe_id);
+        }
+        return Ok(Some(TraceLineOutcome {
+            continue_reading: true,
+        }));
+    }
+    if !reader_should_ingest_trace_event(
+        parsed
+            .get("event")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    ) {
+        return Ok(None);
+    }
     if let Some(sid) = parsed.get("sid").and_then(Value::as_str) {
         let was_unidentified = observed_roots.is_empty();
         let root_sid = trace_root_sid(sid).to_string();
-        // `start` carries argv but not the worktree. Keep bootstrapping on the
-        // listener thread until the root `def_repo` event has been processed;
-        // that is the first point where trace augmentation can capture reflog
-        // start offsets with a concrete worktree.
-        #[cfg(not(windows))]
-        if event == "def_repo" && sid == root_sid {
-            bootstrap_complete = true;
-        }
         if observed_roots.insert(root_sid.clone()) {
             let _ = coordinator.trace_root_connection_opened(&root_sid);
         }
@@ -8069,11 +9052,7 @@ fn process_trace_connection_line(
     // issue dozens of read-only git commands per second.
     let continue_reading = !(coordinator.prepare_trace_payload_for_ingest(&mut parsed)
         && coordinator.enqueue_trace_payload(parsed).is_err());
-    Ok(Some(TraceLineOutcome {
-        continue_reading,
-        #[cfg(not(windows))]
-        bootstrap_complete,
-    }))
+    Ok(Some(TraceLineOutcome { continue_reading }))
 }
 
 fn finalize_trace_connection_roots(
@@ -8165,6 +9144,21 @@ fn daemon_max_uptime_ns() -> u128 {
 
 const DAEMON_SOCKET_HEALTH_CHECK_SECS: u64 = 30;
 
+/// A positive millisecond duration override from the environment, else
+/// `default`.
+fn env_duration_ms(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
+fn family_causal_grace() -> Duration {
+    env_duration_ms("GIT_AI_DAEMON_CAUSAL_GRACE_MS", FAMILY_CAUSAL_GRACE)
+}
+
 fn daemon_socket_health_check_interval() -> u64 {
     std::env::var("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS")
         .ok()
@@ -8177,7 +9171,22 @@ fn daemon_socket_health_check_interval() -> u64 {
 /// daemon env vars (GIT_AI_DAEMON_HOME, etc.) so it targets the same
 /// instance.  Returns Ok if the process was spawned; the caller should
 /// still request_shutdown so the current daemon exits promptly.
-fn spawn_self_restart() -> Result<(), String> {
+///
+/// Every failure-driven restart is gated by the sliding-window budget here,
+/// so no caller can bypass crash-loop protection. The budget is consumed
+/// before spawning (fail-closed on unwritable storage) and refunded when the
+/// replacement process could not actually be started, so failed launch
+/// attempts do not burn the allowance a later stall needs to self-heal.
+fn spawn_self_restart(restart_history_path: &Path) -> Result<(), String> {
+    if !consume_self_restart_budget(restart_history_path) {
+        return Err("self-restart budget exhausted; not restarting".to_string());
+    }
+    spawn_self_restart_process().inspect_err(|_| {
+        refund_self_restart_budget(restart_history_path);
+    })
+}
+
+fn spawn_self_restart_process() -> Result<(), String> {
     let exe = crate::utils::current_git_ai_exe().map_err(|e| e.to_string())?;
     tracing::info!(?exe, "spawning detached restart process");
 
@@ -8205,40 +9214,133 @@ fn spawn_self_restart() -> Result<(), String> {
         .map_err(|e| format!("failed to spawn restart process: {}", e))
 }
 
-const DAEMON_MIN_UPTIME_FOR_SELF_RESTART_SECS: u64 = 60;
-
-fn daemon_min_uptime_for_self_restart() -> u64 {
-    std::env::var("GIT_AI_DAEMON_MIN_UPTIME_FOR_RESTART_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DAEMON_MIN_UPTIME_FOR_SELF_RESTART_SECS)
+/// Best-effort removal of the most recently recorded budget entry after a
+/// spawn that produced no replacement process.
+fn refund_self_restart_budget(history_path: &Path) {
+    let Ok(contents) = fs::read_to_string(history_path) else {
+        return;
+    };
+    let Ok(mut history) = serde_json::from_str::<Vec<u64>>(&contents) else {
+        return;
+    };
+    history.pop();
+    if let Ok(serialized) = serde_json::to_string(&history) {
+        let _ = crate::mdm::utils::write_atomic(history_path, serialized.as_bytes());
+    }
 }
 
-/// Background loop that verifies the daemon's sockets are reachable by
-/// actually connecting to them.  A successful connect proves the socket file
-/// exists, points to this daemon's listener, and that the listener thread is
-/// alive and calling accept().  If either probe fails (deleted file, stale
-/// socket, hung listener), the daemon spawns a detached restart process and
-/// shuts down.
+const DAEMON_SELF_RESTART_BUDGET_MAX: usize = 5;
+const DAEMON_SELF_RESTART_BUDGET_WINDOW_SECS: u64 = 3600;
+/// Consecutive health-check failures that may be deferred for outstanding
+/// checkpoints before restarting anyway. Checkpoints drain through the same
+/// congested machinery a stalled daemon cannot run, so deferring forever
+/// would leave blocked git writers hanging.
+const SOCKET_HEALTH_MAX_CONSECUTIVE_DEFERRALS: usize = 4;
+/// Consecutive health intervals with payloads queued but the processed
+/// watermark frozen before the ingest pipeline is declared wedged. The ingest
+/// worker runs side effects inline, and a single legitimate side effect is
+/// granted up to `DAEMON_CHECKPOINT_RESPONSE_TIMEOUT` (300s) elsewhere — the
+/// stall window (~6 minutes at the default 30s interval) must comfortably
+/// exceed that so a long-but-healthy operation is never mistaken for a wedge.
+const SOCKET_HEALTH_MAX_PROCESSING_STALL_INTERVALS: usize = 12;
+
+fn daemon_self_restart_budget_max() -> usize {
+    std::env::var("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DAEMON_SELF_RESTART_BUDGET_MAX)
+}
+
+fn daemon_self_restart_budget_window_secs() -> u64 {
+    std::env::var("GIT_AI_DAEMON_SELF_RESTART_BUDGET_WINDOW_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DAEMON_SELF_RESTART_BUDGET_WINDOW_SECS)
+}
+
+/// Sliding-window self-restart budget, persisted across daemon generations in
+/// the daemon home. Returns true (and records the restart) while the window
+/// has budget left; returns false once exhausted, which is the crash-loop
+/// guard: a systemic failure (broken paths, filesystem permissions) stops
+/// producing new daemons instead of looping forever.
 ///
-/// To prevent restart loops when the underlying issue is systemic (e.g.
-/// filesystem permissions, broken paths), the daemon only self-restarts if
-/// it has been up for at least 60 seconds.  If sockets fail before that,
-/// it shuts down without restart — the next wrapper invocation will attempt
-/// to start a fresh daemon.
+/// Fails closed: a history file that cannot be read (other than not existing
+/// yet), parsed, or persisted denies the restart. The budget exists to stop
+/// crash loops from systemic breakage (full/read-only disk, broken paths) —
+/// exactly the situations in which this file becomes unreadable or
+/// unwritable, so treating those as an empty budget would disable the guard
+/// when it matters most.
+fn consume_self_restart_budget(history_path: &Path) -> bool {
+    let now_secs = (now_unix_nanos() / 1_000_000_000) as u64;
+    let window_secs = daemon_self_restart_budget_window_secs();
+    let mut history: Vec<u64> = match fs::read_to_string(history_path) {
+        Ok(contents) => match serde_json::from_str(&contents) {
+            Ok(history) => history,
+            Err(error) => {
+                // Deny this restart, but remove the corrupt file so a future
+                // daemon generation starts with a fresh budget instead of
+                // being permanently unable to self-heal.
+                tracing::error!(%error, "self-restart history is corrupt; denying restart");
+                let _ = fs::remove_file(history_path);
+                return false;
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            tracing::error!(%error, "failed reading self-restart history; denying restart");
+            return false;
+        }
+    };
+    // Future timestamps (clock skew that has since been corrected — NTP
+    // step, VM restore) are pruned too: keeping them would deny every
+    // self-restart until wall clock catches up.
+    history.retain(|ts| *ts <= now_secs && now_secs - *ts < window_secs);
+
+    if history.len() >= daemon_self_restart_budget_max() {
+        // Persist the pruned view so stale/future entries don't linger.
+        if let Ok(serialized) = serde_json::to_string(&history) {
+            let _ = crate::mdm::utils::write_atomic(history_path, serialized.as_bytes());
+        }
+        return false;
+    }
+
+    history.push(now_secs);
+    let serialized = match serde_json::to_string(&history) {
+        Ok(serialized) => serialized,
+        Err(_) => return false,
+    };
+    // Atomic replace: a daemon hard-killed mid-write must not leave a
+    // truncated file behind (which would deny all future restarts).
+    if let Err(error) = crate::mdm::utils::write_atomic(history_path, serialized.as_bytes()) {
+        tracing::error!(%error, "failed persisting self-restart history; denying restart");
+        return false;
+    }
+    true
+}
+
+/// Background loop that verifies the daemon's sockets are reachable. The
+/// control probe performs a bounded Ping request so it also proves a handler
+/// can receive and respond. The trace2 socket is verified end-to-end with a
+/// drain probe: a synthetic frame must round-trip through accept, reader
+/// spawn, read, and parse within a deadline — a connect-only check cannot see
+/// a wedged accept loop, because the listen backlog keeps accepting connects
+/// while blocked git writers pile up behind it. On failure the daemon spawns
+/// a detached restart process (subject to the sliding-window restart budget)
+/// and shuts down.
 fn daemon_socket_health_check_loop(
     coordinator: Arc<ActorDaemonCoordinator>,
     control_socket_path: PathBuf,
     trace_socket_path: PathBuf,
+    restart_history_path: PathBuf,
 ) {
-    let started = std::time::Instant::now();
     let interval = daemon_socket_health_check_interval().max(1);
-    tracing::info!(
-        interval,
-        control = %control_socket_path.display(),
-        trace = %trace_socket_path.display(),
-        "socket health check started"
-    );
+    let mut consecutive_deferrals = 0usize;
+    // Processing-stall detection: payloads queued but the processed watermark
+    // not advancing means the ingest worker (or a side effect it runs, e.g. a
+    // hung git child) is wedged even though the socket legs look healthy.
+    let mut last_processed_seq = 0usize;
+    let mut stalled_intervals = 0usize;
+    tracing::info!(interval, "socket health check started");
 
     loop {
         {
@@ -8258,50 +9360,154 @@ fn daemon_socket_health_check_loop(
             return;
         }
 
-        let control_ok =
-            local_socket_connects_with_timeout(&control_socket_path, DAEMON_SOCKET_PROBE_TIMEOUT);
-        let trace_ok =
-            local_socket_connects_with_timeout(&trace_socket_path, DAEMON_SOCKET_PROBE_TIMEOUT);
+        let control_ok = send_control_request_with_timeouts(
+            &control_socket_path,
+            &ControlRequest::Ping,
+            DAEMON_SOCKET_PROBE_TIMEOUT,
+            DAEMON_CONTROL_RESPONSE_TIMEOUT,
+        )
+        .and_then(|response| {
+            if response.ok {
+                Ok(())
+            } else {
+                Err(GitAiError::Generic(response.error.unwrap_or_else(|| {
+                    "daemon Ping returned an error".to_string()
+                })))
+            }
+        });
+        let trace_ok = trace_drain_probe_round_trip(&coordinator, &trace_socket_path);
 
-        if control_ok.is_err() || trace_ok.is_err() {
+        let queued_payloads = coordinator.queued_trace_payloads.load(Ordering::Relaxed);
+        let processed_seq = coordinator
+            .processed_trace_ingest_seq
+            .load(Ordering::Acquire);
+        if queued_payloads > 0 && processed_seq == last_processed_seq {
+            stalled_intervals += 1;
+        } else {
+            stalled_intervals = 0;
+        }
+        last_processed_seq = processed_seq;
+        let processing_stalled = stalled_intervals >= SOCKET_HEALTH_MAX_PROCESSING_STALL_INTERVALS;
+
+        if control_ok.is_err() || trace_ok.is_err() || processing_stalled {
+            // A probe failure caused by a shutdown that started mid-check
+            // (readers severed, teardown underway) must not consume budget
+            // or resurrect a daemon the user just stopped.
+            if coordinator.is_shutting_down() {
+                return;
+            }
             let (outstanding_checkpoints, retained_checkpoint_bytes) =
                 coordinator.outstanding_checkpoint_state();
-            if outstanding_checkpoints > 0 {
+            if should_defer_restart_for_checkpoints(outstanding_checkpoints, consecutive_deferrals)
+            {
+                consecutive_deferrals += 1;
                 tracing::error!(
                     component = "daemon",
                     phase = "socket_health",
                     reason = "restart_deferred_for_checkpoints",
                     outstanding_checkpoints,
                     retained_checkpoint_bytes,
-                    control = %control_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
-                    trace = %trace_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
+                    consecutive_deferrals,
+                    control_failed = control_ok.is_err(),
+                    trace_failed = trace_ok.is_err(),
                     "socket health restart deferred while accepted checkpoints remain"
                 );
                 continue;
             }
-            let uptime = started.elapsed();
-            let min_uptime = std::time::Duration::from_secs(daemon_min_uptime_for_self_restart());
 
-            if uptime >= min_uptime {
-                tracing::warn!(
-                    control = %control_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
-                    trace = %trace_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
-                    "socket health check failed, spawning restart and shutting down"
-                );
-                if let Err(e) = spawn_self_restart() {
-                    tracing::error!("failed to spawn self-restart: {}", e);
+            match spawn_self_restart(&restart_history_path) {
+                Ok(()) => {
+                    tracing::warn!(
+                        control_failed = control_ok.is_err(),
+                        trace_failed = trace_ok.is_err(),
+                        processing_stalled,
+                        queued_payloads,
+                        stalled_intervals,
+                        "daemon health check failed, spawning restart and shutting down"
+                    );
                 }
-            } else {
-                tracing::warn!(
-                    control = %control_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
-                    trace = %trace_ok.err().map(|e| e.to_string()).unwrap_or_else(|| "ok".into()),
-                    uptime_secs = uptime.as_secs(),
-                    "socket health check failed within minimum uptime, shutting down without restart"
-                );
+                Err(e) => {
+                    tracing::error!(
+                        component = "daemon",
+                        phase = "socket_health",
+                        reason = "restart_not_spawned",
+                        control_failed = control_ok.is_err(),
+                        trace_failed = trace_ok.is_err(),
+                        processing_stalled,
+                        queued_payloads,
+                        stalled_intervals,
+                        "daemon health check failed; shutting down without restart: {}",
+                        e
+                    );
+                }
             }
             coordinator.request_shutdown();
             return;
         }
+        consecutive_deferrals = 0;
+    }
+}
+
+/// Whether a failed health check should be deferred because accepted
+/// checkpoints are still retained. Deferral is bounded: checkpoints drain
+/// through the same machinery a stalled daemon cannot run, so unbounded
+/// deferral would leave blocked git writers hanging forever.
+fn should_defer_restart_for_checkpoints(
+    outstanding_checkpoints: usize,
+    consecutive_deferrals: usize,
+) -> bool {
+    outstanding_checkpoints > 0 && consecutive_deferrals < SOCKET_HEALTH_MAX_CONSECUTIVE_DEFERRALS
+}
+
+const TRACE_DRAIN_PROBE_DEADLINE: Duration = Duration::from_secs(5);
+
+fn daemon_trace_drain_probe_deadline() -> Duration {
+    env_duration_ms(
+        "GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS",
+        TRACE_DRAIN_PROBE_DEADLINE,
+    )
+}
+
+/// End-to-end trace drain health probe: connect to the trace socket, write
+/// one synthetic probe frame, and require a reader thread to have parsed it
+/// within the deadline. Proves the daemon is actually draining trace2 input,
+/// not merely holding a connectable listening socket.
+fn trace_drain_probe_round_trip(
+    coordinator: &Arc<ActorDaemonCoordinator>,
+    trace_socket_path: &Path,
+) -> Result<(), GitAiError> {
+    let deadline = daemon_trace_drain_probe_deadline();
+    let probe_id = coordinator.issue_trace_drain_probe_id();
+    let mut stream =
+        open_local_socket_stream_with_timeout(trace_socket_path, DAEMON_SOCKET_PROBE_TIMEOUT)?;
+    let payload = serde_json::json!({
+        "event": TRACE_DRAIN_PROBE_EVENT,
+        TRACE_DRAIN_PROBE_ID_FIELD: probe_id,
+    });
+    let line = format!("{}\n", payload);
+    write_all_daemon_client_stream(&mut stream, trace_socket_path, line.as_bytes())?;
+    drop(stream);
+
+    let started = std::time::Instant::now();
+    loop {
+        if coordinator.trace_drain_probe_watermark() >= probe_id {
+            return Ok(());
+        }
+        // A shutdown severs reader connections, so the probe can no longer
+        // complete; bail out instead of burning the rest of the deadline.
+        if coordinator.is_shutting_down() {
+            return Err(GitAiError::Generic(
+                "daemon began shutting down during trace drain probe".to_string(),
+            ));
+        }
+        if started.elapsed() >= deadline {
+            return Err(GitAiError::Generic(format!(
+                "trace drain probe {} not observed within {}ms",
+                probe_id,
+                deadline.as_millis()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -8381,11 +9587,13 @@ fn daemon_update_check_loop(coordinator: Arc<ActorDaemonCoordinator>, started_at
             Ok(DaemonUpdateCheckResult::UpdateReady) => {
                 let (outstanding_checkpoints, retained_checkpoint_bytes) =
                     coordinator.outstanding_checkpoint_state();
-                if outstanding_checkpoints > 0 {
+                // Also defer while queued or executing attribution work
+                // remains: process teardown would abandon it (#2252).
+                if coordinator.has_pending_attribution_work() {
                     tracing::info!(
                         outstanding_checkpoints,
                         retained_checkpoint_bytes,
-                        "update restart deferred while accepted checkpoints remain"
+                        "update restart deferred while attribution work remains"
                     );
                 } else {
                     tracing::info!("update check: newer version available, requesting shutdown");
@@ -8405,11 +9613,13 @@ fn daemon_update_check_loop(coordinator: Arc<ActorDaemonCoordinator>, started_at
         if uptime_ns >= daemon_max_uptime_ns() {
             let (outstanding_checkpoints, retained_checkpoint_bytes) =
                 coordinator.outstanding_checkpoint_state();
-            if outstanding_checkpoints > 0 {
+            // Also defer while queued or executing attribution work
+            // remains: process teardown would abandon it (#2252).
+            if coordinator.has_pending_attribution_work() {
                 tracing::info!(
                     outstanding_checkpoints,
                     retained_checkpoint_bytes,
-                    "uptime restart deferred while accepted checkpoints remain"
+                    "uptime restart deferred while attribution work remains"
                 );
             } else {
                 tracing::info!("uptime exceeded max, requesting restart");
@@ -8537,6 +9747,10 @@ pub(crate) async fn run_daemon(config: DaemonConfig) -> Result<DaemonExitAction,
     remove_socket_if_exists(&config.control_socket_path)?;
 
     let mut coordinator_inner = ActorDaemonCoordinator::new();
+    coordinator_inner.self_heal_count.store(
+        self_heal_count_from_history(&self_restart_history_path(&config)),
+        Ordering::Relaxed,
+    );
 
     // Spawn the telemetry worker inside the daemon's tokio runtime.
     let telemetry_handle = crate::daemon::telemetry_worker::spawn_telemetry_worker();
@@ -8604,9 +9818,10 @@ pub(crate) async fn run_daemon(config: DaemonConfig) -> Result<DaemonExitAction,
 
     let trace_coord = coordinator.clone();
     let trace_shutdown_coord = coordinator.clone();
+    let trace_restart_history = self_restart_history_path(&config);
     let trace_thread = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            trace_listener_loop_actor(trace_socket_path, trace_coord)
+            trace_listener_loop_actor(trace_socket_path, trace_coord, trace_restart_history)
         }));
         match result {
             Ok(Ok(())) => {}
@@ -8630,11 +9845,27 @@ pub(crate) async fn run_daemon(config: DaemonConfig) -> Result<DaemonExitAction,
     let health_coord = coordinator.clone();
     let health_control = config.control_socket_path.clone();
     let health_trace = config.trace_socket_path.clone();
+    let health_restart_history = self_restart_history_path(&config);
     let health_thread = std::thread::spawn(move || {
-        daemon_socket_health_check_loop(health_coord, health_control, health_trace);
+        daemon_socket_health_check_loop(
+            health_coord,
+            health_control,
+            health_trace,
+            health_restart_history,
+        );
     });
 
+    spawn_shutdown_deadline_enforcer(coordinator.clone(), self_restart_history_path(&config));
+
     coordinator.wait_for_shutdown().await;
+
+    #[cfg(feature = "test-support")]
+    if let Ok(raw_hang_secs) = std::env::var("GIT_AI_TEST_SHUTDOWN_HANG_SECS")
+        && let Ok(hang_secs) = raw_hang_secs.parse::<u64>()
+        && hang_secs > 0
+    {
+        std::thread::sleep(std::time::Duration::from_secs(hang_secs));
+    }
 
     // Best-effort wake listeners to allow clean process exit.
     // Connect to each socket to unblock `accept()`.  If the socket files
@@ -8683,9 +9914,90 @@ pub(crate) async fn run_daemon(config: DaemonConfig) -> Result<DaemonExitAction,
     remove_pid_metadata(&config)?;
 
     let action = coordinator.shutdown_action();
+    // Tells the shutdown deadline enforcer that teardown finished: whatever
+    // runs after this (restart spawn, pending self-update) must not be killed.
+    coordinator.teardown_complete.store(true, Ordering::Release);
     tracing::info!(?action, "daemon shutdown complete");
 
     Ok(action)
+}
+
+const DAEMON_SHUTDOWN_DEADLINE_SECS: u64 = 5;
+
+fn daemon_shutdown_deadline() -> Duration {
+    std::env::var("GIT_AI_DAEMON_SHUTDOWN_DEADLINE_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(Duration::from_secs(DAEMON_SHUTDOWN_DEADLINE_SECS))
+}
+
+/// Terminal backstop for invariant "git is never blocked": once shutdown is
+/// requested, the process must actually exit so the OS closes every socket fd
+/// and releases any git process still blocked writing trace2. If graceful
+/// teardown wedges past the deadline, force the exit (spawning the restart
+/// the wedged teardown would have performed).
+fn spawn_shutdown_deadline_enforcer(
+    coordinator: Arc<ActorDaemonCoordinator>,
+    restart_history_path: PathBuf,
+) {
+    let _ = std::thread::Builder::new()
+        .name("git-ai-shutdown-enforcer".to_string())
+        .spawn(move || {
+            {
+                let mut guard = coordinator
+                    .shutdown_condvar_mutex
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                while !coordinator.is_shutting_down() {
+                    guard = coordinator
+                        .shutdown_condvar
+                        .wait(guard)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            std::thread::sleep(daemon_shutdown_deadline());
+            if coordinator.teardown_complete.load(Ordering::Acquire) {
+                return;
+            }
+            tracing::error!(
+                component = "daemon",
+                phase = "shutdown",
+                "daemon teardown exceeded its deadline; forcing process exit"
+            );
+            if matches!(
+                coordinator.shutdown_action(),
+                DaemonExitAction::Restart | DaemonExitAction::RestartAfterUpdate
+            ) && let Err(e) = spawn_self_restart(&restart_history_path)
+            {
+                tracing::error!("failed to spawn self-restart: {}", e);
+            }
+            std::process::exit(70);
+        });
+}
+
+fn self_restart_history_path(config: &DaemonConfig) -> PathBuf {
+    config
+        .lock_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("self_restart_history.json")
+}
+
+fn self_heal_count_from_history(history_path: &Path) -> u64 {
+    let Ok(contents) = fs::read_to_string(history_path) else {
+        return 0;
+    };
+    let Ok(history) = serde_json::from_str::<Vec<u64>>(&contents) else {
+        return 0;
+    };
+    let now = (now_unix_nanos() / 1_000_000_000) as u64;
+    history
+        .into_iter()
+        .filter(|at| {
+            *at <= now && now.saturating_sub(*at) <= daemon_self_restart_budget_window_secs()
+        })
+        .count() as u64
 }
 
 fn checkpoint_control_timeout_uses_ci_or_test_budget() -> bool {
@@ -9499,6 +10811,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_attribution_work_fence_ignores_idle_pending_roots() {
+        let coord = ActorDaemonCoordinator::new();
+        assert!(
+            !coord.has_pending_attribution_work(),
+            "an idle daemon must not defer automatic restarts"
+        );
+
+        // An idle interactive command (PendingRoot placeholder, e.g. a rebase
+        // waiting on an editor) must not defer restarts forever.
+        coord
+            .append_pending_root_entry("family-a", "pending-root-1", 10)
+            .expect("append pending root");
+        assert!(
+            !coord.has_pending_attribution_work(),
+            "a PendingRoot placeholder alone must not defer restarts"
+        );
+
+        // Actionable sequencer entries must defer: a restart would abandon
+        // the queued attribution pass before its drain registers an effect.
+        coord
+            .append_family_sequencer_entry("family-b", 20, FamilySequencerEntry::Canceled)
+            .expect("append actionable entry");
+        assert!(
+            coord.has_pending_attribution_work(),
+            "queued sequencer entries must defer restarts"
+        );
+        coord
+            .family_sequencers_by_family
+            .lock()
+            .unwrap()
+            .remove("family-b");
+        assert!(!coord.has_pending_attribution_work());
+
+        // Executing side-effect passes must defer too.
+        {
+            let _effect = coord.begin_family_effect_guarded("family-c");
+            assert!(
+                coord.has_pending_attribution_work(),
+                "in-flight side-effect passes must defer restarts"
+            );
+        }
+        assert!(
+            !coord.has_pending_attribution_work(),
+            "the effect guard must release the fence on drop"
+        );
+    }
+
+    #[tokio::test]
     async fn draining_an_unknown_family_does_not_retain_empty_sequencer_state() {
         let coord = ActorDaemonCoordinator::new();
 
@@ -9541,7 +10901,8 @@ mod tests {
         );
 
         let mut truncated = std::io::BufReader::new(std::io::Cursor::new(b"bod".to_vec()));
-        assert!(read_checkpoint_body(&mut truncated, 4).is_err());
+        let error = read_checkpoint_body(&mut truncated, 4).expect_err("truncated body");
+        assert!(connection_error_is_peer_disconnect(&error));
 
         let mut missing_delimiter =
             std::io::BufReader::new(std::io::Cursor::new(b"body!".to_vec()));
@@ -10030,7 +11391,7 @@ mod tests {
 
     #[tokio::test]
     async fn mutating_pending_root_is_created_when_repo_and_argv_arrive_on_different_events() {
-        let coord = ActorDaemonCoordinator::new();
+        let coord = Arc::new(ActorDaemonCoordinator::new());
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         let init = std::process::Command::new("git")
@@ -10165,12 +11526,26 @@ mod tests {
         coord
             .record_trace_connection_close(&[sid.to_string()])
             .unwrap();
+        // The reader-side close keeps a mutating root registered until the
+        // ingest worker processes its queued frames and close marker, so the
+        // fence must still hold across the reader/worker gap (#2252).
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                coord.wait_for_trace_ingest_processed_through()
+            )
+            .await
+            .is_err(),
+            "checkpoint fence must hold until the worker processes the root's close marker"
+        );
+
+        coord.clear_trace_root_tracking(sid).unwrap();
         tokio::time::timeout(
             Duration::from_secs(1),
             coord.wait_for_trace_ingest_processed_through(),
         )
         .await
-        .expect("checkpoint fence should pass once the mutating trace root closes");
+        .expect("checkpoint fence should pass once the worker has processed the root's close");
     }
 
     #[tokio::test]
@@ -10209,6 +11584,867 @@ mod tests {
         coord.request_shutdown();
     }
 
+    #[test]
+    fn trace_sid_pid_parses_real_trace2_sid() {
+        assert_eq!(
+            trace_sid_pid("20260903T230057.647295Z-H68dbce90-P001cc228"),
+            Some(0x001c_c228)
+        );
+        assert_eq!(
+            trace_sid_pid(
+                "20260903T230057.647295Z-H68dbce90-P001cc228/20260903T230058.100000Z-H68dbce90-P001cc2f0"
+            ),
+            Some(0x001c_c228),
+            "child sids resolve to the root process"
+        );
+        assert_eq!(
+            trace_sid_pid("20260411T120000.000000-Punfinished-root"),
+            None
+        );
+        assert_eq!(trace_sid_pid("no-pid-here"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_alive_distinguishes_live_reaped_and_foreign_processes() {
+        assert!(process_alive(std::process::id()), "this process is alive");
+        assert!(
+            process_alive(1),
+            "a process we may not signal (EPERM) is still alive"
+        );
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived process");
+        child.wait().expect("reap the short-lived process");
+        assert!(!process_alive(child.id()), "a reaped process is gone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn process_alive_distinguishes_live_and_reaped_processes() {
+        assert!(process_alive(std::process::id()), "this process is alive");
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn a short-lived process");
+        child.wait().expect("reap the short-lived process");
+        assert!(!process_alive(child.id()), "a reaped process is gone");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn process_alive_treats_zombies_as_gone() {
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived process");
+        let started = std::time::Instant::now();
+        while !process_is_zombie(child.id()) {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "child never exited"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !process_alive(child.id()),
+            "an exited but unreaped process has finished writing: it is gone"
+        );
+        child.wait().unwrap();
+    }
+
+    /// A root sid whose pid is this test process: alive for as long as the
+    /// test runs, standing in for a git command blocked in an editor or hook.
+    fn alive_root_sid(tag: &str) -> String {
+        format!("20260411T120000.000000-H{tag}-P{:x}", std::process::id())
+    }
+
+    /// Opens a mutating `git commit` root on the reader side only (no ingest
+    /// worker needed). Without a worktree it is unattributed and fences
+    /// every family.
+    fn open_unattributed_commit_root(coord: &ActorDaemonCoordinator, sid: &str) {
+        coord.trace_root_connection_opened(sid).unwrap();
+        let mut start = serde_json::json!({
+            "event": "start",
+            "sid": sid,
+            "argv": ["git", "commit", "-m", "blocked"],
+            "time_ns": 1u64,
+        });
+        assert!(coord.prepare_trace_payload_for_ingest(&mut start));
+    }
+
+    /// The reader consumes the root's `atexit` frame: the process is done and
+    /// its final frame is queued for the worker.
+    fn read_root_atexit(coord: &ActorDaemonCoordinator, sid: &str) {
+        let mut atexit = serde_json::json!({
+            "event": "atexit",
+            "sid": sid,
+            "code": 0,
+            "time_ns": 2u64,
+        });
+        assert!(coord.prepare_trace_payload_for_ingest(&mut atexit));
+    }
+
+    /// Opens a mutating root running `argv` attributed to `repo`, so the
+    /// reader records its family and its reflog start offsets.
+    fn open_attributed_root(coord: &ActorDaemonCoordinator, sid: &str, repo: &Path, argv: &[&str]) {
+        open_attributed_root_started_at(coord, sid, repo, argv, now_unix_nanos());
+    }
+
+    /// Like `open_attributed_root`, with the root's `start` frame stamped at
+    /// `started_at_ns` on git's clock.
+    fn open_attributed_root_started_at(
+        coord: &ActorDaemonCoordinator,
+        sid: &str,
+        repo: &Path,
+        argv: &[&str],
+        started_at_ns: u128,
+    ) {
+        coord.trace_root_connection_opened(sid).unwrap();
+        let mut start = serde_json::json!({
+            "event": "start",
+            "sid": sid,
+            "argv": argv,
+            "worktree": repo,
+            "time_ns": started_at_ns as u64,
+        });
+        assert!(coord.prepare_trace_payload_for_ingest(&mut start));
+    }
+
+    fn open_attributed_commit_root(coord: &ActorDaemonCoordinator, sid: &str, repo: &Path) {
+        open_attributed_root(coord, sid, repo, &["git", "commit", "-m", "running"]);
+    }
+
+    /// A ref write in `repo` that bypasses trace2, standing in for the write
+    /// a still-running root performs.
+    fn init_test_family(
+        coord: &ActorDaemonCoordinator,
+        temp: &tempfile::TempDir,
+    ) -> (PathBuf, String) {
+        run_git_for_test(temp.path(), &["init", "repo"]);
+        let repo = temp.path().join("repo");
+        let family = coord.backend.resolve_family(&repo).unwrap().0;
+        (repo, family)
+    }
+
+    fn commit_untraced(repo: &Path) {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args([
+                "-c",
+                "user.email=t@example.com",
+                "-c",
+                "user.name=t",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "write",
+            ])
+            .env("GIT_TRACE2_EVENT", "0")
+            .output()
+            .expect("git commit should run");
+        assert!(
+            output.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// Appends a completed rebase keyed at the current clock, so it follows
+    /// every root opened earlier in the test.
+    fn append_ready_rebase(coord: &ActorDaemonCoordinator, family: &str) {
+        coord
+            .append_family_sequencer_entry(
+                family,
+                now_unix_nanos(),
+                FamilySequencerEntry::ReadyCommand(Box::new(test_rebase_command(&[], Vec::new()))),
+            )
+            .unwrap();
+    }
+
+    fn is_fenced(disposition: FamilyFrontDisposition) -> bool {
+        matches!(disposition, FamilyFrontDisposition::Fenced { .. })
+    }
+
+    #[tokio::test]
+    async fn family_fence_releases_after_grace_when_root_process_is_alive() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("alive");
+        open_unattributed_commit_root(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+        assert!(
+            is_fenced(coord.family_front_entry_disposition("family-a")),
+            "a completed entry waits for an older open root within the causal grace"
+        );
+
+        tokio::time::sleep(grace * 3).await;
+        assert_eq!(
+            coord.family_front_entry_disposition("family-a"),
+            FamilyFrontDisposition::Ready,
+            "with no reflog to consult, a root whose process is alive past the grace is judged still running, not in flight"
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 1);
+
+        // Later work waits its own grace, but the heuristic release is
+        // reported once per root.
+        append_ready_rebase(&coord, "family-b");
+        assert!(is_fenced(coord.family_front_entry_disposition("family-b")));
+        tokio::time::sleep(grace * 3).await;
+        assert_eq!(
+            coord.family_front_entry_disposition("family-b"),
+            FamilyFrontDisposition::Ready
+        );
+        assert_eq!(
+            coord.causal_grace_expirations.load(Ordering::Relaxed),
+            1,
+            "a release is counted once per root"
+        );
+
+        // A root that closes before the grace expires releases without a count.
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("closed");
+        open_unattributed_commit_root(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+        assert!(is_fenced(coord.family_front_entry_disposition("family-a")));
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        assert_eq!(
+            coord.family_front_entry_disposition("family-a"),
+            FamilyFrontDisposition::Ready
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn family_fence_holds_past_grace_when_root_process_is_dead() {
+        let grace = Duration::from_millis(20);
+        let hard_cap = grace * FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER;
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let mut child = std::process::Command::new("true")
+            .spawn()
+            .expect("spawn a short-lived process");
+        child.wait().expect("reap the short-lived process");
+        let sid = format!("20260411T120000.000000-Hdead-P{:x}", child.id());
+        open_unattributed_commit_root(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+
+        tokio::time::sleep(grace * 4).await;
+        assert!(
+            is_fenced(coord.family_front_entry_disposition("family-a")),
+            "a root whose process is gone may still have frames in flight: keep holding past the grace"
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
+
+        tokio::time::sleep(hard_cap).await;
+        assert_eq!(
+            coord.family_front_entry_disposition("family-a"),
+            FamilyFrontDisposition::Ready,
+            "the hard cap bounds the wait for a root that never finishes"
+        );
+        assert_eq!(
+            coord.causal_fence_hard_cap_releases.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn finishing_root_holds_fence_until_cleared() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("exiting");
+        open_unattributed_commit_root(&coord, &sid);
+        read_root_atexit(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+        tokio::time::sleep(grace * 3).await;
+        assert!(
+            is_fenced(coord.family_front_entry_disposition("family-a")),
+            "a finishing root holds the fence until the worker processes its frames, regardless of grace or liveness"
+        );
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        assert_eq!(
+            coord.family_front_entry_disposition("family-a"),
+            FamilyFrontDisposition::Ready
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
+
+        // A finishing root's final frame is queued and the worker clears it,
+        // even if that frame fails to ingest; only the hard cap, a safety net
+        // against a root the worker somehow never clears, releases it by time.
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("stuck");
+        open_unattributed_commit_root(&coord, &sid);
+        read_root_atexit(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+        tokio::time::sleep(grace * (FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER / 2)).await;
+        assert!(is_fenced(coord.family_front_entry_disposition("family-a")));
+        tokio::time::sleep(grace * (FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER / 2) + grace).await;
+        assert_eq!(
+            coord.family_front_entry_disposition("family-a"),
+            FamilyFrontDisposition::Ready
+        );
+        assert_eq!(
+            coord.causal_fence_hard_cap_releases.load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn root_with_a_reflog_fences_only_once_it_has_written() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo); // so the worktree HEAD reflog exists
+        let sid = alive_root_sid("attributed");
+        open_attributed_commit_root(&coord, &sid, &repo);
+
+        append_ready_rebase(&coord, &family);
+        assert_eq!(
+            coord.family_front_entry_disposition(&family),
+            FamilyFrontDisposition::Ready,
+            "an open root whose worktree HEAD reflog has not grown has changed nothing: no wait at all"
+        );
+
+        // The root writes refs (say, then runs a post-commit hook).
+        commit_untraced(&repo);
+        append_ready_rebase(&coord, &family);
+        assert!(
+            is_fenced(coord.family_front_entry_disposition(&family)),
+            "once its worktree HEAD reflog has grown, the root holds the fence"
+        );
+        tokio::time::sleep(grace * 3).await;
+        assert!(
+            is_fenced(coord.family_front_entry_disposition(&family)),
+            "...for as long as it runs, even though its process is alive"
+        );
+        read_root_atexit(&coord, &sid);
+        assert!(is_fenced(coord.family_front_entry_disposition(&family)));
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        assert_eq!(
+            coord.family_front_entry_disposition(&family),
+            FamilyFrontDisposition::Ready
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            coord.causal_fence_hard_cap_releases.load(Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn long_pre_commit_hook_does_not_misfence_later_checkpoint() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo);
+        let sid = alive_root_sid("pre-commit-hook");
+        open_attributed_commit_root(&coord, &sid, &repo);
+
+        // An older commit waiting in a pre-commit hook has not written HEAD.
+        // A later same-family checkpoint can proceed well past the grace.
+        tokio::time::sleep(grace * 5).await;
+        let checkpoint_start = now_unix_nanos();
+        assert_eq!(
+            coord
+                .family_entry_blocked_by_prior_open_trace_root(
+                    &family,
+                    checkpoint_start,
+                    None,
+                    grace * 5,
+                    "checkpoint",
+                )
+                .unwrap(),
+            None
+        );
+
+        // Once that older commit writes HEAD but remains open (a post-write
+        // hook), a subsequent checkpoint must wait for its final Trace2 frame
+        // rather than attach to the wrong commit.
+        commit_untraced(&repo);
+        assert!(
+            coord
+                .family_entry_blocked_by_prior_open_trace_root(
+                    &family,
+                    now_unix_nanos(),
+                    None,
+                    Duration::ZERO,
+                    "checkpoint",
+                )
+                .unwrap()
+                .is_some()
+        );
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        assert_eq!(
+            coord
+                .family_entry_blocked_by_prior_open_trace_root(
+                    &family,
+                    now_unix_nanos(),
+                    None,
+                    Duration::ZERO,
+                    "checkpoint",
+                )
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn root_that_wrote_before_its_reflog_length_was_recorded_counts_as_written() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo);
+        // The root started, wrote, and only then did the reader get to record
+        // its reflog length: the length shows no growth, but the reflog was
+        // modified after the root's start.
+        let started_at_ns = now_unix_nanos();
+        std::thread::sleep(Duration::from_millis(20));
+        commit_untraced(&repo);
+        let sid = alive_root_sid("late-capture");
+        open_attributed_root_started_at(
+            &coord,
+            &sid,
+            &repo,
+            &["git", "commit", "-m", "already written"],
+            started_at_ns,
+        );
+        append_ready_rebase(&coord, &family);
+        tokio::time::sleep(grace * 3).await;
+        assert!(
+            is_fenced(coord.family_front_entry_disposition(&family)),
+            "a late-recorded reflog length must not hide a write that already happened"
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn root_writing_refs_other_than_head_falls_back_to_grace_and_liveness() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo);
+        let sid = alive_root_sid("branch");
+        open_attributed_root(
+            &coord,
+            &sid,
+            &repo,
+            &["git", "branch", "-f", "other", "HEAD"],
+        );
+        append_ready_rebase(&coord, &family);
+
+        assert!(
+            is_fenced(coord.family_front_entry_disposition(&family)),
+            "the HEAD reflog cannot reveal a branch update: hold for the grace"
+        );
+        tokio::time::sleep(grace * 3).await;
+        assert_eq!(
+            coord.family_front_entry_disposition(&family),
+            FamilyFrontDisposition::Ready,
+            "past the grace an alive process is judged still running"
+        );
+        assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn checkpoint_fence_waits_for_open_mutating_trace_root_until_causal_grace_expires() {
+        let grace = Duration::from_millis(50);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("sync");
+        open_unattributed_commit_root(&coord, &sid);
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                coord.wait_for_trace_ingest_processed_through()
+            )
+            .await
+            .is_err(),
+            "the fence holds within the causal grace"
+        );
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            coord.wait_for_trace_ingest_processed_through(),
+        )
+        .await
+        .expect("the fence releases once the grace expires and the root's process is alive");
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            coord.wait_for_trace_ingest_processed_through_family("/any/family/.git"),
+        )
+        .await
+        .expect("the family-scoped fence sees the same sticky release");
+        assert!(
+            coord.has_open_trace_roots_that_may_mutate_refs(),
+            "releasing the fence does not forget the root: it is still open"
+        );
+    }
+
+    #[tokio::test]
+    async fn await_pending_work_ignores_idle_open_roots_but_counts_finishing_ones() {
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("idle");
+        open_unattributed_commit_root(&coord, &sid);
+        assert!(
+            coord.has_pending_daemon_work(),
+            "a fresh open root without a reflog to consult is pending within the grace"
+        );
+        tokio::time::sleep(grace * 3).await;
+        assert!(
+            !coord.has_pending_daemon_work(),
+            "an open root judged still running (a human at an editor) is not daemon work"
+        );
+
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("finishing");
+        open_unattributed_commit_root(&coord, &sid);
+        read_root_atexit(&coord, &sid);
+        assert!(
+            tokio::time::timeout(grace * 3, coord.wait_for_trace_ingest_processed_through())
+                .await
+                .is_err(),
+            "a finishing root's frames are queued: waits hold and await keeps it pending"
+        );
+        assert!(coord.has_pending_daemon_work());
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_counts_sequencer_entries_by_kind_and_reports_fence() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(Duration::from_secs(10));
+        let idle = DaemonHealthSnapshot::capture(&coord);
+        assert!(!idle.snapshot_partial);
+        assert_eq!(idle.sequencer_families, 0);
+        assert_eq!(idle.trace_roots_open_mutating, 0);
+        assert!(idle.families.is_empty());
+
+        let sid = alive_root_sid("health");
+        open_unattributed_commit_root(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+
+        let fenced = DaemonHealthSnapshot::capture(&coord);
+        assert!(!fenced.snapshot_partial);
+        assert_eq!(fenced.trace_roots_open_mutating, 1);
+        assert_eq!(fenced.trace_roots_finishing, 0);
+        assert_eq!(fenced.trace_roots_written, 0);
+        assert_eq!(fenced.sequencer_families, 1);
+        assert_eq!(fenced.sequencer_entries_total, 1);
+        assert_eq!(fenced.sequencer_entries_commands, 1);
+        assert_eq!(fenced.sequencer_entries_checkpoints, 0);
+        assert_eq!(fenced.sequencer_fenced_families, 1);
+        assert!(
+            !fenced.sequencer_stalled,
+            "a fence within its bound is not a stall"
+        );
+        assert_eq!(fenced.families.len(), 1);
+        let family = &fenced.families[0];
+        assert_eq!(family.key, "family-a");
+        assert_eq!(family.entries, 1);
+        assert_eq!(family.entries_commands, 1);
+        assert_eq!(family.front_kind, Some("command"));
+        assert!(family.fenced, "the front entry waits for the open root");
+        assert_eq!(family.inflight_effects, 0);
+        assert_eq!(family.side_effect_errors, 0);
+
+        read_root_atexit(&coord, &sid);
+        assert_eq!(
+            DaemonHealthSnapshot::capture(&coord).trace_roots_finishing,
+            1
+        );
+
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        let released = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(released.trace_roots_open_mutating, 0);
+        assert_eq!(released.sequencer_fenced_families, 0);
+        assert!(!released.families[0].fenced);
+    }
+
+    #[test]
+    fn control_peer_disconnects_are_distinct_from_systemic_errors() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::WouldBlock,
+        ] {
+            assert!(connection_error_is_peer_disconnect(&GitAiError::IoError(
+                io::Error::from(kind)
+            )));
+        }
+        assert!(!connection_error_is_peer_disconnect(&GitAiError::IoError(
+            io::Error::from(io::ErrorKind::PermissionDenied)
+        )));
+    }
+
+    #[tokio::test]
+    async fn local_health_reports_trace_ingest_losses_without_upload_event() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new();
+        coord
+            .trace_payloads_dropped_queue_full
+            .store(2, Ordering::Relaxed);
+        coord.trace_connections_dropped.store(1, Ordering::Relaxed);
+        let status = serde_json::to_value(DaemonHealthSnapshot::capture(&coord)).unwrap();
+        assert_eq!(status["trace_payloads_dropped_queue_full"], 2);
+        assert_eq!(status["trace_connections_dropped"], 1);
+    }
+
+    #[tokio::test]
+    async fn full_trace_ingest_queue_counts_the_lost_payload() {
+        let coord = ActorDaemonCoordinator::new();
+        let (sender, _receiver) = mpsc::channel(1);
+        coord.trace_ingest_tx.set(sender).unwrap();
+        coord
+            .enqueue_trace_payload(json!({"event": "start", "sid": "test-root-1"}))
+            .unwrap();
+
+        let result = coord.enqueue_trace_payload(json!({"event": "start", "sid": "test-root-2"}));
+        assert!(result.is_err());
+        assert_eq!(
+            coord
+                .trace_payloads_dropped_queue_full
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert!(coord.is_shutting_down());
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_reports_roots_that_have_written() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(Duration::from_secs(10));
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo);
+        let sid = alive_root_sid("health-written");
+        open_attributed_commit_root(&coord, &sid, &repo);
+        append_ready_rebase(&coord, &family);
+
+        let unwritten = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(unwritten.trace_roots_written, 0);
+        assert!(
+            !unwritten.families[0].fenced,
+            "a root that has written nothing fences nothing"
+        );
+
+        commit_untraced(&repo);
+        let written = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(written.trace_roots_written, 1);
+        assert!(
+            written.families[0].fenced,
+            "a root that wrote refs holds the fence"
+        );
+
+        // The reader has read its atexit; the worker has not processed it yet.
+        let mut atexit = serde_json::json!({
+            "event": "atexit",
+            "sid": sid,
+            "code": 0,
+            "time_ns": now_unix_nanos() as u64,
+        });
+        assert!(coord.prepare_trace_payload_for_ingest(&mut atexit));
+        let finishing = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(finishing.trace_roots_finishing, 1);
+        assert_eq!(
+            finishing.trace_roots_written, 0,
+            "a finishing root is reported as finishing, not re-judged as written"
+        );
+        assert!(finishing.families[0].fenced);
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_lists_families_with_only_side_effect_errors() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new();
+        coord
+            .record_side_effect_error(
+                "family-errors",
+                7,
+                &GitAiError::Generic("notes push rejected".to_string()),
+            )
+            .unwrap();
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(snapshot.side_effect_error_families, 1);
+        assert_eq!(snapshot.side_effect_errors_total, 1);
+        let family = snapshot
+            .families
+            .iter()
+            .find(|f| f.key == "family-errors")
+            .expect("a family with retained errors is listed even without pending work");
+        assert_eq!(family.side_effect_errors, 1);
+        assert_eq!(family.entries, 0);
+        assert_eq!(snapshot.sequencer_families, 0);
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_stall_bound_follows_the_fencing_root() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        // A tiny grace makes both caps (30x and 600x) shorter than the floor
+        // irrelevant: use a grace large enough that 30x < floor < 600x.
+        let grace = Duration::from_millis(500);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let temp = tempfile::tempdir().unwrap();
+        let (repo, family) = init_test_family(&coord, &temp);
+        commit_untraced(&repo);
+        let sid = alive_root_sid("stall");
+        open_attributed_commit_root(&coord, &sid, &repo);
+        commit_untraced(&repo); // the root has written: it may hold for 600x grace
+        append_ready_rebase(&coord, &family);
+        {
+            // Backdate the entry past the hard cap (30x grace = 15 s) and floor (10 s).
+            let mut sequencers = coord.family_sequencers_by_family.lock().unwrap();
+            let state = sequencers.get_mut(&family).unwrap();
+            for slot in state.entries.values_mut() {
+                slot.enqueued_at = Instant::now() - Duration::from_secs(20);
+            }
+        }
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        assert!(snapshot.families[0].fenced);
+        assert!(
+            !snapshot.sequencer_stalled,
+            "work fenced by a root that wrote refs is bounded by the written-root cap, not the hard cap"
+        );
+
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        assert!(!snapshot.families[0].fenced);
+        assert!(
+            snapshot.sequencer_stalled,
+            "unfenced work older than the hard cap is a stall"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_observes_fences_without_releasing_them() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let grace = Duration::from_millis(20);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        let sid = alive_root_sid("probe");
+        open_unattributed_commit_root(&coord, &sid);
+        append_ready_rebase(&coord, "family-a");
+        tokio::time::sleep(grace * 3).await;
+
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        assert!(
+            !snapshot.families[0].fenced,
+            "past the grace an alive, unwritten root no longer fences (the next drain releases it)"
+        );
+        assert_eq!(
+            coord.causal_grace_expirations.load(Ordering::Relaxed),
+            0,
+            "a status probe must not perform the release itself"
+        );
+        assert!(
+            !coord
+                .trace_ingress_state
+                .lock()
+                .unwrap()
+                .root_fence_release_logged
+                .contains(&sid),
+            "a status probe must not log the release either"
+        );
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_observes_a_bounded_number_of_open_roots() {
+        use crate::daemon::health::{DaemonHealthSnapshot, HEALTH_ROOT_OBSERVE_LIMIT};
+
+        // Past a tiny grace, an observed live root without a reflog releases,
+        // so the fence below is held only by roots the peek could not observe.
+        let grace = Duration::from_millis(1);
+        let coord = ActorDaemonCoordinator::new_with_causal_grace(grace);
+        for i in 0..HEALTH_ROOT_OBSERVE_LIMIT {
+            open_unattributed_commit_root(&coord, &alive_root_sid(&format!("many-{i}")));
+        }
+        append_ready_rebase(&coord, "family-a");
+        tokio::time::sleep(grace * 5).await;
+        let full = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(full.trace_roots_open_mutating, HEALTH_ROOT_OBSERVE_LIMIT);
+        assert!(!full.snapshot_partial);
+        assert!(!full.families[0].fenced, "every root was observed alive");
+
+        open_unattributed_commit_root(&coord, &alive_root_sid("one-too-many"));
+        let capped = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(
+            capped.trace_roots_open_mutating,
+            HEALTH_ROOT_OBSERVE_LIMIT + 1
+        );
+        assert!(
+            capped.snapshot_partial,
+            "roots beyond the observation limit are counted but not observed"
+        );
+        assert!(
+            capped.families[0].fenced,
+            "an unobserved root is reported as holding, never as released early"
+        );
+        assert!(!capped.sequencer_stalled);
+
+        // The drain releases even a written root at the written-root cap, so
+        // an unobserved root is not reported as holding past it.
+        tokio::time::sleep(grace * FAMILY_WRITTEN_ROOT_FENCE_CAP_MULTIPLIER).await;
+        assert!(!DaemonHealthSnapshot::capture(&coord).families[0].fenced);
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_does_not_call_a_busy_family_stalled() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new();
+        append_ready_rebase(&coord, "family-a");
+        // The entry has waited far past every fence bound and the stall floor.
+        {
+            let mut sequencers = coord.family_sequencers_by_family.lock().unwrap();
+            let slot = sequencers
+                .get_mut("family-a")
+                .and_then(|state| state.entries.values_mut().next())
+                .unwrap();
+            slot.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+        }
+        assert!(
+            DaemonHealthSnapshot::capture(&coord).sequencer_stalled,
+            "an old unfenced entry nobody is draining is a stall"
+        );
+
+        let busy = coord.begin_family_effect_guarded("family-a");
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        assert_eq!(snapshot.families[0].inflight_effects, 1);
+        assert!(
+            !snapshot.sequencer_stalled,
+            "entries queued behind a running side-effect pass are busy, not stuck"
+        );
+        drop(busy);
+        assert!(DaemonHealthSnapshot::capture(&coord).sequencer_stalled);
+    }
+
+    #[tokio::test]
+    async fn health_snapshot_is_partial_when_sequencer_lock_is_held() {
+        use crate::daemon::health::DaemonHealthSnapshot;
+
+        let coord = ActorDaemonCoordinator::new();
+        append_ready_rebase(&coord, "family-a");
+        let guard = coord.family_sequencers_by_family.lock().unwrap();
+        let snapshot = DaemonHealthSnapshot::capture(&coord);
+        drop(guard);
+        assert!(
+            snapshot.snapshot_partial,
+            "a contended lock must be reported, never waited on"
+        );
+        assert_eq!(snapshot.sequencer_families, 0);
+        assert!(!DaemonHealthSnapshot::capture(&coord).snapshot_partial);
+    }
+
     #[tokio::test]
     async fn readonly_trace_connection_close_without_atexit_clears_tracking() {
         let coord = ActorDaemonCoordinator::new();
@@ -10230,6 +12466,262 @@ mod tests {
         assert!(!ingress.root_argv.contains_key(sid));
         assert!(!ingress.root_definitely_read_only.contains(sid));
         assert!(!ingress.root_open_connections.contains_key(sid));
+    }
+
+    #[tokio::test]
+    async fn drain_probe_frame_advances_watermark_without_root_bookkeeping() {
+        let coord = Arc::new(ActorDaemonCoordinator::new());
+        let mut observed_roots = std::collections::BTreeSet::new();
+
+        // A forged probe id that was never issued must not advance the
+        // watermark (it would permanently satisfy future health probes).
+        coord.record_trace_drain_probe(999);
+        assert_eq!(coord.trace_drain_probe_watermark(), 0);
+
+        for _ in 0..7 {
+            coord.issue_trace_drain_probe_id();
+        }
+        let outcome = process_trace_connection_line(
+            r#"{"event":"git_ai_drain_probe","git_ai_probe_id":7}"#,
+            coord.clone(),
+            &mut observed_roots,
+        )
+        .unwrap()
+        .expect("probe frame should produce an outcome");
+
+        assert!(outcome.continue_reading);
+        assert_eq!(coord.trace_drain_probe_watermark(), 7);
+        assert!(
+            observed_roots.is_empty(),
+            "probe frames must not register roots"
+        );
+        {
+            let ingress = coord.trace_ingress_state.lock().unwrap();
+            assert!(ingress.root_last_activity_ns.is_empty());
+            assert!(ingress.root_argv.is_empty());
+        }
+
+        // The watermark is monotonic: a stale probe id cannot move it back.
+        coord.record_trace_drain_probe(5);
+        assert_eq!(coord.trace_drain_probe_watermark(), 7);
+    }
+
+    #[test]
+    fn self_restart_budget_allows_within_window_then_denies() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("self_restart_history.json");
+
+        for _ in 0..DAEMON_SELF_RESTART_BUDGET_MAX {
+            assert!(consume_self_restart_budget(&history_path));
+        }
+        assert!(
+            !consume_self_restart_budget(&history_path),
+            "restart budget should be exhausted after {} restarts",
+            DAEMON_SELF_RESTART_BUDGET_MAX
+        );
+
+        // Entries older than the window are pruned, freeing budget again.
+        let stale_ts =
+            (now_unix_nanos() / 1_000_000_000) as u64 - DAEMON_SELF_RESTART_BUDGET_WINDOW_SECS - 1;
+        let stale = vec![stale_ts; DAEMON_SELF_RESTART_BUDGET_MAX];
+        fs::write(&history_path, serde_json::to_string(&stale).unwrap()).unwrap();
+        assert!(consume_self_restart_budget(&history_path));
+    }
+
+    #[test]
+    fn self_heal_boundary_preserves_tail_queue_and_counter() {
+        use crate::metrics::delivery::MetricDeliveryHealthBinding;
+        use crate::security::delivery_queue::{SecurityRecordQueue, TailHealthObservation};
+        use crate::security::records::ProjectedRecord;
+        use crate::security::tail::{FileIdentity, TailRead};
+
+        let temp = tempfile::tempdir().unwrap();
+        let queue_path = temp.path().join("security-findings.db");
+        let history_path = temp.path().join("self_restart_history.json");
+        let record = ProjectedRecord {
+            kind: "finding".into(),
+            record_id: format!("sha256:{}", "a".repeat(64)),
+            lease_id: "lease".into(),
+            json: serde_json::json!({"kind":"finding","record_id":format!("sha256:{}", "a".repeat(64))}),
+        };
+        let binding = MetricDeliveryHealthBinding {
+            tenant_id: "tenant".into(),
+            api_base_url: "https://trackai.example".into(),
+            credential_key_id: "ABCDEFGHIJKLMNOP".into(),
+        };
+        let tail = TailRead {
+            identity: FileIdentity {
+                device: 7,
+                inode: 9,
+            },
+            reset: false,
+            start_offset: 0,
+            next_offset: 84,
+            partial_len: 3,
+            file_len: 87,
+            reached_eof: true,
+            entries: Vec::new(),
+        };
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 10, 22).unwrap();
+        {
+            let mut queue = SecurityRecordQueue::open_at_path(&queue_path).unwrap();
+            queue
+                .commit_poll(
+                    &tail,
+                    date,
+                    &[(&record, &binding)],
+                    &BTreeMap::new(),
+                    100,
+                    TailHealthObservation::default(),
+                )
+                .unwrap();
+        }
+
+        // The self-heal decision persists only its own budget entry. Simulate
+        // the process boundary by closing and reopening the durable queue.
+        assert!(consume_self_restart_budget(&history_path));
+        let mut queue = SecurityRecordQueue::open_at_path(&queue_path).unwrap();
+        let checkpoint = queue.checkpoint().unwrap();
+        assert_eq!(checkpoint.identity, Some(tail.identity));
+        assert_eq!(checkpoint.offset, 84);
+        assert_eq!(checkpoint.partial_len, 3);
+        let pending = queue.dequeue_pending(10, 100).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].record_id, record.record_id);
+        assert_eq!(pending[0].id, 1);
+        assert_eq!(pending[0].attempts, 0);
+        assert_eq!(self_heal_count_from_history(&history_path), 1);
+    }
+
+    #[test]
+    fn self_restart_budget_prunes_future_timestamps_from_clock_skew() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("self_restart_history.json");
+
+        // A skewed-ahead clock that was later corrected leaves future
+        // timestamps behind; they must not deny restarts until wall clock
+        // catches up.
+        let future_ts = (now_unix_nanos() / 1_000_000_000) as u64 + 86_400;
+        let skewed = vec![future_ts; DAEMON_SELF_RESTART_BUDGET_MAX];
+        fs::write(&history_path, serde_json::to_string(&skewed).unwrap()).unwrap();
+
+        assert!(
+            consume_self_restart_budget(&history_path),
+            "future timestamps must be pruned, not counted against the budget"
+        );
+        let rewritten: Vec<u64> = serde_json::from_str(
+            &fs::read_to_string(&history_path).expect("history should be rewritten"),
+        )
+        .unwrap();
+        assert!(
+            rewritten.iter().all(|ts| *ts <= future_ts - 86_400 + 60),
+            "rewritten history must not retain future timestamps: {rewritten:?}"
+        );
+        assert_eq!(rewritten.len(), 1, "only the new entry should remain");
+    }
+
+    #[test]
+    fn deferral_for_checkpoints_is_bounded() {
+        assert!(!should_defer_restart_for_checkpoints(0, 0));
+        assert!(should_defer_restart_for_checkpoints(1, 0));
+        assert!(should_defer_restart_for_checkpoints(
+            1,
+            SOCKET_HEALTH_MAX_CONSECUTIVE_DEFERRALS - 1
+        ));
+        assert!(!should_defer_restart_for_checkpoints(
+            1,
+            SOCKET_HEALTH_MAX_CONSECUTIVE_DEFERRALS
+        ));
+    }
+
+    #[test]
+    fn refunded_self_restart_budget_entry_frees_the_allowance() {
+        let dir = tempfile::tempdir().unwrap();
+        let history_path = dir.path().join("self_restart_history.json");
+
+        for _ in 0..DAEMON_SELF_RESTART_BUDGET_MAX {
+            assert!(consume_self_restart_budget(&history_path));
+        }
+        assert!(!consume_self_restart_budget(&history_path));
+
+        // A consumed entry whose spawn produced no replacement process is
+        // refunded, so it does not count against the window.
+        refund_self_restart_budget(&history_path);
+        assert!(
+            consume_self_restart_budget(&history_path),
+            "a refunded entry must free budget for a later restart"
+        );
+    }
+
+    #[test]
+    fn self_restart_budget_fails_closed_when_history_is_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Corrupt history: deny rather than treating it as an empty budget,
+        // but clear the file so a future generation can self-heal again.
+        let corrupt_path = dir.path().join("self_restart_history.json");
+        fs::write(&corrupt_path, "not json").unwrap();
+        assert!(
+            !consume_self_restart_budget(&corrupt_path),
+            "a corrupt history must deny the restart"
+        );
+        assert!(
+            !corrupt_path.exists(),
+            "a corrupt history must be cleared so self-healing is not bricked forever"
+        );
+        assert!(
+            consume_self_restart_budget(&corrupt_path),
+            "after clearing the corrupt history the budget must be fresh"
+        );
+
+        // Unpersistable history (path is a directory): deny as well.
+        let unwritable_path = dir.path().join("history-as-dir");
+        fs::create_dir(&unwritable_path).unwrap();
+        assert!(
+            !consume_self_restart_budget(&unwritable_path),
+            "an unpersistable history must deny the restart"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn late_reflog_capture_after_terminal_event_does_not_leak_root_state() {
+        // The reflog start-offset capture runs with the ingress lock released.
+        // If the root's terminal event is processed during that window, the
+        // late capture must not re-insert offsets for the closed root.
+        let _delay_guard = EnvVarGuard::set("GIT_AI_TEST_REFLOG_CAPTURE_DELAY_MS", "200");
+        let coord = Arc::new(ActorDaemonCoordinator::new());
+        let sid = "20260411T120000.000000-Plateoffsets";
+        coord.trace_root_connection_opened(sid).unwrap();
+
+        let mut start = make_start_payload(&["git", "commit", "-m", "late capture"]);
+        start["sid"] = serde_json::json!(sid);
+        assert!(coord.prepare_trace_payload_for_ingest(&mut start));
+
+        let capture_coord = coord.clone();
+        let capture_sid = sid.to_string();
+        let capture_thread = std::thread::spawn(move || {
+            let mut def_repo = serde_json::json!({
+                "event": "def_repo",
+                "sid": capture_sid,
+                "worktree": std::env::temp_dir().join("late-offsets-worktree"),
+            });
+            capture_coord.prepare_trace_payload_for_ingest(&mut def_repo);
+        });
+        // Let the capture thread enter the unlocked capture window, then
+        // process the root's terminal event.
+        std::thread::sleep(Duration::from_millis(50));
+        let mut atexit = make_atexit_payload(sid);
+        assert!(coord.prepare_trace_payload_for_ingest(&mut atexit));
+        capture_thread.join().unwrap();
+
+        let ingress = coord.trace_ingress_state.lock().unwrap();
+        assert!(
+            !ingress.root_reflog_start_offsets.contains_key(sid),
+            "late reflog capture must not leak offsets for a closed root"
+        );
+        assert!(!ingress.root_worktrees.contains_key(sid));
+        assert!(!ingress.root_last_activity_ns.contains_key(sid));
     }
 
     #[tokio::test]
@@ -10279,12 +12771,26 @@ mod tests {
         coord
             .record_trace_connection_close(&[sid.to_string()])
             .unwrap();
+        // The reader-side close keeps a mutating root registered until the
+        // ingest worker processes its queued frames and close marker, so the
+        // fence must still hold across the reader/worker gap (#2252).
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                coord.wait_for_trace_ingest_processed_through()
+            )
+            .await
+            .is_err(),
+            "checkpoint fence must hold until the worker processes the root's close marker"
+        );
+
+        coord.clear_trace_root_tracking(sid).unwrap();
         tokio::time::timeout(
             Duration::from_secs(1),
             coord.wait_for_trace_ingest_processed_through(),
         )
         .await
-        .expect("checkpoint fence should pass once the branch mutation root closes");
+        .expect("checkpoint fence should pass once the worker has processed the root's close");
     }
 
     #[tokio::test]
@@ -10426,7 +12932,7 @@ mod tests {
 
     #[tokio::test]
     async fn await_completion_waits_for_late_rewrite_metric_producer() {
-        let coord = ActorDaemonCoordinator::new();
+        let coord = Arc::new(ActorDaemonCoordinator::new());
         let completed = Arc::new(AtomicBool::new(false));
         crate::daemon::rewrite_metrics::spawn_test_rewrite_metric_producer(
             Duration::from_millis(50),
@@ -10449,6 +12955,62 @@ mod tests {
     // -----------------------------------------------------------------------
     // OnceLock / shutdown / atomic-ordering tests
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn task17_reader_keeps_only_trace_events_used_by_normalizer() {
+        for event in [
+            "start",
+            "def_repo",
+            "cmd_name",
+            "def_param",
+            "exit",
+            "atexit",
+        ] {
+            assert!(reader_should_ingest_trace_event(event), "{event}");
+        }
+        for event in [
+            "version",
+            "cmd_path",
+            "child_start",
+            "region_enter",
+            "data",
+            "exec",
+        ] {
+            assert!(!reader_should_ingest_trace_event(event), "{event}");
+        }
+        assert_eq!(
+            raw_trace_event_type(r#"{"event":"start","sid":"root"}"#),
+            Some("start")
+        );
+        assert_eq!(
+            raw_trace_event_type(r#"{"sid":"root","event":"data"}"#),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn task17_unused_trace_frame_never_opens_root_or_allocates_queue_slot() {
+        let coord = Arc::new(ActorDaemonCoordinator::new());
+        let mut roots = std::collections::BTreeSet::new();
+        let outcome = process_trace_connection_line(
+            r#"{"event":"data","sid":"noise-root","category":"index"}"#,
+            coord.clone(),
+            &mut roots,
+        )
+        .unwrap();
+        assert!(outcome.is_none());
+        assert!(roots.is_empty());
+        assert_eq!(coord.next_trace_ingest_seq.load(Ordering::Acquire), 0);
+
+        let reordered = process_trace_connection_line(
+            r#"{"sid":"noise-root","event":"data"}"#,
+            coord.clone(),
+            &mut roots,
+        )
+        .unwrap();
+        assert!(reordered.is_none());
+        assert!(roots.is_empty());
+    }
 
     /// `enqueue_trace_payload` must return an error when the ingest worker has
     /// not been started yet.  This is the "no-sender" fast-fail path and is

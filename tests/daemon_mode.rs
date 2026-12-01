@@ -169,6 +169,29 @@ fn write_trace_frames_to_stream(stream: &mut impl Write, payloads: &[Value]) {
     stream.flush().expect("failed to flush trace payloads");
 }
 
+/// Waits until the repo's dedicated daemon logs that a delayed side-effect
+/// pass (GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND) has started executing,
+/// so grind tests gate on the actual daemon-side precondition instead of
+/// fixed sleeps that can pass vacuously or fail spuriously on loaded runners.
+#[cfg(not(windows))]
+fn wait_for_test_side_effect_delay_started(repo: &TestRepo) {
+    let started = std::time::Instant::now();
+    loop {
+        if repo
+            .daemon_stderr_contents()
+            .contains("test side-effect delay started")
+        {
+            return;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "daemon never entered the delayed side-effect pass; logs:\n{}",
+            repo.daemon_stderr_contents()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn repo_workdir_string(repo: &TestRepo) -> String {
     repo.path().to_string_lossy().to_string()
 }
@@ -491,6 +514,32 @@ fn configure_test_daemon_env(
     command.env("GIT_AI_DAEMON_HOME", daemon_home);
     command.env("GIT_AI_DAEMON_CONTROL_SOCKET", control_socket_path);
     command.env("GIT_AI_DAEMON_TRACE_SOCKET", trace_socket_path);
+}
+
+/// Cleanup for self-restarted replacement daemons that no `DaemonGuard`
+/// owns: sends a best-effort Shutdown on drop so an assertion failure in the
+/// test body cannot strand a daemon (max uptime is 24h) on the machine.
+/// Gated like its users (the self-restart tests are unix-only): an unused
+/// struct fails the Windows dead-code lint.
+#[cfg(not(windows))]
+struct StrayDaemonGuard {
+    control_socket_path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl StrayDaemonGuard {
+    fn for_repo(repo: &TestRepo) -> Self {
+        Self {
+            control_socket_path: daemon_control_socket_path(repo),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+impl Drop for StrayDaemonGuard {
+    fn drop(&mut self) {
+        let _ = send_control_request(&self.control_socket_path, &ControlRequest::Shutdown);
+    }
 }
 
 struct DaemonGuard {
@@ -2105,6 +2154,308 @@ fn daemon_drains_independent_checkpoint_families_concurrently() {
     }
 }
 
+/// Regression test for #2252: a long write-op side-effect pass in one family
+/// (a large checkout/commit in a monorepo) must not stall the trace-ingest
+/// watermark that checkpoint admission waits on. A checkpoint for an
+/// independent repository family must be admitted and processed while the
+/// other family's side effects are still grinding.
+#[test]
+#[cfg(not(windows))]
+fn family_side_effect_grind_does_not_stall_independent_checkpoint_admission() {
+    let grinding_repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "commit=10000",
+    )]);
+    let independent_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket = daemon_control_socket_path(&grinding_repo);
+
+    // A traced commit whose side-effect pass grinds for 10s in its family.
+    fs::write(grinding_repo.path().join("grind.txt"), "grind\n").unwrap();
+    grinding_repo
+        .git_without_test_sync_for_test(&["add", "grind.txt"], &[])
+        .unwrap();
+    grinding_repo
+        .git_without_test_sync_for_test(&["commit", "-m", "grind commit"], &[])
+        .unwrap();
+
+    wait_for_test_side_effect_delay_started(&grinding_repo);
+
+    fs::write(
+        independent_repo.path().join("independent.txt"),
+        "independent-grind-checkpoint\n",
+    )
+    .unwrap();
+    let checkpoint = CheckpointRequest {
+        trace_id: "independent-grind-checkpoint".to_string(),
+        checkpoint_kind: CheckpointKind::AiAgent,
+        agent_id: Some(AgentId {
+            tool: "mock_ai".to_string(),
+            id: "independent-grind-checkpoint".to_string(),
+            model: "test".to_string(),
+        }),
+        files: vec![CheckpointFile {
+            path: PathBuf::from("independent.txt"),
+            content: Some("independent-grind-checkpoint\n".to_string()),
+            repo_work_dir: independent_repo.path().to_path_buf(),
+            base_commit: BaseCommit::Initial,
+        }],
+        path_role: PreparedPathRole::Edited,
+        stream_source: None,
+        metadata: Default::default(),
+    };
+    let response =
+        send_checkpoint_request_with_timeout(&control_socket, &checkpoint, Duration::from_secs(2))
+            .expect("checkpoint should be acknowledged during an unrelated side-effect grind");
+    assert!(response.ok, "checkpoint failed: {response:?}");
+
+    // The independent family must finish processing well before the 10s grind
+    // completes; admission queueing behind the grind is issue #2252.
+    let started = std::time::Instant::now();
+    loop {
+        let checkpoint_count = find_repository_in_path(independent_repo.path().to_str().unwrap())
+            .unwrap()
+            .storage
+            .working_log_for_base_commit("initial")
+            .unwrap()
+            .read_all_checkpoints()
+            .map(|checkpoints| checkpoints.len())
+            .unwrap_or(0);
+        if checkpoint_count == 1 {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "independent checkpoint was not admitted/processed while another \
+             family's side effects were running (#2252)"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Regression test for #2252's headline symptom: checkpoints "received into
+/// bounded ingress" but never "prepared for family admission" while the same
+/// family's write-op side effects grind. Admission is a global sequencing
+/// stage and must not queue behind side-effect execution; only processing may
+/// wait for the family's turn.
+#[test]
+#[cfg(not(windows))]
+fn checkpoint_admission_proceeds_while_same_family_side_effects_grind() {
+    let repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "commit=10000",
+    )]);
+
+    fs::write(repo.path().join("grind.txt"), "grind\n").unwrap();
+    repo.git_without_test_sync_for_test(&["add", "grind.txt"], &[])
+        .unwrap();
+    repo.git_without_test_sync_for_test(&["commit", "-m", "grind commit"], &[])
+        .unwrap();
+
+    wait_for_test_side_effect_delay_started(&repo);
+
+    fs::write(repo.path().join("same-family.txt"), "same-family\n").unwrap();
+    let checkpoint = CheckpointRequest {
+        trace_id: "same-family-grind-checkpoint".to_string(),
+        checkpoint_kind: CheckpointKind::AiAgent,
+        agent_id: Some(AgentId {
+            tool: "mock_ai".to_string(),
+            id: "same-family-grind-checkpoint".to_string(),
+            model: "test".to_string(),
+        }),
+        files: vec![CheckpointFile {
+            path: PathBuf::from("same-family.txt"),
+            content: Some("same-family\n".to_string()),
+            repo_work_dir: repo.path().to_path_buf(),
+            base_commit: BaseCommit::Initial,
+        }],
+        path_role: PreparedPathRole::Edited,
+        stream_source: None,
+        metadata: Default::default(),
+    };
+    let response = send_checkpoint_request_with_timeout(
+        &daemon_control_socket_path(&repo),
+        &checkpoint,
+        Duration::from_secs(2),
+    )
+    .expect("checkpoint should be acknowledged during a same-family side-effect grind");
+    assert!(response.ok, "checkpoint failed: {response:?}");
+
+    // Admission (not processing) must complete well before the 10s grind ends.
+    let started = std::time::Instant::now();
+    loop {
+        let logs = repo.daemon_stderr_contents();
+        if logs.lines().any(|line| {
+            line.contains("checkpoint prepared for family admission")
+                && line.contains("same-family-grind-checkpoint")
+        }) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "checkpoint was received but not admitted while the same family's \
+             side effects were running (#2252); daemon logs:\n{logs}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// #2252: side effects for commands that do not participate in the family
+/// sequencer (e.g. `git am`) run on detached tasks. `sync.family` must still
+/// cover them — it must not report a family as synced while such a pass is
+/// in flight.
+#[test]
+#[cfg(not(windows))]
+fn sync_family_waits_for_detached_non_sequencer_side_effects() {
+    let repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "am=3000",
+    )]);
+
+    // Base commit so `git am` has a parent to apply onto.
+    fs::write(repo.path().join("base.txt"), "base\n").unwrap();
+    repo.git_without_test_sync_for_test(&["add", "base.txt"], &[])
+        .unwrap();
+    repo.git_without_test_sync_for_test(&["commit", "-m", "base"], &[])
+        .unwrap();
+
+    let patch = "\
+From 1111111111111111111111111111111111111111 Mon Sep 17 00:00:00 2001
+From: Repro <repro@example.com>
+Date: Mon, 1 Sep 2026 00:00:00 +0000
+Subject: [PATCH] add am file
+
+---
+ am.txt | 1 +
+ 1 file changed, 1 insertion(+)
+ create mode 100644 am.txt
+
+diff --git a/am.txt b/am.txt
+new file mode 100644
+index 0000000..7898192
+--- /dev/null
++++ b/am.txt
+@@ -0,0 +1 @@
++a
+--\x20
+2.39.0
+";
+    fs::write(repo.path().join("am-patch.mbox"), patch).unwrap();
+    repo.git_without_test_sync_for_test(&["am", "am-patch.mbox"], &[])
+        .unwrap();
+    wait_for_test_side_effect_delay_started(&repo);
+
+    let sync = send_control_request_with_timeout(
+        &daemon_control_socket_path(&repo),
+        &ControlRequest::SyncFamily {
+            repo_working_dir: repo_workdir_string(&repo),
+        },
+        Duration::from_secs(30),
+    )
+    .expect("sync.family should succeed");
+    assert!(sync.ok, "sync.family failed: {sync:?}");
+
+    let am_entries = completion_entries_for_command(&repo, "am");
+    assert!(
+        !am_entries.is_empty(),
+        "sync.family returned before the detached `git am` side-effect pass completed (#2252)"
+    );
+}
+
+/// #2252: with side-effect passes running on detached tasks, graceful
+/// shutdown must not complete while such a pass is still in flight — the
+/// process exit right after the shutdown response would kill it mid-write.
+#[test]
+#[cfg(not(windows))]
+fn graceful_shutdown_waits_for_detached_side_effect_passes() {
+    let repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "commit=3000",
+    )]);
+
+    fs::write(repo.path().join("grind.txt"), "grind\n").unwrap();
+    repo.git_without_test_sync_for_test(&["add", "grind.txt"], &[])
+        .unwrap();
+    repo.git_without_test_sync_for_test(&["commit", "-m", "grind commit"], &[])
+        .unwrap();
+    wait_for_test_side_effect_delay_started(&repo);
+
+    let shutdown = send_control_request_with_timeout(
+        &daemon_control_socket_path(&repo),
+        &ControlRequest::Shutdown,
+        Duration::from_secs(30),
+    )
+    .expect("graceful shutdown request should succeed");
+    assert!(shutdown.ok, "graceful shutdown failed: {shutdown:?}");
+
+    let commit_entries = completion_entries_for_command(&repo, "commit");
+    assert!(
+        !commit_entries.is_empty(),
+        "graceful shutdown completed while the commit side-effect pass was still running (#2252)"
+    );
+}
+
+/// #2252: a side-effect pass can write into a DIFFERENT repository — e.g.
+/// `git push <path>` pushes authorship notes into the destination repo.
+/// Before side effects ran detached, the global ingest watermark implied
+/// they had completed, so `sync.family` on the destination covered them
+/// transitively. That guarantee must survive detachment: sync.family must
+/// not report until already-ingested side-effect work has finished, in any
+/// family.
+#[test]
+#[cfg(not(windows))]
+fn sync_family_covers_cross_repo_side_effects_of_other_families() {
+    let local = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "push=3000",
+    )]);
+    let destination = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+
+    fs::write(local.path().join("pushed.txt"), "pushed\n").unwrap();
+    local.git_og(&["add", "pushed.txt"]).unwrap();
+    local.git_og(&["commit", "-m", "pushed commit"]).unwrap();
+    let commit_sha = local
+        .git_og(&["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    local
+        .git_og(&[
+            "notes",
+            "--ref=ai",
+            "add",
+            "-m",
+            "cross-repo-note",
+            commit_sha.as_str(),
+        ])
+        .unwrap();
+
+    let destination_path = destination.path().to_string_lossy().to_string();
+    local
+        .git_without_test_sync_for_test(
+            &["push", destination_path.as_str(), "HEAD:refs/heads/pushed"],
+            &[],
+        )
+        .unwrap();
+    wait_for_test_side_effect_delay_started(&local);
+
+    let sync = send_control_request_with_timeout(
+        &daemon_control_socket_path(&local),
+        &ControlRequest::SyncFamily {
+            repo_working_dir: destination_path.clone(),
+        },
+        Duration::from_secs(30),
+    )
+    .expect("sync.family for the destination should succeed");
+    assert!(sync.ok, "sync.family failed: {sync:?}");
+
+    let pushed_note = destination.git_og(&["notes", "--ref=ai", "show", commit_sha.as_str()]);
+    assert!(
+        pushed_note.is_ok_and(|note| note.contains("cross-repo-note")),
+        "sync.family for the destination returned before the push side-effect \
+         pass finished pushing authorship notes into it (#2252)"
+    );
+}
+
 #[test]
 #[cfg(not(windows))]
 fn daemon_checkpoint_processing_failure_is_logged_after_receipt_ack() {
@@ -2437,6 +2788,24 @@ fn daemon_stalled_unidentified_trace_connection_does_not_block_sync_control_requ
         "sync control request should succeed: {:?}",
         response
     );
+}
+
+#[test]
+fn daemon_bg_status_includes_daemon_health() {
+    let repo = TestRepo::new_dedicated_daemon();
+    let output = bg_command(&repo, "status", &[]);
+    assert!(output.status.success(), "bg status failed: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|error| panic!("bg status must print JSON ({error}): {stdout}"));
+    assert_eq!(value["ok"], json!(true), "{value}");
+    assert!(value["data"]["family_key"].is_string(), "{value}");
+    assert!(value["daemon"]["uptime_seconds"].is_u64(), "{value}");
+    assert!(
+        value["daemon"]["sequencer_entries_total"].is_u64(),
+        "{value}"
+    );
+    assert!(value["daemon"]["families"].is_array(), "{value}");
 }
 
 #[test]
@@ -2818,6 +3187,85 @@ fn daemon_trace_ingest_backpressure_shuts_down_without_blocking_listener() {
     }
 
     panic!("daemon did not fail closed within 2s when trace ingest queue capacity was exhausted");
+}
+
+// Ported from upstream Git AI 648f8e92f: the queue has room for the
+// meaningful frames, while the synthetic Trace2 noise would overflow it.
+#[test]
+#[serial]
+#[cfg(not(windows))]
+fn task17_noise_frames_do_not_exhaust_bounded_ingest_queue() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_INGEST_QUEUE_CAPACITY", "8"),
+            ("GIT_AI_TEST_TRACE_INGEST_WORKER_START_DELAY_MS", "1000"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "3600"),
+        ],
+    );
+    let sid = "task17-noise-heavy-root";
+    let worktree = repo_workdir_string(&repo);
+    let git_dir = repo.path().join(".git").to_string_lossy().to_string();
+    let mut frames = vec![
+        json!({"event":"version","sid":sid}),
+        json!({"event":"start","sid":sid,"argv":["git","commit","-m","synthetic"],"time_ns":80_000u64}),
+        json!({"event":"def_repo","sid":sid,"worktree":worktree,"repo":git_dir,"time_ns":80_001u64}),
+        json!({"event":"cmd_name","sid":sid,"name":"commit"}),
+    ];
+    for i in 0..20u64 {
+        frames.push(json!({"event":"data","sid":sid,"category":"index","time_ns":80_010+i}));
+    }
+    frames.push(json!({"event":"exit","sid":sid,"code":0,"time_ns":80_100u64}));
+    frames.push(trace_atexit_frame(sid, 0, 80_101));
+    send_trace_frames(&daemon_trace_socket_path(&repo), &frames);
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        send_control_request(&daemon_control_socket_path(&repo), &ControlRequest::Ping).is_ok(),
+        "unused frames overflowed the ingest queue: {}",
+        repo.daemon_stderr_contents()
+    );
+    daemon.shutdown();
+}
+
+// Adapted from upstream Git AI c40c82dca: accepting a later Trace2 stream
+// cannot be serialized behind silent peers' bootstrap read timeouts.
+#[test]
+#[serial]
+#[cfg(not(windows))]
+fn task17_trace_accept_loop_stays_responsive_with_silent_peers() {
+    let repo = TestRepo::new_dedicated_daemon();
+    let trace_socket = daemon_trace_socket_path(&repo);
+    let mut silent_streams = Vec::new();
+    for _ in 0..20 {
+        silent_streams.push(
+            open_local_socket_stream_with_timeout(&trace_socket, DAEMON_TEST_PROBE_TIMEOUT)
+                .expect("open silent trace connection"),
+        );
+    }
+    let session = repos::test_repo::new_daemon_test_sync_session_id();
+    let session_arg = format!("git-ai.testSyncSession={session}");
+    send_trace_frames(
+        &trace_socket,
+        &[
+            json!({"event":"start","sid":"task17-silent-followup","argv":["git","-c",session_arg,"commit","-m","synthetic"],"time_ns":20_000u64}),
+            json!({"event":"def_repo","sid":"task17-silent-followup","worktree":repo_workdir_string(&repo),"repo":repo.path().join(".git").to_string_lossy(),"time_ns":20_001u64}),
+            json!({"event":"exit","sid":"task17-silent-followup","code":0,"time_ns":20_100u64}),
+            trace_atexit_frame("task17-silent-followup", 0, 20_101),
+        ],
+    );
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        if repo
+            .daemon_completion_entries()
+            .iter()
+            .any(|entry| entry.test_sync_session.as_deref() == Some(session.as_str()))
+        {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("later trace stream stalled behind silent connections");
 }
 
 #[test]
@@ -5320,6 +5768,24 @@ use std::process::Output;
 
 #[test]
 #[serial]
+fn task17_bg_status_retains_top_level_shutdown_field_for_offboarding() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let mut daemon = DaemonGuard::start(&repo);
+    daemon.shutdown();
+    let output = bg_command(&repo, "status", &["--repo", "/"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status.get("daemon_running"), Some(&Value::Bool(false)));
+    assert!(stdout.contains("\"daemon_running\": false"));
+}
+
+#[test]
+#[serial]
 fn daemon_shutdown_hard_kills_process() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let mut guard = DaemonGuard::start(&repo);
@@ -5746,7 +6212,6 @@ fn daemon_self_heals_after_socket_deletion() {
             ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
             ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
             ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
-            ("GIT_AI_DAEMON_MIN_UPTIME_FOR_RESTART_SECS", "0"),
         ],
     );
 
@@ -5816,6 +6281,782 @@ fn daemon_self_heals_after_socket_deletion() {
         }
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// A wedged trace accept loop leaves the listening socket connectable (the
+/// backlog keeps queueing connects) while nothing drains trace2 input, so a
+/// connect-only health probe cannot see it. The drain probe must detect the
+/// wedge end-to-end and self-restart the daemon.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_self_restarts_when_trace_accept_loop_wedges() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            // The readiness wait's trace connect is the first accepted
+            // connection: the stall hook wedges the accept loop right there.
+            ("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS", "60"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS", "500"),
+            // One restart only: the replacement inherits the wedge hook, and
+            // without this cap it would churn through more generations past
+            // the end of the test.
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "1"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+    // The budgeted restart spawns a replacement daemon DaemonGuard does not
+    // own; make sure it is shut down even when an assertion fails.
+    let _stray_daemon = StrayDaemonGuard::for_repo(&repo);
+
+    // The listening socket still accepts connects while the accept loop is
+    // wedged, so a connect-only probe would pass here.
+    assert!(
+        local_socket_connects_with_timeout(&trace_socket_path, DAEMON_TEST_PROBE_TIMEOUT).is_ok(),
+        "trace socket should still be connectable while the accept loop is wedged"
+    );
+
+    let mut original_exited = false;
+    for _ in 0..100 {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            original_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        original_exited,
+        "daemon should detect the wedged trace drain and shut down"
+    );
+
+    let mut new_daemon_reachable = false;
+    for _ in 0..200 {
+        if control_socket_path.exists()
+            && send_control_request(
+                &control_socket_path,
+                &ControlRequest::StatusFamily {
+                    repo_working_dir: repo_workdir_string(&repo),
+                },
+            )
+            .is_ok()
+        {
+            new_daemon_reachable = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        new_daemon_reachable,
+        "a new daemon should be reachable after the wedged one self-restarted"
+    );
+
+    let _ = send_control_request(&control_socket_path, &ControlRequest::Shutdown);
+    for _ in 0..100 {
+        if !control_socket_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A git process blocked writing trace2 into an undrained socket must be
+/// released as soon as the wedged daemon gives up: closing the socket fds
+/// turns the blocked write into an error, which git treats as "disable the
+/// trace2 target and continue".
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_drain_probe_wedge_releases_blocked_trace_writer() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS", "60"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS", "500"),
+            // No restart: this test only verifies that giving up releases the
+            // blocked writer.
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "0"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+
+    // The accept loop is already wedged (the readiness wait's trace connect
+    // was the first accepted connection). This writer's connection sits in
+    // the listen backlog; once the kernel buffers fill, writes block, exactly
+    // like git inside tr2_dst_write_line.
+    let writer_socket = trace_socket_path.clone();
+    let writer = thread::spawn(move || {
+        let mut stream =
+            open_local_socket_stream_with_timeout(&writer_socket, DAEMON_TEST_PROBE_TIMEOUT)
+                .expect("failed to open writer trace connection");
+        let line = format!(
+            "{}\n",
+            json!({
+                "event": "data",
+                "sid": "blocked-writer",
+                "payload": "x".repeat(8192),
+            })
+        );
+        loop {
+            if stream
+                .write_all(line.as_bytes())
+                .and_then(|_| stream.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+
+    let started = std::time::Instant::now();
+    while started.elapsed() < Duration::from_secs(20) {
+        if writer.is_finished() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        writer.is_finished(),
+        "blocked trace writer should be released when the wedged daemon shuts down"
+    );
+    writer.join().unwrap();
+    daemon.shutdown();
+}
+
+/// Reader-thread spawn failure past the threshold takes the same budgeted
+/// restart path as every other failure-driven restart: under systemic
+/// thread-spawn failure (pids.max, RLIMIT_NPROC) the daemon must not
+/// crash-loop through unlimited generations.
+#[test]
+#[serial]
+#[cfg(not(windows))]
+fn daemon_spawn_failure_restart_consumes_budget() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+    let restart_history_path = daemon_lock_path(&repo)
+        .parent()
+        .expect("daemon lock path should have a parent")
+        .join("self_restart_history.json");
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_CONNECTION_SPAWN_FAILURES", "40"),
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "1"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "3600"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+    // The budgeted restart spawns a replacement daemon DaemonGuard does not
+    // own; make sure it is shut down even when an assertion fails.
+    let _stray_daemon = StrayDaemonGuard::for_repo(&repo);
+
+    // Readiness consumed one injected failure; enough further connections
+    // reach the consecutive-failure threshold.
+    for _ in 0..17 {
+        let _ =
+            open_local_socket_stream_with_timeout(&trace_socket_path, DAEMON_TEST_PROBE_TIMEOUT);
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let mut original_exited = false;
+    for _ in 0..100 {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            original_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        original_exited,
+        "daemon should shut down after persistent reader-spawn failures"
+    );
+
+    // Exactly one budgeted restart: a replacement daemon appears...
+    let mut replacement_reachable = false;
+    for _ in 0..200 {
+        if control_socket_path.exists()
+            && send_control_request(&control_socket_path, &ControlRequest::Ping).is_ok()
+        {
+            replacement_reachable = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(replacement_reachable, "one budgeted restart should occur");
+
+    // ...and when driven over the threshold again, the exhausted budget must
+    // stop the chain instead of spawning a third generation.
+    for _ in 0..20 {
+        let _ =
+            open_local_socket_stream_with_timeout(&trace_socket_path, DAEMON_TEST_PROBE_TIMEOUT);
+        thread::sleep(Duration::from_millis(10));
+    }
+    for _ in 0..150 {
+        if !control_socket_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !control_socket_path.exists(),
+        "the replacement daemon should shut down once the restart budget is exhausted"
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !control_socket_path.exists(),
+        "no third daemon may start after the restart budget is exhausted"
+    );
+
+    let history: Vec<u64> = serde_json::from_str(
+        &fs::read_to_string(&restart_history_path).expect("restart history should exist"),
+    )
+    .expect("restart history should be valid JSON");
+    assert_eq!(
+        history.len(),
+        1,
+        "exactly one spawn-failure self-restart should have consumed budget"
+    );
+}
+
+/// A `bg shutdown` racing an in-flight drain probe must not consume restart
+/// budget or resurrect the daemon the user just stopped.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_shutdown_mid_probe_does_not_restart() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let restart_history_path = daemon_lock_path(&repo)
+        .parent()
+        .expect("daemon lock path should have a parent")
+        .join("self_restart_history.json");
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            // Wedge the accept loop so every drain probe hangs in its poll
+            // window, then keep teardown (and thus the health thread) alive
+            // long enough for the probe to resolve after shutdown.
+            ("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS", "60"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS", "5000"),
+            ("GIT_AI_TEST_SHUTDOWN_HANG_SECS", "8"),
+            ("GIT_AI_DAEMON_SHUTDOWN_DEADLINE_SECS", "10"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+
+    // Let a health tick begin its (doomed) probe, then shut down mid-probe.
+    thread::sleep(Duration::from_millis(2000));
+    let _ = send_control_request(&control_socket_path, &ControlRequest::Shutdown);
+
+    let started = std::time::Instant::now();
+    let mut exited = false;
+    while started.elapsed() < Duration::from_secs(15) {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(exited, "daemon should exit after the requested shutdown");
+
+    thread::sleep(Duration::from_secs(3));
+    assert!(
+        !control_socket_path.exists(),
+        "a shutdown racing a drain probe must not resurrect the daemon"
+    );
+    assert!(
+        !restart_history_path.exists(),
+        "a shutdown racing a drain probe must not consume restart budget"
+    );
+}
+
+/// The drain probe only proves the socket legs; a wedged ingest pipeline
+/// (payloads queued, processed watermark frozen) must also trigger the same
+/// budgeted self-restart, or attribution silently stops while health stays
+/// green.
+#[test]
+#[serial]
+#[cfg(not(windows))]
+fn daemon_processing_stall_triggers_budgeted_restart() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+    let restart_history_path = daemon_lock_path(&repo)
+        .parent()
+        .expect("daemon lock path should have a parent")
+        .join("self_restart_history.json");
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_INGEST_WORKER_START_DELAY_MS", "120000"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "1"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+    // The budgeted restart spawns a replacement daemon DaemonGuard does not
+    // own; make sure it is shut down even when an assertion fails.
+    let _stray_daemon = StrayDaemonGuard::for_repo(&repo);
+    let worktree = repo_workdir_string(&repo);
+    let git_dir = repo.path().join(".git").to_string_lossy().to_string();
+
+    // Queue mutating payloads that the (wedged) ingest worker never processes.
+    send_trace_frames(
+        &trace_socket_path,
+        &[
+            json!({
+                "event": "start",
+                "sid": "processing-stall-root",
+                "argv": ["git", "commit", "-m", "stalled pipeline"],
+                "time_ns": 70_000u64,
+            }),
+            json!({
+                "event": "def_repo",
+                "sid": "processing-stall-root",
+                "worktree": worktree,
+                "repo": git_dir,
+                "time_ns": 70_001u64,
+            }),
+            json!({
+                "event": "exit",
+                "sid": "processing-stall-root",
+                "code": 0,
+                "time_ns": 70_100u64,
+            }),
+            trace_atexit_frame("processing-stall-root", 0, 70_101u64),
+        ],
+    );
+
+    // The stall window is 12 health intervals (12s at the 1s test cadence);
+    // the wide 90s deadline absorbs heavily loaded CI runners.
+    let mut original_exited = false;
+    for _ in 0..900 {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            original_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        original_exited,
+        "daemon should self-restart when the ingest pipeline stops making progress"
+    );
+
+    let mut replacement_reachable = false;
+    for _ in 0..200 {
+        if control_socket_path.exists()
+            && send_control_request(&control_socket_path, &ControlRequest::Ping).is_ok()
+        {
+            replacement_reachable = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        replacement_reachable,
+        "a replacement daemon should serve after the processing stall"
+    );
+    let history: Vec<u64> = serde_json::from_str(
+        &fs::read_to_string(&restart_history_path).expect("restart history should exist"),
+    )
+    .expect("restart history should be valid JSON");
+    assert_eq!(history.len(), 1, "the restart must consume budget");
+
+    let _ = send_control_request(&control_socket_path, &ControlRequest::Shutdown);
+    for _ in 0..100 {
+        if !control_socket_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Shutdown must sever accepted trace connections immediately (releasing any
+/// blocked writer), not merely rely on the socket fds closing at process
+/// exit.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_shutdown_severs_trace_connections_before_process_exit() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            // Readers register, then sleep: writes pile into kernel buffers
+            // until the writer blocks, like git inside tr2_dst_write_line.
+            ("GIT_AI_TEST_TRACE_READER_START_DELAY_MS", "30000"),
+            // Keep the process alive well past the shutdown request so the
+            // writer's release can only come from the registry sever.
+            ("GIT_AI_TEST_SHUTDOWN_HANG_SECS", "8"),
+            ("GIT_AI_DAEMON_SHUTDOWN_DEADLINE_SECS", "10"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "3600"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+
+    let writer_socket = trace_socket_path.clone();
+    let writer = thread::spawn(move || {
+        let mut stream =
+            open_local_socket_stream_with_timeout(&writer_socket, DAEMON_TEST_PROBE_TIMEOUT)
+                .expect("failed to open writer trace connection");
+        let line = format!(
+            "{}\n",
+            json!({
+                "event": "data",
+                "sid": "sever-blocked-writer",
+                "payload": "x".repeat(8192),
+            })
+        );
+        loop {
+            if stream
+                .write_all(line.as_bytes())
+                .and_then(|_| stream.flush())
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+    thread::sleep(Duration::from_millis(500));
+
+    let _ = send_control_request(&control_socket_path, &ControlRequest::Shutdown);
+
+    // Linux wakes a blocked peer writer as soon as the daemon's end is shut
+    // down, so release must precede process exit. On macOS a blocked writer
+    // is only released once the reader's fd closes — the sever wakes a reader
+    // parked in read, but this test's reader is deliberately asleep, so the
+    // release is bounded by the shutdown deadline enforcer instead.
+    #[cfg(target_os = "linux")]
+    {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if writer.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            writer.is_finished(),
+            "the blocked writer must be released by the registry sever, not by process exit"
+        );
+        assert!(
+            daemon
+                .child
+                .try_wait()
+                .expect("failed to poll daemon")
+                .is_none(),
+            "the daemon process should still be alive when the writer is released"
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(15) {
+            if writer.is_finished() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            writer.is_finished(),
+            "the blocked writer must be released within the shutdown deadline"
+        );
+    }
+    writer.join().unwrap();
+    daemon.shutdown();
+}
+
+/// Outstanding checkpoints defer a failing health check — but only up to the
+/// cap, after which the daemon restarts anyway. Drives the health loop's
+/// deferral increment and cap wiring end to end: a checkpoint body dribbled
+/// over the control socket holds a quota reservation while the wedged accept
+/// loop keeps every drain probe failing.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_health_restart_deferred_for_checkpoints_until_cap() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS", "60"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS", "500"),
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "1"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+    let _stray_daemon = StrayDaemonGuard::for_repo(&repo);
+
+    // Hold a checkpoint ingress reservation: announce a large body, read the
+    // ready ack, then dribble bytes so the body read never times out.
+    let dribble_socket = control_socket_path.clone();
+    let dribbler = thread::spawn(move || {
+        let mut stream =
+            open_local_socket_stream_with_timeout(&dribble_socket, DAEMON_TEST_PROBE_TIMEOUT)
+                .expect("failed to open checkpoint control connection");
+        stream
+            .write_all(b"{\"method\":\"checkpoint.run\",\"params\":{\"body_bytes\":100000}}\n")
+            .expect("failed to write checkpoint header");
+        stream.flush().expect("failed to flush checkpoint header");
+        // Read the ready ack line.
+        use std::io::Read as _;
+        let mut byte = [0u8; 1];
+        loop {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => return,
+                Ok(_) if byte[0] == b'\n' => break,
+                Ok(_) => {}
+            }
+        }
+        // Dribble the body: one byte per 200ms keeps the reservation alive.
+        let started = std::time::Instant::now();
+        while started.elapsed() < Duration::from_secs(20) {
+            if stream.write_all(b"x").and_then(|_| stream.flush()).is_err() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
+
+    // The first failed probe must defer while the reservation is held; the
+    // bounded cap must then let the daemon restart.
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_none(),
+        "an outstanding checkpoint should defer the first failed probe"
+    );
+
+    let mut original_exited = false;
+    for _ in 0..300 {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            original_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        original_exited,
+        "the daemon must restart once the deferral cap is exhausted"
+    );
+    dribbler.join().unwrap();
+}
+
+/// A persistent wedge (e.g. systemic filesystem breakage) must not produce an
+/// endless restart loop: the sliding-window budget lets the daemon self-heal
+/// a bounded number of times and then stay down.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_restart_budget_prevents_crash_loop() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+    let restart_history_path = daemon_lock_path(&repo)
+        .parent()
+        .expect("daemon lock path should have a parent")
+        .join("self_restart_history.json");
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_TRACE_ACCEPT_STALL_SECS", "60"),
+            ("GIT_AI_DAEMON_SOCKET_HEALTH_CHECK_SECS", "1"),
+            ("GIT_AI_DAEMON_TRACE_DRAIN_PROBE_DEADLINE_MS", "500"),
+            ("GIT_AI_DAEMON_SELF_RESTART_BUDGET_MAX", "1"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+
+    // First daemon wedges (readiness trace connect) and restarts once.
+    let mut original_exited = false;
+    for _ in 0..100 {
+        if daemon
+            .child
+            .try_wait()
+            .expect("failed to poll daemon")
+            .is_some()
+        {
+            original_exited = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(original_exited, "wedged daemon should shut down");
+
+    // The replacement daemon wedges on its own first health probe and, with
+    // the budget exhausted, must shut down without spawning a third daemon.
+    let started = std::time::Instant::now();
+    let mut saw_replacement = false;
+    while started.elapsed() < Duration::from_secs(30) {
+        if control_socket_path.exists() {
+            saw_replacement = true;
+        } else if saw_replacement {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saw_replacement,
+        "one replacement daemon should have started"
+    );
+    for _ in 0..100 {
+        if !control_socket_path.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !control_socket_path.exists(),
+        "the replacement daemon should shut down once the restart budget is exhausted"
+    );
+    thread::sleep(Duration::from_secs(2));
+    assert!(
+        !control_socket_path.exists(),
+        "no third daemon may start after the restart budget is exhausted"
+    );
+
+    let history: Vec<u64> = serde_json::from_str(
+        &fs::read_to_string(&restart_history_path).expect("restart history should exist"),
+    )
+    .expect("restart history should be valid JSON");
+    assert_eq!(
+        history.len(),
+        1,
+        "exactly one self-restart should have been recorded"
+    );
+}
+
+/// Once shutdown is requested, the process must exit within the deadline even
+/// if graceful teardown wedges: process exit is what closes the socket fds
+/// and releases any git still blocked on trace2 writes.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn daemon_shutdown_deadline_forces_exit() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let control_socket_path = daemon_control_socket_path(&repo);
+
+    let mut daemon = DaemonGuard::start_with_env(
+        &repo,
+        &[
+            ("GIT_AI_TEST_SHUTDOWN_HANG_SECS", "30"),
+            ("GIT_AI_DAEMON_SHUTDOWN_DEADLINE_SECS", "1"),
+            ("GIT_AI_DAEMON_UPDATE_CHECK_INTERVAL", "86400"),
+            ("GIT_AI_DAEMON_MAX_UPTIME_SECS", "86400"),
+        ],
+    );
+
+    let _ = send_control_request(&control_socket_path, &ControlRequest::Shutdown);
+
+    let started = std::time::Instant::now();
+    let mut exit_status = None;
+    while started.elapsed() < Duration::from_secs(5) {
+        if let Some(status) = daemon.child.try_wait().expect("failed to poll daemon") {
+            exit_status = Some(status);
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let exit_status = exit_status
+        .expect("daemon should be force-exited by the shutdown deadline enforcer within 5s");
+    assert_eq!(
+        exit_status.code(),
+        Some(70),
+        "forced exit should use the enforcer's exit code"
+    );
+}
+
+/// Drain probes must be invisible to ingest ordering and attribution.
+#[test]
+#[cfg(not(windows))]
+fn daemon_drain_probes_do_not_disturb_attribution() {
+    let repo = TestRepo::new_dedicated_daemon();
+    let trace_socket_path = daemon_trace_socket_path(&repo);
+
+    let stop_probes = Arc::new(AtomicBool::new(false));
+    let probe_stop = Arc::clone(&stop_probes);
+    let probe_socket = trace_socket_path.clone();
+    let prober = thread::spawn(move || {
+        let mut probe_id = 0u64;
+        while !probe_stop.load(Ordering::SeqCst) {
+            probe_id += 1;
+            if let Ok(mut stream) =
+                open_local_socket_stream_with_timeout(&probe_socket, DAEMON_TEST_PROBE_TIMEOUT)
+            {
+                let line = format!(
+                    "{}\n",
+                    json!({ "event": "git_ai_drain_probe", "git_ai_probe_id": probe_id })
+                );
+                let _ = stream.write_all(line.as_bytes());
+                let _ = stream.flush();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+
+    let mut file = repo.filename("probe-noise.txt");
+    file.set_contents(lines!["human line", "ai line".ai()]);
+    repo.stage_all_and_commit("commit under probe noise")
+        .unwrap();
+    file.assert_lines_and_blame(lines!["human line".human(), "ai line".ai()]);
+
+    stop_probes.store(true, Ordering::SeqCst);
+    prober.join().unwrap();
 }
 
 #[test]

@@ -786,3 +786,133 @@ fn test_copilot_agent_streams_otel_path_resolution() {
     assert_eq!(otel_stream.stream_kind, "otel_traces");
     assert!(otel_stream.shared);
 }
+
+#[test]
+fn codex_fork_rollout_checkpoint_tracks_one_stream_keyed_by_filename() {
+    use crate::repos::test_repo::TestRepo;
+    use serde_json::json;
+
+    // A fork/subagent rollout reports the PARENT thread id in hook payloads.
+    // The checkpoint path must key the stream by the rollout FILENAME (like
+    // sweep discovery); keying by the hook id would track the same file a
+    // second time under a different identity and ingest every line twice.
+    let repo = TestRepo::new();
+    let parent_id = "01a00000-0000-7000-8000-0000000000aa";
+    let child_id = "01a00000-0000-7000-8000-0000000000bb";
+
+    let rollout_dir = repo.path().join("rollouts");
+    fs::create_dir_all(&rollout_dir).unwrap();
+    let rollout = rollout_dir.join(format!("rollout-2026-02-06T20-35-49-{child_id}.jsonl"));
+    fs::write(
+        &rollout,
+        format!(
+            "{{\"type\":\"session_meta\",\"payload\":{{\"id\":\"{child_id}\",\"forked_from_id\":\"{parent_id}\",\"thread_source\":\"subagent\",\"model\":\"gpt-5.1-codex\"}}}}\n"
+        ),
+    )
+    .unwrap();
+
+    // Simulate an in-progress stream created by the pre-upgrade hook key.
+    // Its cursor has already consumed session_meta; the next record must be
+    // consumed once after the filename-key migration.
+    let old_cursor = fs::metadata(&rollout).unwrap().len();
+    let canonical_rollout = rollout.canonicalize().unwrap().display().to_string();
+    let db_path = repo
+        .daemon_home_path()
+        .join(".git-ai")
+        .join("internal")
+        .join("transcripts-db");
+    fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let db = StreamsDatabase::open(&db_path).unwrap();
+    let old = StreamRecord {
+        session_id: git_ai::authorship::authorship_log_serialization::generate_session_id(
+            parent_id, "codex",
+        ),
+        stream_kind: "transcript".to_string(),
+        tool: "codex".to_string(),
+        stream_path: canonical_rollout.clone(),
+        stream_format: "CodexJsonl".to_string(),
+        watermark_type: "ByteOffset".to_string(),
+        watermark_value: old_cursor.to_string(),
+        external_session_id: parent_id.to_string(),
+        external_parent_session_id: None,
+        first_seen_at: 1,
+        last_processed_at: 1,
+        last_known_size: old_cursor as i64,
+        last_modified: None,
+        processing_errors: 0,
+        last_error: None,
+        repo_work_dir: Some(repo.canonical_path().display().to_string()),
+    };
+    db.insert_stream(&old).unwrap();
+    let mut append = fs::OpenOptions::new().append(true).open(&rollout).unwrap();
+    writeln!(append, "{}", json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3}}}})).unwrap();
+    drop(append);
+
+    // Real preset flow: pre/post apply_patch checkpoints carrying the
+    // PARENT id, exactly what codex hooks send from a subagent turn.
+    let file_path = repo.path().join("edited.txt");
+    for hook_event_name in ["PreToolUse", "PostToolUse"] {
+        let hook_input = json!({
+            "cwd": repo.canonical_path().to_string_lossy(),
+            "hook_event_name": hook_event_name,
+            "tool_name": "apply_patch",
+            "tool_use_id": "tu-fork-1",
+            "session_id": parent_id,
+            "transcript_path": rollout.to_string_lossy(),
+            "tool_input": { "patch": format!("*** Update File: {}\n", file_path.to_string_lossy()) }
+        })
+        .to_string();
+        repo.git_ai(&["checkpoint", "codex", "--hook-input", &hook_input])
+            .expect("checkpoint should succeed");
+        if hook_event_name == "PreToolUse" {
+            fs::write(&file_path, "edited\n").unwrap();
+        }
+    }
+    repo.sync_daemon();
+    repo.git_ai(&["await", "--timeout", "60"])
+        .expect("await should drain stream registration");
+
+    // The daemon canonicalizes stream paths before storing them (macOS tmp
+    // dirs live under the /var -> /private/var symlink); comparing against
+    // the canonicalized path also pins that checkpoint registration and
+    // sweep discovery converge on the same key - the invariant that keeps
+    // one row per file.
+    let rows: Vec<StreamRecord> = db
+        .all_streams()
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.stream_path == canonical_rollout)
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "the rollout must be tracked exactly once, not once per identity"
+    );
+    assert_eq!(rows[0].external_session_id, child_id, "keyed by filename");
+    assert_eq!(
+        rows[0].watermark_value,
+        fs::metadata(&rollout).unwrap().len().to_string()
+    );
+    assert_eq!(
+        rows[0].external_parent_session_id.as_deref(),
+        Some(parent_id),
+        "parent resolved from session_meta"
+    );
+    let metrics_path = repo
+        .daemon_home_path()
+        .join(".git-ai")
+        .join("internal")
+        .join("metrics-db");
+    let metrics = git_ai::sqlite::open_with_memory_limits(metrics_path).unwrap();
+    let token_rows: i64 = metrics
+        .query_row(
+            "SELECT COUNT(*) FROM metrics WHERE event_kind = 5 AND event_json LIKE '%token_count%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        token_rows, 1,
+        "the new token event may be queued for upload once"
+    );
+}

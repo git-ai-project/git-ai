@@ -393,13 +393,9 @@ impl StreamWorker {
             } else {
                 self.next_delayed_task_at()
             };
-            let retry_sleep = async {
-                if let Some(at) = next_retry_at {
-                    tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            };
+            let retry_sleep = crate::daemon::sleep_until_or_pending(
+                next_retry_at.map(tokio::time::Instant::from_std),
+            );
 
             tokio::select! {
                 _ = self.shutdown_notify.notified() => {
@@ -914,6 +910,14 @@ impl StreamWorker {
         repo_work_dir: Option<&Path>,
     ) -> Result<(), StreamError> {
         let path_str = stream_path.display().to_string();
+        if tool == "codex" && stream.stream_kind == "transcript" {
+            self.streams_db.reconcile_codex_rollout_key(
+                session_id,
+                &path_str,
+                external_session_id.unwrap_or(""),
+                external_parent_session_id,
+            )?;
+        }
         if self
             .streams_db
             .get_stream(session_id, stream.stream_kind, &path_str)?

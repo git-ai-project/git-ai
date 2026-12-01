@@ -13,6 +13,7 @@ pub(crate) struct TimedCommandOutput {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    pub output_complete: bool,
     pub diagnostics: Vec<String>,
     pub wait_error: Option<String>,
 }
@@ -32,6 +33,7 @@ struct OutputState {
     stderr: Vec<u8>,
     stdout_done: bool,
     stderr_done: bool,
+    read_error: bool,
     diagnostics: Vec<String>,
 }
 
@@ -51,6 +53,7 @@ impl OutputState {
             stdout: String::from_utf8_lossy(&self.stdout).trim().to_string(),
             stderr: String::from_utf8_lossy(&self.stderr).trim().to_string(),
             timed_out,
+            output_complete: self.complete() && !self.read_error,
             diagnostics: self.diagnostics,
             wait_error,
         }
@@ -78,10 +81,7 @@ pub(crate) fn run_command_with_timeout_and_env(
     env_set: &[(&str, &str)],
 ) -> Result<TimedCommandOutput, String> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(args);
     for key in env_remove {
         command.env_remove(key);
     }
@@ -92,6 +92,17 @@ pub(crate) fn run_command_with_timeout_and_env(
         command.current_dir(cwd);
     }
 
+    run_prepared_command_with_timeout(command, timeout, poll_interval)
+}
+
+/// Run an already configured command, preserving its arguments, environment,
+/// and platform-specific executable wrapper while bounding the child wait.
+pub(crate) fn run_prepared_command_with_timeout(
+    mut command: Command,
+    timeout: Duration,
+    poll_interval: Duration,
+) -> Result<TimedCommandOutput, String> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .map_err(|e| format!("failed to execute: {}", e))?;
@@ -256,13 +267,36 @@ fn drain_output_events(rx: &Receiver<OutputEvent>, output: &mut OutputState) {
                     .diagnostics
                     .push(format!("failed to read stdout: {}", err));
                 output.stdout_done = true;
+                output.read_error = true;
             }
             OutputEvent::StderrError(err) => {
                 output
                     .diagnostics
                     .push(format!("failed to read stderr: {}", err));
                 output.stderr_done = true;
+                output.read_error = true;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_error_is_never_complete_output_even_when_both_readers_end() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(OutputEvent::Stdout(b"partial".to_vec())).unwrap();
+        tx.send(OutputEvent::StdoutError("synthetic error".to_string()))
+            .unwrap();
+        tx.send(OutputEvent::StderrDone).unwrap();
+        let mut state = OutputState::default();
+        drain_output_events(&rx, &mut state);
+
+        assert!(state.complete());
+        let output = state.finish(Some(0), false, None);
+        assert_eq!(output.stdout, "partial");
+        assert!(!output.output_complete);
     }
 }

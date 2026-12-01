@@ -570,8 +570,15 @@ impl AttributionTracker {
             .then(|| sort_attributions_for_transform(old_attributions));
         let old_attributions = sorted_old_storage.as_deref().unwrap_or(old_attributions);
 
-        // Phase 1: Compute diff
-        let diff_result = self.compute_diffs(old_content, new_content, is_ai_checkpoint)?;
+        // AI and durable KnownHuman checkpoints both positively identify the author of
+        // rewritten hunks. Force those hunks to Delete+Insert so token alignment cannot
+        // preserve fragments of the previous attribution inside a replacement line.
+        let is_known_human_checkpoint = current_author.starts_with("h_");
+        let diff_result = self.compute_diffs(
+            old_content,
+            new_content,
+            is_ai_checkpoint || is_known_human_checkpoint,
+        )?;
 
         // Phase 2: Build deletion and insertion catalogs
         let (deletions, insertions) = self.build_diff_catalog(&diff_result.diffs);
@@ -1039,6 +1046,26 @@ impl AttributionTracker {
                                 ts,
                             ));
                         }
+
+                        new_pos += len;
+                        insertion_idx += 1;
+                        prev_whitespace_delete = false;
+                        continue;
+                    }
+
+                    // A durable KnownHuman checkpoint is positive evidence for bytes inserted
+                    // by this edit, including formatter-produced whitespace replacements. The
+                    // generic non-AI path may otherwise inherit the preceding attribution for a
+                    // formatting pair, which makes those added lines appear Unknown in status
+                    // when the inherited session is not part of the working-log projection.
+                    // Detected moves were handled above and still preserve their original owner.
+                    if current_author.starts_with("h_") {
+                        new_attributions.push(Attribution::new(
+                            new_pos,
+                            new_pos + len,
+                            current_author.to_string(),
+                            ts,
+                        ));
 
                         new_pos += len;
                         insertion_idx += 1;
