@@ -48,6 +48,96 @@ fn write_file(repo: &TestRepo, path: &str, contents: &str) {
 }
 
 #[test]
+fn test_claude_bash_python_multi_file_edit_has_complete_line_attribution() {
+    let repo = TestRepo::new();
+    let final_source = include_str!("../fixtures/task2_e20_rebase_ledger_final.py");
+    let final_tests = include_str!("../fixtures/task2_e20_test_rebase_ledger_final.py");
+
+    // Reconstruct the exact 63e874c predecessor from the preserved E20
+    // commit-two files.  The four lines lost by the old status/INITIAL path
+    // were final source lines 73-74 and final test lines 428-429.
+    let mut source_lines: Vec<String> = final_source.lines().map(str::to_string).collect();
+    source_lines.drain(123..150);
+    source_lines.drain(69..74);
+    source_lines.drain(40..59);
+    source_lines[10] = "from typing import Any, Dict, List".to_string();
+    source_lines.splice(
+        3..5,
+        [
+            "starting at 1. Payloads are deep-copied on the way in and on the way out, so"
+                .to_string(),
+        ],
+    );
+    let initial_source = format!("{}\n", source_lines.join("\n"));
+
+    let mut test_lines: Vec<String> = final_tests.lines().map(str::to_string).collect();
+    test_lines.drain(214..429);
+    test_lines[7] = "from src.rebase_ledger import EventLedger, LedgerEvent".to_string();
+    let initial_tests = format!("{}\n", test_lines.join("\n"));
+    assert_eq!(initial_source.lines().count(), 98);
+    assert_eq!(initial_tests.lines().count(), 216);
+    assert_eq!(final_source.lines().count(), 150);
+    assert_eq!(final_tests.lines().count(), 431);
+
+    write_file(&repo, "src/rebase_ledger.py", &initial_source);
+    write_file(&repo, "tests/test_rebase_ledger.py", &initial_tests);
+    repo.stage_all_and_commit("initial").unwrap();
+
+    let transcript_path = repo.path().join("claude-session.jsonl");
+    fs::write(
+        &transcript_path,
+        "{\"type\":\"message\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n",
+    )
+    .unwrap();
+    let hook_input = |event: &str| {
+        serde_json::json!({
+            "cwd": repo.path(),
+            "transcript_path": transcript_path,
+            "hook_event_name": event,
+            "tool_name": "Bash",
+            "session_id": "claude-bash-python-multi-file",
+            "tool_use_id": "bash-python-write",
+            "tool_input": { "command": "python rewrite_fixture.py" },
+        })
+        .to_string()
+    };
+    repo.git_ai(&[
+        "checkpoint",
+        "claude",
+        "--hook-input",
+        &hook_input("PreToolUse"),
+    ])
+    .unwrap();
+
+    write_file(&repo, "src/rebase_ledger.py", final_source);
+    write_file(&repo, "tests/test_rebase_ledger.py", final_tests);
+    repo.git_ai(&[
+        "checkpoint",
+        "claude",
+        "--hook-input",
+        &hook_input("PostToolUse"),
+    ])
+    .unwrap();
+    fs::remove_file(&transcript_path).unwrap();
+
+    let status = status_json(&repo);
+    assert_eq!(status.stats.git_diff_added_lines, 270);
+    assert_eq!(status.stats.unknown_additions, 0);
+    assert_eq!(status.stats.ai_additions, 270);
+
+    repo.stage_all_and_commit("multi-file bash edit").unwrap();
+    let stats = repo.stats().unwrap();
+    assert_eq!(stats.git_diff_added_lines, 270);
+    assert_eq!(stats.unknown_additions, 0);
+    assert_eq!(stats.ai_additions, 270);
+    let claude = stats
+        .tool_model_breakdown
+        .get("claude::claude-opus-5-5")
+        .expect("Claude Opus model attribution should be retained");
+    assert_eq!(claude.ai_additions, 270);
+}
+
+#[test]
 fn test_status_remains_available_when_daemon_is_not_running() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     write_file(&repo, "offline-status.txt", "committed\n");
