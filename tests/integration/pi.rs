@@ -236,3 +236,104 @@ fn test_pi_post_commit_resyncs_latest_session_transcript() {
     assert_eq!(session_record.agent_id.model, "gpt-5");
     // Note: Messages field has been removed from SessionRecord
 }
+
+/// Exercise the installed extension template rather than constructing hook payloads
+/// in Rust, so changes to the agent's tool input format cannot silently skip edits.
+fn assert_pi_extension_hashline_attribution(shape: &str) {
+    let repo = TestRepo::new();
+    let root = repo.canonical_path();
+    let names = [
+        "legacy.txt",
+        "first.txt",
+        "second.txt",
+        "move source.txt",
+        "removed.txt",
+        "unrelated.txt",
+    ];
+    for name in names {
+        fs::write(root.join(name), "// baseline\n").unwrap();
+    }
+    repo.stage_all_and_commit("Initial extension files")
+        .unwrap();
+    for name in names {
+        repo.filename(name)
+            .assert_committed_lines(crate::lines!["// baseline".unattributed_human()]);
+    }
+
+    let (isolated, session_path) = copy_fixture_to_temp("pi-session-simple.jsonl");
+    let command_env = repo.git_ai_command_without_pre_sync_for_test(&[], &[]);
+    let binary_path = command_env.get_program().to_str().unwrap();
+    let extension_source = include_str!("../../agent-support/pi/git-ai.ts").replace(
+        "'__GIT_AI_BINARY_PATH__'",
+        &serde_json::to_string(binary_path).unwrap(),
+    );
+    let extension_path = isolated.path().join("git-ai.mts");
+    fs::write(&extension_path, extension_source).unwrap();
+
+    let mut command = std::process::Command::new("node");
+    for (key, value) in command_env.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command
+        .arg("--experimental-strip-types")
+        .arg(fixture_path("pi-extension-harness.mjs"))
+        .arg(&extension_path)
+        .arg(&root)
+        .arg(&session_path)
+        .arg(shape)
+        .arg(binary_path)
+        .current_dir(isolated.path())
+        .output()
+        .expect("Pi extension tests require Node.js 22.6 or newer");
+    assert!(
+        output.status.success(),
+        "Standalone Pi extension failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    repo.sync_daemon_force();
+    repo.stage_all_and_commit("Hashline extension edits")
+        .unwrap();
+    repo.filename("legacy.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// legacy AI".ai(),
+        ]);
+    repo.filename("first.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual first".human(),
+            "// AI first".ai(),
+            "[unrelated.txt#CAFE]".ai(),
+            "MV unrelated.txt".ai(),
+            "// manual after".human(),
+        ]);
+    repo.filename("second.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual second".human(),
+            "// AI second".ai(),
+        ]);
+    repo.filename("renamed file.txt")
+        .assert_committed_lines(crate::lines!["// AI moved".ai()]);
+    repo.filename("unrelated.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// unrelated manual".human(),
+        ]);
+    assert!(!root.join("move source.txt").exists());
+    assert!(!root.join("removed.txt").exists());
+}
+
+#[test]
+fn test_pi_extension_tracks_wrapped_hashline_edits() {
+    assert_pi_extension_hashline_attribution("wrapped");
+}
+
+#[test]
+fn test_pi_extension_tracks_raw_hashline_edits() {
+    assert_pi_extension_hashline_attribution("raw");
+}

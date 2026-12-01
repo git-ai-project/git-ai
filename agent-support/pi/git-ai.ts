@@ -169,13 +169,14 @@ function normalizeFilepaths(cwd: string, rawPaths: unknown[]): string[] {
 }
 
 function extractDirectFilepaths(
-  input: any,
+  input: unknown,
   filepathFields: string[],
 ): string[] {
   const rawPaths: string[] = [];
+  if (input === null || typeof input !== 'object') return rawPaths;
 
   for (const field of filepathFields) {
-    const value = input?.[field];
+    const value: unknown = Reflect.get(input, field);
     if (typeof value === 'string') {
       rawPaths.push(value);
       continue;
@@ -188,6 +189,23 @@ function extractDirectFilepaths(
   return rawPaths;
 }
 
+function extractPatchFilepaths(input: unknown): string[] {
+  const patch = typeof input === 'string'
+    ? input
+    : input !== null && typeof input === 'object' && 'input' in input
+      ? input.input
+      : undefined;
+  if (typeof patch !== 'string') return [];
+
+  const filepaths: string[] = [];
+  // Patch body lines start with "+", so only headers and move operations match.
+  for (const match of patch.matchAll(/^(?:\[([^#\r\n]+)#[0-9A-F]{4}\]|MV ([^\r\n]+))\r?$/gm)) {
+    const filepath = match[1] ?? match[2].trim().replace(/^(['"])(.*)\1$/, '$2');
+    filepaths.push(filepath);
+  }
+  return filepaths;
+}
+
 function toMutatingCall(
   cwd: string,
   toolNameRaw: string,
@@ -196,10 +214,11 @@ function toMutatingCall(
 ): MutatingCall | undefined {
   if (policy.kind !== 'mutating') return undefined;
 
-  const filepaths = normalizeFilepaths(
-    cwd,
-    extractDirectFilepaths(input as any, policy.filepath_fields),
-  );
+  const rawPaths = extractDirectFilepaths(input, policy.filepath_fields);
+  if (policy.canonical === 'edit') {
+    rawPaths.push(...extractPatchFilepaths(input));
+  }
+  const filepaths = normalizeFilepaths(cwd, rawPaths);
   if (filepaths.length === 0) return undefined;
 
   return { toolNameRaw, toolName: policy.canonical, filepaths, toolInput: input };

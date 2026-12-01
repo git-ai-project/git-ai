@@ -53,6 +53,10 @@ Without an override file, the managed Pi extension only treats these as mutating
 - `edit` -> canonical `edit`, filepath field `path`
 - `write` -> canonical `write`, filepath field `path`
 
+Canonical `edit` tools also accept hashline patches passed as a raw string or as `{ "input": "<patch>" }`. The extension extracts paths from `[path#ABCD]` file headers and `MV` destinations, including quoted destinations containing spaces. Multi-file patches are checkpointed together; patch body text is not treated as a file path.
+
+Existing filepath-field overrides remain supported, and `kind: "ignore"` still disables tracking for that tool. This payload compatibility does not install an extension for OMP or provide first-class OMP session support.
+
 ## Example: add Serena mutators
 
 ```json
