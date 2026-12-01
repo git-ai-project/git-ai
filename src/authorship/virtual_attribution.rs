@@ -49,12 +49,18 @@ fn fill_uncommitted_changed_hunk_gaps(
     }
 
     for range in changed_ranges {
-        let changed_lines = range.expand();
+        let changed_lines: HashSet<u32> = range.expand().into_iter().collect();
+        let attributed_lines: HashSet<u32> = uncommitted_lines
+            .values()
+            .flat_map(|known| known.iter().copied())
+            .collect();
         let mut hunk_authors = HashSet::new();
         for (author, attributed_lines) in uncommitted_lines.iter() {
-            if attributed_lines
-                .iter()
-                .any(|line| changed_lines.contains(line))
+            if author.as_str() != CheckpointKind::Human.to_str()
+                && !author.starts_with("h_")
+                && attributed_lines
+                    .iter()
+                    .any(|line| changed_lines.contains(line))
             {
                 hunk_authors.insert(author.clone());
             }
@@ -66,10 +72,7 @@ fn fill_uncommitted_changed_hunk_gaps(
         };
 
         for line in changed_lines {
-            if uncommitted_lines
-                .values()
-                .any(|known| known.contains(&line))
-            {
+            if attributed_lines.contains(&line) {
                 continue;
             }
             let Some(&content) = lines.get(line.saturating_sub(1) as usize) else {
@@ -2486,18 +2489,27 @@ impl VirtualAttributions {
                 }
             }
 
-            if let Some(unstaged_ranges) = unstaged_lookup
-                && let Some(content) = self
-                    .file_contents
-                    .get(file_path)
-                    .or_else(|| self.file_contents.get(&nfc_file_path))
-            {
-                fill_uncommitted_changed_hunk_gaps(
-                    &mut uncommitted_lines_map,
-                    unstaged_ranges,
-                    line_attrs,
-                    content,
-                );
+            if let Some(unstaged_ranges) = unstaged_lookup {
+                let content = carryover_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| {
+                        snapshot
+                            .get(&nfc_file_path)
+                            .or_else(|| snapshot.get(file_path))
+                    })
+                    .or_else(|| {
+                        self.file_contents
+                            .get(file_path)
+                            .or_else(|| self.file_contents.get(&nfc_file_path))
+                    });
+                if let Some(content) = content {
+                    fill_uncommitted_changed_hunk_gaps(
+                        &mut uncommitted_lines_map,
+                        unstaged_ranges,
+                        line_attrs,
+                        content,
+                    );
+                }
             }
 
             // Fill gaps in committed hunks caused by imara_diff Equal matching.
