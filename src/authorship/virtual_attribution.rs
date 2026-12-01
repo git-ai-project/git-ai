@@ -16,6 +16,80 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_normalization::UnicodeNormalization;
 
+fn fill_uncommitted_changed_hunk_gaps(
+    uncommitted_lines: &mut HashMap<String, Vec<u32>>,
+    changed_ranges: &[LineRange],
+    all_line_attributions: &[LineAttribution],
+    file_content: &str,
+) {
+    let lines: Vec<&str> = file_content.lines().collect();
+    let mut content_authors: HashMap<&str, Option<&str>> = HashMap::new();
+    for attribution in all_line_attributions {
+        if attribution.author_id == CheckpointKind::Human.to_str()
+            || attribution.author_id.starts_with("h_")
+        {
+            continue;
+        }
+        for line in attribution.start_line..=attribution.end_line {
+            let Some(&content) = lines.get(line.saturating_sub(1) as usize) else {
+                continue;
+            };
+            if content.trim().is_empty() {
+                continue;
+            }
+            content_authors
+                .entry(content)
+                .and_modify(|known| {
+                    if known.is_some_and(|author| author != attribution.author_id) {
+                        *known = None;
+                    }
+                })
+                .or_insert(Some(attribution.author_id.as_str()));
+        }
+    }
+
+    for range in changed_ranges {
+        let changed_lines = range.expand();
+        let mut hunk_authors = HashSet::new();
+        for (author, attributed_lines) in uncommitted_lines.iter() {
+            if attributed_lines
+                .iter()
+                .any(|line| changed_lines.contains(line))
+            {
+                hunk_authors.insert(author.clone());
+            }
+        }
+        let sole_hunk_author = if hunk_authors.len() == 1 {
+            hunk_authors.into_iter().next()
+        } else {
+            None
+        };
+
+        for line in changed_lines {
+            if uncommitted_lines
+                .values()
+                .any(|known| known.contains(&line))
+            {
+                continue;
+            }
+            let Some(&content) = lines.get(line.saturating_sub(1) as usize) else {
+                continue;
+            };
+            let author = if content.trim().is_empty() {
+                sole_hunk_author.as_deref()
+            } else {
+                content_authors.get(content).copied().flatten()
+            };
+            if let Some(author) = author {
+                uncommitted_lines
+                    .entry(author.to_string())
+                    .or_default()
+                    .push(line);
+            }
+        }
+    }
+}
+
 pub struct VirtualAttributions {
     repo: Repository,
     base_commit: String,
@@ -2410,6 +2484,20 @@ impl VirtualAttributions {
                         }
                     }
                 }
+            }
+
+            if let Some(unstaged_ranges) = unstaged_lookup
+                && let Some(content) = self
+                    .file_contents
+                    .get(file_path)
+                    .or_else(|| self.file_contents.get(&nfc_file_path))
+            {
+                fill_uncommitted_changed_hunk_gaps(
+                    &mut uncommitted_lines_map,
+                    unstaged_ranges,
+                    line_attrs,
+                    content,
+                );
             }
 
             // Fill gaps in committed hunks caused by imara_diff Equal matching.

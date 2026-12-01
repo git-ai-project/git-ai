@@ -48,6 +48,83 @@ fn write_file(repo: &TestRepo, path: &str, contents: &str) {
 }
 
 #[test]
+fn test_claude_bash_python_multi_file_edit_has_complete_line_attribution() {
+    let repo = TestRepo::new();
+    write_file(
+        &repo,
+        "src/ledger.py",
+        "class Ledger:\n    def size(self):\n        return len(self.events)\n\n    def tail(self):\n        return self.events[-1]\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_ledger.py",
+        "def test_size():\n    assert Ledger().size() == 0\n\n\nif __name__ == '__main__':\n    run()\n",
+    );
+    repo.stage_all_and_commit("initial").unwrap();
+
+    let transcript_path = repo.path().join("claude-session.jsonl");
+    fs::write(
+        &transcript_path,
+        "{\"type\":\"message\",\"message\":{\"model\":\"claude-opus-5-5\"}}\n",
+    )
+    .unwrap();
+    let hook_input = |event: &str| {
+        serde_json::json!({
+            "cwd": repo.path(),
+            "transcript_path": transcript_path,
+            "hook_event_name": event,
+            "tool_name": "Bash",
+            "session_id": "claude-bash-python-multi-file",
+            "tool_use_id": "bash-python-write",
+            "tool_input": { "command": "python rewrite_fixture.py" },
+        })
+        .to_string()
+    };
+    repo.git_ai(&[
+        "checkpoint",
+        "claude",
+        "--hook-input",
+        &hook_input("PreToolUse"),
+    ])
+    .unwrap();
+
+    write_file(
+        &repo,
+        "src/ledger.py",
+        "class Ledger:\n    def size(self):\n        return len(self.events)\n\n    @property\n    def retained_count(self):\n        return len(self.events)\n\n    def tail(self):\n        return self.events[-1]\n",
+    );
+    write_file(
+        &repo,
+        "tests/test_ledger.py",
+        "def test_size():\n    assert Ledger().size() == 0\n\n\ndef test_retained_count():\n    assert Ledger().retained_count == 0\n\n\nif __name__ == '__main__':\n    run()\n",
+    );
+    repo.git_ai(&[
+        "checkpoint",
+        "claude",
+        "--hook-input",
+        &hook_input("PostToolUse"),
+    ])
+    .unwrap();
+    fs::remove_file(&transcript_path).unwrap();
+
+    let status = status_json(&repo);
+    assert_eq!(status.stats.git_diff_added_lines, 8);
+    assert_eq!(status.stats.ai_additions, 8);
+    assert_eq!(status.stats.unknown_additions, 0);
+
+    repo.stage_all_and_commit("multi-file bash edit").unwrap();
+    let stats = repo.stats().unwrap();
+    assert_eq!(stats.git_diff_added_lines, 8);
+    assert_eq!(stats.ai_additions, 8);
+    assert_eq!(stats.unknown_additions, 0);
+    let claude = stats
+        .tool_model_breakdown
+        .get("claude::claude-opus-5-5")
+        .expect("Claude Opus model attribution should be retained");
+    assert_eq!(claude.ai_additions, 8);
+}
+
+#[test]
 fn test_status_remains_available_when_daemon_is_not_running() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     write_file(&repo, "offline-status.txt", "committed\n");
