@@ -29,10 +29,10 @@ fn daemon_limits_glibc_allocator_arenas() {
 
 #[test]
 fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
-    // Amortize fixed CLI startup and sync delays on Windows runners. With
+    // Amortize fixed CLI startup and sync delays on loaded runners. With
     // four helpers the injected work takes 2.4s; two already use the full
     // 4.8s budget before overhead, so a two-worker regression still fails.
-    const FILE_COUNT: usize = if cfg!(windows) { 48 } else { 12 };
+    const FILE_COUNT: usize = 48;
     const BLAME_CHECKS: usize = 12;
     const FILE_WORK_MILLIS: u64 = 200;
     const MIN_FILES_PER_SECOND: f64 = 10.0;

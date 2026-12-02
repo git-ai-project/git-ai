@@ -6324,6 +6324,14 @@ fn daemon_memory_threshold_logs_uploads_and_aborts_without_draining() {
             ("GIT_AI_API_KEY", "test-api-key"),
         ],
     );
+    // Exclude crash-collector latency from this deliberate abort. Linux skips
+    // even piped core dumps at a soft limit of 1 byte (not 0). Best effort
+    // for hosts without util-linux or with a zero hard limit.
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("/usr/bin/prlimit")
+        .env_clear()
+        .args(["--core=1:", "--pid", &daemon.child.id().to_string()])
+        .output();
     let head = repo.git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
 
     fs::write(&file_path, "Untracked base\nAI before emergency\n").unwrap();
@@ -6358,9 +6366,10 @@ fn daemon_memory_threshold_logs_uploads_and_aborts_without_draining() {
     let started = std::time::Instant::now();
     let status = daemon.child.wait().expect("wait for emergency daemon stop");
     assert!(!status.success(), "85% threshold should abort the daemon");
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "memory emergency shutdown waited for the delayed checkpoint"
+        elapsed < Duration::from_secs(5),
+        "memory emergency shutdown took {elapsed:?} ({status}); checkpoint delay is 10s"
     );
     let logs = daemon.stderr_contents();
     assert!(
