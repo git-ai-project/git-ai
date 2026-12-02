@@ -8435,6 +8435,88 @@ fn daemon_debug_logging_does_not_reupload_ureq_logs() {
 }
 
 #[test]
+fn repository_filter_blocks_new_notes_and_commit_metrics_after_config_change() {
+    let mut mock_api = MockApiServer::start();
+    let metrics_db = tempfile::tempdir().unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_API_BASE_URL", mock_api.base_url()),
+        ("GIT_AI_API_KEY", "test-api-key"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        (
+            "GIT_AI_TEST_METRICS_DB_PATH",
+            metrics_db.path().join("metrics").to_str().unwrap(),
+        ),
+    ]);
+    let public = "https://github.com/acme/public.git";
+    repo.git(&["remote", "add", "origin", public]).unwrap();
+    repo.git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/acme/private.git",
+    ])
+    .unwrap();
+    repo.git(&["config", "--add", "remote.upstream.url", public])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        r#"{"exclude_repositories":["git@github.com:acme/private"]}"#,
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "private\n").unwrap();
+    repo.git(&["add", "file"]).unwrap();
+    repo.git(&["commit", "-m", "private-commit-subject"])
+        .unwrap();
+    repo.sync_daemon();
+    repo.git_ai(&["await", "--timeout", "30"]).unwrap();
+    let uploads = serde_json::to_string(&mock_api.collect_requests()).unwrap();
+    assert!(!uploads.contains("private-commit-subject"));
+    assert!(repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).is_err());
+    repo.filename("file")
+        .assert_committed_lines(lines!["private".unattributed_human()]);
+}
+
+#[test]
+fn repository_filter_checks_each_notes_push_destination() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let denied = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(denied.path().to_str().unwrap());
+    let (origin, other) = (origin.as_str(), other.as_str());
+    repo.git(&["remote", "add", "origin", origin]).unwrap();
+    repo.git(&["remote", "add", "upstream", other]).unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"allow_repositories":[origin]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "public\n").unwrap();
+    repo.stage_all_and_commit("public").unwrap();
+    repo.filename("file")
+        .assert_committed_lines(lines!["public".unattributed_human()]);
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+    repo.sync_daemon();
+    allowed.git_og(&notes).unwrap();
+
+    repo.git(&["remote", "set-url", "--push", "origin", other])
+        .unwrap();
+    repo.git(&["remote", "add", "rewritten", origin]).unwrap();
+    repo.git(&["config", &format!("url.{other}.pushInsteadOf"), origin])
+        .unwrap();
+    for (i, target) in ["upstream", other, "origin", "rewritten"]
+        .into_iter()
+        .enumerate()
+    {
+        repo.git(&["push", target, &format!("HEAD:refs/heads/branch-{i}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert!(denied.git_og(&notes).is_err(), "notes leaked via {target}");
+    }
+}
+
+#[test]
 fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_them() {
     let mut mock_api = MockApiServer::start();
     let metrics_db_path = std::env::temp_dir().join(format!(
@@ -8468,6 +8550,24 @@ fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_t
     let events = [
         session_event("allowed-session", "https://github.com/acme/public"),
         session_event("excluded-session", "https://github.com/acme/private"),
+        MetricEvent::from_values(
+            git_ai::metrics::CommittedValues::new(),
+            EventAttributes::with_version("excluded-commit")
+                .repo_url("https://github.com/acme/private")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::CommittedValues::new(),
+            EventAttributes::with_version("untagged-commit").to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::OtelTraceValues::new(json!({})),
+            EventAttributes::with_version("untagged-trace").to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::InstallHooksValues::new(),
+            EventAttributes::with_version("install-hooks").to_sparse(),
+        ),
     ];
     let serialized_events = events
         .iter()
@@ -8488,7 +8588,11 @@ fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_t
 
     let metrics_db = MetricsDatabase::open_at_path(&metrics_db_path).unwrap();
     let status = metrics_db.status().unwrap();
-    assert_eq!(status.delivered, 2);
+    assert!(uploaded_requests.contains("install-hooks"));
+    assert!(!uploaded_requests.contains("untagged-commit"));
+    assert!(!uploaded_requests.contains("excluded-commit"));
+    assert!(!uploaded_requests.contains("untagged-trace"));
+    assert_eq!(status.delivered, 6);
 }
 
 /// TokenUsage events are transcript-derived like SessionEvents and get the
