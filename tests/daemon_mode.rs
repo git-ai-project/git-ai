@@ -169,33 +169,6 @@ fn repo_workdir_string(repo: &TestRepo) -> String {
     repo.path().to_string_lossy().to_string()
 }
 
-struct ScopedEnvVar {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl ScopedEnvVar {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
-        unsafe {
-            std::env::set_var(key, value);
-        }
-        Self { key, previous }
-    }
-}
-
-impl Drop for ScopedEnvVar {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(previous) = self.previous.as_ref() {
-                std::env::set_var(self.key, previous);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-}
-
 struct MockApiServer {
     base_url: String,
     stop: Arc<AtomicBool>,
@@ -261,6 +234,11 @@ impl Drop for MockApiServer {
 }
 
 fn handle_http_connection(mut stream: TcpStream, tx: &mpsc::Sender<Value>) {
+    // Windows inherits the nonblocking listener mode on accepted sockets.
+    // Wait for the complete request under the existing read timeout.
+    stream
+        .set_nonblocking(false)
+        .expect("set blocking mock API stream");
     let Some((path, body)) = read_http_request(&mut stream) else {
         return;
     };
@@ -391,6 +369,7 @@ fn write_http_response(stream: &mut TcpStream, body: &[u8]) {
 }
 
 fn configure_test_home_env(command: &mut Command, test_home: &Path) {
+    repos::test_repo::strip_inherited_test_credentials(command);
     command.env("HOME", test_home);
     command.env("GIT_CONFIG_GLOBAL", test_home.join(".gitconfig"));
     // Redirect XDG_CONFIG_HOME so git does not read the real user's
@@ -871,12 +850,7 @@ fn claude_fixture_path() -> PathBuf {
 
 fn assert_post_commit_uploads_prompt_cas() {
     let mock_api = MockApiServer::start();
-    let _api_base_url = ScopedEnvVar::set("GIT_AI_API_BASE_URL", mock_api.base_url());
-    let _api_key = ScopedEnvVar::set("GIT_AI_API_KEY", "test-api-key");
-
-    // These tests depend on per-test API env vars being visible to the daemon.
-    // A shared daemon may already be running from an earlier test with different env.
-    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::Dedicated);
+    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     repo.patch_git_ai_config(|patch| {
         patch.exclude_prompts_in_repositories = Some(vec![]);
         patch.prompt_storage = Some("default".to_string());
@@ -886,7 +860,11 @@ fn assert_post_commit_uploads_prompt_cas() {
             backend_url: None,
         });
     });
-    repo.restart_dedicated_daemon_with_env_for_test(&[("GIT_AI_NOTES_BACKEND_KIND", "git_notes")]);
+    repo.start_dedicated_daemon_with_env_for_test(&[
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        ("GIT_AI_API_BASE_URL", mock_api.base_url()),
+        ("GIT_AI_API_KEY", "test-api-key"),
+    ]);
 
     let repo_root = repo.canonical_path();
     let file_path = repo_root.join("test.ts");

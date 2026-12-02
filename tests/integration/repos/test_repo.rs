@@ -538,7 +538,23 @@ impl DaemonProcess {
     }
 }
 
+/// Test children may use explicit fixture credentials, never the runner's.
+pub(crate) fn strip_inherited_test_credentials(command: &mut Command) {
+    for name in [
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "CI_JOB_TOKEN",
+        "GITLAB_TOKEN",
+        "GIT_AI_API_KEY",
+    ] {
+        if !command.get_envs().any(|(key, _)| key == name) {
+            command.env_remove(name);
+        }
+    }
+}
+
 fn configure_test_home_env(command: &mut Command, test_home: &Path) {
+    strip_inherited_test_credentials(command);
     command.env("HOME", test_home);
     if !command
         .get_envs()
@@ -2754,10 +2770,6 @@ impl TestRepo {
             command.env("GIT_AI_TEST_CONFIG_PATCH", patch_json);
         }
 
-        // Synthetic GitHub events use local remotes, not the runner's credentials.
-        if envs.iter().any(|(key, _)| *key == "GITHUB_EVENT_PATH") {
-            command.env_remove("GITHUB_TOKEN");
-        }
         for (key, value) in envs {
             command.env(key, value);
         }
@@ -4076,6 +4088,39 @@ pub fn get_binary_path() -> &'static PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_configure_test_home_env_isolates_credentials() {
+        let home = Path::new("isolated-test-home");
+        let mut command = Command::new("git");
+        configure_test_home_env(&mut command, home);
+        for name in [
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "CI_JOB_TOKEN",
+            "GITLAB_TOKEN",
+            "GIT_AI_API_KEY",
+        ] {
+            assert!(
+                command.get_envs().any(|(k, v)| k == name && v.is_none()),
+                "{name} must not be inherited"
+            );
+        }
+
+        let mut daemon = Command::new("git-ai");
+        daemon.env("GIT_AI_API_KEY", "fixture");
+        configure_test_home_env(&mut daemon, home);
+        command.env("GITHUB_EVENT_PATH", "event.json");
+        command.env("GITHUB_TOKEN", "fixture");
+        for (child, name) in [(daemon, "GIT_AI_API_KEY"), (command, "GITHUB_TOKEN")] {
+            assert!(
+                child
+                    .get_envs()
+                    .any(|(k, v)| k == name && v.is_some_and(|v| v == "fixture")),
+                "{name} override must survive"
+            );
+        }
+    }
 
     #[test]
     fn test_configure_test_home_env_isolates_notes_database() {
