@@ -195,7 +195,7 @@ impl SweepCoordinator {
         }
     }
 
-    fn is_file_stale(path: &Path, existing: &StreamRecord) -> Result<bool, StreamError> {
+    pub(crate) fn is_file_stale(path: &Path, existing: &StreamRecord) -> Result<bool, StreamError> {
         let metadata = std::fs::metadata(path).map_err(|e| StreamError::Transient {
             message: format!("failed to stat {}: {}", path.display(), e),
             retry_after: std::time::Duration::from_secs(5),

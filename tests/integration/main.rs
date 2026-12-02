@@ -148,6 +148,7 @@ mod superuser_guard;
 mod sweep_e2e;
 mod test_utils_unit;
 mod tls_native_certs;
+mod transcript_catch_up;
 mod usage_period;
 mod utf8_filenames;
 mod virtual_attribution_unit;

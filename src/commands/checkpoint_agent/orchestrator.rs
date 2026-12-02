@@ -355,6 +355,10 @@ fn execute_event(
         ParsedHookEvent::PostBashCall(e) => execute_post_bash_call(e),
         ParsedHookEvent::KnownHumanEdit(e) => execute_known_human_edit(e),
         ParsedHookEvent::UntrackedEdit(e) => execute_untracked_edit(e),
+        ParsedHookEvent::TranscriptCatchUp(e) => {
+            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path);
+            Ok(vec![])
+        }
     }
 }
 

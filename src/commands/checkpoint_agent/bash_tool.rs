@@ -1010,6 +1010,20 @@ pub fn signal_daemon_bash_hook_attempt(
     }
 }
 
+/// Ask the daemon to re-read the rest of an already tracked transcript.
+pub(crate) fn signal_daemon_transcript_catch_up(transcript_path: &Path) {
+    let Some(socket) = effective_daemon_socket() else {
+        return;
+    };
+    let request = ControlRequest::TranscriptCatchUp {
+        transcript_path: transcript_path.to_string_lossy().to_string(),
+    };
+    if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
+    {
+        tracing::debug!("Failed to signal transcript catch-up: {}", e);
+    }
+}
+
 struct BashSessionEndSignal<'a> {
     repo_work_dir: &'a str,
     original_cwd: &'a Path,

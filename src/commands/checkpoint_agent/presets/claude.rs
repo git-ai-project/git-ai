@@ -1,7 +1,7 @@
 use super::parse;
 use super::{
     AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, StreamFormat, StreamSource,
+    PresetContext, StreamFormat, StreamSource, TranscriptCatchUp,
 };
 use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
@@ -54,6 +54,22 @@ impl AgentPreset for ClaudePreset {
             return Err(GitAiError::PresetError(
                 "Skipping Cursor hook payload in Claude preset; use cursor hooks.".to_string(),
             ));
+        }
+
+        // Turn end: no edit to attribute, but the transcript has grown since the
+        // last tool hook (tool result, final reply, usage), so re-read it (W21).
+        if matches!(
+            parse::optional_str_multi(&data, &["hook_event_name", "hookEventName"]),
+            Some("Stop" | "SessionEnd")
+        ) {
+            return Ok(parse::optional_str(&data, "transcript_path")
+                .filter(|path| !Self::is_grok_transcript_path(path))
+                .map(|path| {
+                    vec![ParsedHookEvent::TranscriptCatchUp(TranscriptCatchUp {
+                        transcript_path: PathBuf::from(path),
+                    })]
+                })
+                .unwrap_or_default());
         }
 
         let tool_class = parse::optional_str_multi(&data, &["tool_name", "toolName"])

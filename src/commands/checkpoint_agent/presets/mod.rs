@@ -44,6 +44,9 @@ pub enum ParsedHookEvent {
     PostBashCall(PostBashCall),
     KnownHumanEdit(KnownHumanEdit),
     UntrackedEdit(UntrackedEdit),
+    /// The agent's turn ended: re-read the rest of its (already tracked)
+    /// transcript. Attributes nothing.
+    TranscriptCatchUp(TranscriptCatchUp),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +75,11 @@ pub struct KnownHumanEdit {
     pub file_paths: Vec<PathBuf>,
     pub dirty_files: Option<HashMap<PathBuf, String>>,
     pub editor_metadata: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TranscriptCatchUp {
+    pub transcript_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
