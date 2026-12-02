@@ -7,6 +7,7 @@ use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::ToolClass;
 use crate::error::GitAiError;
+use crate::streams::agents::copilot_cli::copilot_runtime_session_tool;
 use crate::streams::model_extraction;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,13 +51,17 @@ pub(super) fn parse_cli_hooks(
         .unwrap_or_else(|| format!("cli-{}-{}", session_id, tool_name));
 
     let session_state_path = resolve_copilot_cli_session_path(&session_id);
+    let tool = session_state_path
+        .as_deref()
+        .and_then(|path| path.parent())
+        .map_or("github-copilot-cli", copilot_runtime_session_tool);
 
     let mut metadata = HashMap::new();
     metadata.insert("source".to_string(), "copilot-cli".to_string());
 
     let context = PresetContext {
         agent_id: AgentId {
-            tool: "github-copilot-cli".to_string(),
+            tool: tool.to_string(),
             id: session_id.clone(),
             model: session_state_path
                 .as_ref()
@@ -80,7 +85,7 @@ pub(super) fn parse_cli_hooks(
     let stream_source = session_state_path.map(|path| StreamSource {
         path,
         format: StreamFormat::CopilotEventStreamJsonl,
-        session_id: generate_session_id(&session_id, "github-copilot-cli"),
+        session_id: generate_session_id(&session_id, tool),
         external_session_id: session_id.clone(),
         external_parent_session_id: None,
     });
@@ -152,8 +157,7 @@ pub(super) fn parse_cli_hooks(
 }
 
 fn resolve_copilot_cli_session_path(session_id: &str) -> Option<PathBuf> {
-    let home = dirs::home_dir()?;
-    let path = home
+    let path = crate::mdm::utils::home_dir()
         .join(".copilot/session-state")
         .join(session_id)
         .join("events.jsonl");
