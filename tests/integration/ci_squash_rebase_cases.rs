@@ -207,6 +207,36 @@ fn test_ci_squash_merge_no_notes_no_authorship_created() {
 }
 
 #[test]
+fn test_ci_rebase_merge_after_upstream_rename() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    repo.filename("base.txt")
+        .set_contents(crate::lines!["edited"]);
+    let mut feature = repo.filename("feature.txt");
+    feature.set_contents(crate::lines!["feature".ai()]);
+    repo.stage_all_and_commit("edit settings and add feature")
+        .unwrap();
+    feature.assert_lines_and_blame(crate::lines!["feature".ai()]);
+    let mut other = repo.filename("other.txt");
+    other.set_contents(crate::lines!["other".ai()]);
+    let head = repo.stage_all_and_commit("add other").unwrap().commit_sha;
+    other.assert_lines_and_blame(crate::lines!["other".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["mv", "base.txt", "config.txt"]).unwrap();
+    repo.git_og(&["commit", "-m", "rename settings"]).unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    let output = run_ci_local_merge(&repo, tip.trim(), &head, base.trim());
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    feature.assert_lines_and_blame(crate::lines!["feature".ai()]);
+    other.assert_lines_and_blame(crate::lines!["other".ai()]);
+}
+
+#[test]
 fn test_ci_rebase_merge_commit_order_pairing() {
     let repo = TestRepo::new();
     setup_main(&repo);
@@ -489,6 +519,15 @@ fn test_ci_local_open_pr_rebase_single_commit() {
 
 #[test]
 fn test_ci_local_open_pr_rebase_two_commits() {
+    check_ci_local_open_pr_rebase(false);
+}
+
+#[test]
+fn test_ci_local_open_pr_rebase_with_empty_commit() {
+    check_ci_local_open_pr_rebase(true);
+}
+
+fn check_ci_local_open_pr_rebase(with_empty_commit: bool) {
     use git_ai::authorship::authorship_log_serialization::AuthorshipLog;
 
     let repo = direct_test_repo();
@@ -505,6 +544,12 @@ fn test_ci_local_open_pr_rebase_two_commits() {
     let mut file_a = repo.filename("file_a.txt");
     file_a.set_contents(crate::lines!["ai content in file_a".ai()]);
     let feature_sha1 = repo.stage_all_and_commit("Add file_a").unwrap().commit_sha;
+
+    // Intentionally empty commits survive a rebase but have no patch ID.
+    if with_empty_commit {
+        repo.git_og(&["commit", "--allow-empty", "-m", "rerun CI"])
+            .unwrap();
+    }
 
     let mut file_b = repo.filename("file_b.txt");
     file_b.set_contents(crate::lines!["ai content in file_b".ai()]);
@@ -534,7 +579,14 @@ fn test_ci_local_open_pr_rebase_two_commits() {
         .trim()
         .to_string();
     let new_sha1 = repo
-        .git_og(&["rev-parse", "HEAD~1"])
+        .git_og(&[
+            "rev-parse",
+            if with_empty_commit {
+                "HEAD~2"
+            } else {
+                "HEAD~1"
+            },
+        ])
         .unwrap()
         .trim()
         .to_string();
@@ -580,6 +632,9 @@ fn test_ci_local_open_pr_rebase_two_commits() {
         "Expected authorship rewritten, got: {}",
         output
     );
+
+    file_a.assert_lines_and_blame(crate::lines!["ai content in file_a".ai()]);
+    file_b.assert_lines_and_blame(crate::lines!["ai content in file_b".ai()]);
 
     // --- Verify each rebased open-PR commit carries notes for its own file ---
     let note1 = repo

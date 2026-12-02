@@ -5,7 +5,9 @@ use crate::git::notes_api::{read_authorship_v3, read_note};
 use crate::git::refs::{
     AI_AUTHORSHIP_FORK_TRACKING_REF, copy_missing_notes_for_commits_from_ref, ref_exists,
 };
-use crate::git::repository::{CommitRange, Repository, exec_git, exec_git_allow_nonzero};
+use crate::git::repository::{
+    CommitRange, Repository, exec_git, exec_git_allow_nonzero, exec_git_stdin,
+};
 use crate::git::sync_authorship::fetch_authorship_notes;
 use std::fs;
 use std::path::PathBuf;
@@ -291,11 +293,11 @@ impl CiContext {
                     // A stale base can leave unrelated commits in this range
                     // (#2471). Require the PR's patches in order, not just N commits.
                     // Clean rebases can change surrounding lines; compare just the edits.
-                    commit_ranges_have_same_patch_ids(
+                    is_rebase_equivalent(
                         &self.repo,
                         &original_commits,
                         &new_commits,
-                        Some(0),
+                        RebaseCheck::Merge,
                     )?
                 } else {
                     false
@@ -504,11 +506,11 @@ impl CiContext {
                     return Ok(CiRunResult::SkippedExistingSyncNotes);
                 }
 
-                if !commit_ranges_have_same_patch_ids(
+                if !is_rebase_equivalent(
                     &self.repo,
                     &original_commits,
                     &new_commits,
-                    None,
+                    RebaseCheck::Sync,
                 )? {
                     println!(
                         "Skipping PR sync authorship rewrite: previous and current commit ranges are not rebase-equivalent"
@@ -884,11 +886,17 @@ fn sync_fetch_remote_supports_lazy_blobs(
     }
 }
 
-fn commit_ranges_have_same_patch_ids(
+#[derive(Clone, Copy)]
+enum RebaseCheck {
+    Merge,
+    Sync,
+}
+
+fn is_rebase_equivalent(
     repo: &Repository,
     original_commits: &[String],
     new_commits: &[String],
-    context: Option<usize>,
+    check: RebaseCheck,
 ) -> Result<bool, GitAiError> {
     if original_commits.len() != new_commits.len() {
         return Ok(false);
@@ -897,14 +905,69 @@ fn commit_ranges_have_same_patch_ids(
     let patches = crate::authorship::rewrite_cherry_pick::stable_patch_ids_with_context(
         repo,
         &[original_commits, new_commits].concat(),
-        context,
+        match check {
+            RebaseCheck::Merge => Some(0),
+            RebaseCheck::Sync => None,
+        },
     )?;
-    // Missing patch IDs (e.g. two empty commits) are not evidence of a rebase.
-    Ok(original_commits.iter().zip(new_commits).all(|(old, new)| {
-        patches
-            .get(old)
-            .is_some_and(|id| Some(id) == patches.get(new))
-    }))
+
+    let mut trees = String::new();
+    let mut replays = String::new();
+    for (old, new) in original_commits.iter().zip(new_commits) {
+        match (patches.get(old), patches.get(new), check) {
+            (Some(a), Some(b), _) if a == b => {}
+            // An upstream rename can change patch headers in a clean rebase.
+            // Replay only mismatches, using the old parent as the explicit base.
+            (Some(_), Some(_), RebaseCheck::Merge) => {
+                replays.push_str(&format!("{old}^ -- {new}^ {old}\n"));
+                trees.push_str(&format!("{new}^{{tree}}\n"));
+            }
+            // Sync compares two known PR ranges. Verify paired missing patches
+            // are empty; never use them to infer where a merge started.
+            (None, None, RebaseCheck::Sync) => {
+                for sha in [old, new] {
+                    trees.push_str(&format!("{sha}^{{tree}}\n{sha}^^{{tree}}\n"));
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    if trees.is_empty() {
+        return Ok(true);
+    }
+
+    let mut args = repo.global_args_for_exec();
+    args.extend(["cat-file".into(), "--batch-check=%(objectname)".into()]);
+    let output = exec_git_stdin(&args, trees.as_bytes())?;
+    let ids = String::from_utf8_lossy(&output.stdout);
+    let ids: Vec<_> = ids.lines().collect();
+    if ids.len() != trees.lines().count()
+        || !ids
+            .iter()
+            .all(|id| crate::git::repo_state::is_valid_git_oid(id))
+    {
+        return Ok(false);
+    }
+    if matches!(check, RebaseCheck::Sync) {
+        return Ok(ids.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    let mut args = repo.global_args_for_exec();
+    args.extend([
+        "merge-tree".into(),
+        "--stdin".into(),
+        "--no-messages".into(),
+    ]);
+    // Older Git may not support batched replays. Only accept the complete
+    // clean-result stream: 1 NUL tree-id NUL NUL for each input, in order.
+    let Ok(output) = exec_git_stdin(&args, replays.as_bytes()) else {
+        return Ok(false);
+    };
+    let mut expected = String::new();
+    for tree in ids {
+        expected.push_str(&format!("1\0{tree}\0\0"));
+    }
+    Ok(output.stdout == expected.as_bytes())
 }
 
 fn commit_is_ancestor(
