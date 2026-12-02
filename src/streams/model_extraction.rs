@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const CODEX_SCAN_BYTES: u64 = 50 * 1024;
+const CODEX_HEAD_LINE_BYTES: usize = 50 * 1024;
 const CODEX_HEAD_BYTES: u64 = 1024 * 1024;
 const CODEX_HEAD_LINES: usize = 20;
 const CODEX_CONFIG_BYTES: u64 = 1024 * 1024;
@@ -72,31 +72,126 @@ fn extract_model_from_jsonl_tail(path: &Path) -> Result<Option<String>, StreamEr
         return Ok(None);
     }
 
-    let read_size = std::cmp::min(51200, file_size);
-    let seek_pos = file_size - read_size;
-
-    if file.seek(SeekFrom::Start(seek_pos)).is_err() {
-        return Ok(None);
+    match scan_jsonl_backward_for_model(
+        &mut file,
+        file_size,
+        JSONL_SCAN_CHUNK_BYTES,
+        JSONL_SCAN_MAX_BYTES,
+        model_from_jsonl_bytes,
+    ) {
+        BackwardScan::Found(model) => Ok(Some(model)),
+        BackwardScan::ReachedStart => Ok(None),
+        // The cap stopped the scan before the file start. Copilot CLI writes
+        // `session.model_change` only at session start, so only that event is
+        // taken from the head; any other model there could be stale, so it stays
+        // unknown rather than guessed.
+        BackwardScan::CapReached => Ok(extract_copilot_model_change_from_jsonl_head(path)),
     }
+}
 
-    let reader = BufReader::new(file);
-    let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+/// Claude Code writes large non-message entries (attachments, request blobs,
+/// tool lists) that can push the last model line far from the end of the file,
+/// so the whole file is scanned backward, bounded by `JSONL_SCAN_MAX_BYTES`.
+const JSONL_SCAN_CHUNK_BYTES: u64 = 64 * 1024;
+const JSONL_SCAN_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-    for line in lines.iter().rev() {
-        if let Some(model) = extract_model_from_jsonl_line(line) {
-            return Ok(Some(model));
+#[derive(Debug, PartialEq)]
+enum BackwardScan {
+    Found(String),
+    ReachedStart,
+    CapReached,
+}
+
+/// Read `file` backward in `chunk` byte steps and return the model of the last
+/// line for which `parse` returns one. Lines crossing a chunk boundary are reassembled. After
+/// `cap` bytes without a model the scan stops: the partial line at the cut is
+/// never parsed, so a cut can never produce a model.
+fn scan_jsonl_backward_for_model(
+    file: &mut File,
+    file_size: u64,
+    chunk: u64,
+    cap: u64,
+    parse: fn(&[u8]) -> Option<String>,
+) -> BackwardScan {
+    let mut pos = file_size;
+    let mut read_total = 0u64;
+    // Pieces of the earliest line seen so far, whose start is not read yet, in
+    // reverse file order. Kept as pieces so a long line is joined only once.
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+
+    while pos > 0 {
+        if read_total >= cap {
+            return BackwardScan::CapReached;
         }
+        let step = chunk.min(pos).min(cap - read_total);
+        let start = pos - step;
+        let mut buf = vec![0u8; step as usize];
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut buf).is_err() {
+            return BackwardScan::ReachedStart;
+        }
+        read_total += step;
+        pos = start;
+
+        let (Some(first_nl), Some(last_nl)) = (
+            buf.iter().position(|b| *b == b'\n'),
+            buf.iter().rposition(|b| *b == b'\n'),
+        ) else {
+            pending.push(buf);
+            continue;
+        };
+
+        // The line that starts after this chunk's last newline is now complete
+        // (at the end of the file it may still be being written; it then fails
+        // to parse and is skipped, as before).
+        let line = join_pending(&buf[last_nl + 1..], &pending);
+        if let Some(model) = parse(&line) {
+            return BackwardScan::Found(model);
+        }
+        if first_nl < last_nl
+            && let Some(model) = buf[first_nl + 1..last_nl]
+                .split(|b| *b == b'\n')
+                .rev()
+                .find_map(parse)
+        {
+            return BackwardScan::Found(model);
+        }
+        pending = vec![buf[..first_nl].to_vec()];
     }
 
-    // Tail didn't contain the model — check the head (Copilot CLI emits
-    // session.model_change only at session start, which may fall outside the tail window).
-    if seek_pos > 0
-        && let Some(model) = extract_model_from_jsonl_head(path)
-    {
-        return Ok(Some(model));
+    // At the file start the pending pieces form the first line, complete.
+    match parse(&join_pending(&[], &pending)) {
+        Some(model) => BackwardScan::Found(model),
+        None => BackwardScan::ReachedStart,
     }
+}
 
-    Ok(None)
+fn join_pending(first: &[u8], pending: &[Vec<u8>]) -> Vec<u8> {
+    let mut line = Vec::with_capacity(first.len() + pending.iter().map(Vec::len).sum::<usize>());
+    line.extend_from_slice(first);
+    for piece in pending.iter().rev() {
+        line.extend_from_slice(piece);
+    }
+    line
+}
+
+/// Cheap filter: every accepted shape (Claude/Copilot/Gemini `model`,
+/// `newModel`; Codex `model`, `model_id`, `modelId`) has one of these bytes.
+fn may_hold_model(line: &[u8]) -> bool {
+    line.windows(5).any(|w| w == b"model" || w == b"Model")
+}
+
+fn model_from_jsonl_bytes(line: &[u8]) -> Option<String> {
+    if !may_hold_model(line) {
+        return None;
+    }
+    extract_model_from_jsonl_line(std::str::from_utf8(line).ok()?)
+}
+
+fn codex_model_from_bytes(line: &[u8]) -> Option<String> {
+    if !may_hold_model(line) {
+        return None;
+    }
+    codex_model_from_line(std::str::from_utf8(line).ok()?)
 }
 
 fn extract_model_from_jsonl_line(line: &str) -> Option<String> {
@@ -130,11 +225,16 @@ fn extract_model_from_jsonl_line(line: &str) -> Option<String> {
     None
 }
 
-fn extract_model_from_jsonl_head(path: &Path) -> Option<String> {
+fn extract_copilot_model_change_from_jsonl_head(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;
     let reader = BufReader::new(file);
     for line in reader.lines().map_while(Result::ok).take(20) {
-        if let Some(model) = extract_model_from_jsonl_line(&line) {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if json.get("type").and_then(|v| v.as_str()) == Some("session.model_change")
+            && let Some(model) = extract_model_from_jsonl_line(&line)
+        {
             return Some(model);
         }
     }
@@ -149,25 +249,18 @@ fn extract_codex_model(path: &Path) -> Option<String> {
         Err(_) => return codex_config_model(path),
     };
     let size = file.metadata().ok()?.len();
-    let start = size.saturating_sub(CODEX_SCAN_BYTES);
-    file.seek(SeekFrom::Start(start)).ok()?;
-    let mut tail = Vec::new();
-    file.take(CODEX_SCAN_BYTES).read_to_end(&mut tail).ok()?;
-    let tail = if start > 0 {
-        match tail.iter().position(|byte| *byte == b'\n') {
-            Some(first_end) => &tail[first_end + 1..],
-            None => &[],
-        }
-    } else {
-        &tail[..]
-    };
-    if let Some(model) = tail
-        .split(|byte| *byte == b'\n')
-        .rev()
-        .filter_map(|line| std::str::from_utf8(line).ok())
-        .find_map(codex_model_from_line)
-    {
-        return Some(model);
+    match scan_jsonl_backward_for_model(
+        &mut file,
+        size,
+        JSONL_SCAN_CHUNK_BYTES,
+        JSONL_SCAN_MAX_BYTES,
+        codex_model_from_bytes,
+    ) {
+        BackwardScan::Found(model) => return Some(model),
+        // The whole rollout holds no model: only the selected config is left.
+        BackwardScan::ReachedStart => return codex_config_model(path),
+        // The cap stopped the scan: try the rollout head, then the config.
+        BackwardScan::CapReached => {}
     }
 
     let mut head = Vec::new();
@@ -180,7 +273,7 @@ fn extract_codex_model(path: &Path) -> Option<String> {
         && let Some(model) = head[..complete_end]
             .split(|byte| *byte == b'\n')
             .take(CODEX_HEAD_LINES)
-            .filter(|line| line.len() <= CODEX_SCAN_BYTES as usize)
+            .filter(|line| line.len() <= CODEX_HEAD_LINE_BYTES)
             .filter_map(|line| std::str::from_utf8(line).ok())
             .find_map(codex_model_from_line)
     {
@@ -1225,6 +1318,209 @@ mod tests {
         assert_eq!(result, None);
     }
 
+    // --- Task13b: backward JSONL scan ---
+
+    fn jsonl_header(count: usize) -> String {
+        (0..count)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({"type": "queue-operation", "seq": i})
+                )
+            })
+            .collect()
+    }
+
+    fn assistant_with_model(model: &str) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "assistant", "message": {"role": "assistant", "model": model,
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}]}})
+        )
+    }
+
+    fn tool_result() -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "user", "message": {"role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "ok"}]}})
+        )
+    }
+
+    fn attachment(bytes: usize) -> String {
+        format!(
+            "{}\n",
+            serde_json::json!({"type": "attachment", "attachment": {"content": "x".repeat(bytes)}})
+        )
+    }
+
+    fn jsonl_file(content: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    fn claude_model(file: &tempfile::NamedTempFile) -> Option<String> {
+        extract_model(file.path(), StreamFormat::ClaudeJsonl, None).unwrap()
+    }
+
+    use std::io::Write as _;
+
+    #[test]
+    fn jsonl_model_found_behind_large_attachment_and_deep_header() {
+        // Task13 gate A1 shape: the first model is at line 26 (outside the old
+        // 20-line head) and a 60,000-byte attachment pushes it out of the old
+        // 51,200-byte tail.
+        let content = format!(
+            "{}{}{}{}",
+            jsonl_header(25),
+            assistant_with_model("claude-haiku-5-5"),
+            tool_result(),
+            attachment(60_000)
+        );
+        let file = jsonl_file(&content);
+        assert_eq!(claude_model(&file).as_deref(), Some("claude-haiku-5-5"));
+        for format in [
+            StreamFormat::CopilotEventStreamJsonl,
+            StreamFormat::GeminiJsonl,
+        ] {
+            assert_eq!(
+                extract_model(file.path(), format, None).unwrap().as_deref(),
+                Some("claude-haiku-5-5")
+            );
+        }
+    }
+
+    #[test]
+    fn jsonl_returns_last_model_not_first() {
+        let content = format!(
+            "{}{}{}{}",
+            assistant_with_model("claude-opus-5-5"),
+            attachment(70_000),
+            assistant_with_model("claude-sonnet-5-5"),
+            attachment(70_000)
+        );
+        assert_eq!(
+            claude_model(&jsonl_file(&content)).as_deref(),
+            Some("claude-sonnet-5-5")
+        );
+    }
+
+    #[test]
+    fn jsonl_without_model_stays_unknown() {
+        let content = format!(
+            "{}{}{}",
+            jsonl_header(30),
+            tool_result(),
+            attachment(70_000)
+        );
+        assert_eq!(claude_model(&jsonl_file(&content)), None);
+    }
+
+    #[test]
+    fn jsonl_with_only_synthetic_model_stays_unknown() {
+        let content = format!(
+            "{}{}{}{}",
+            jsonl_header(3),
+            assistant_with_model("<synthetic>"),
+            attachment(70_000),
+            assistant_with_model("<synthetic>")
+        );
+        assert_eq!(claude_model(&jsonl_file(&content)), None);
+    }
+
+    #[test]
+    fn jsonl_attachment_text_mentioning_model_is_not_a_model() {
+        // A model name inside content is not a `model` field.
+        let line = format!(
+            "{}\n",
+            serde_json::json!({"type": "attachment", "attachment": {"content": "\"model\":\"gpt-5\""}})
+        );
+        assert_eq!(claude_model(&jsonl_file(&line)), None);
+    }
+
+    #[test]
+    fn jsonl_model_beyond_16_mib_cap_stays_unknown() {
+        let mut content = assistant_with_model("claude-haiku-5-5");
+        // Many lines, so the cut falls mid-file between ordinary lines.
+        let filler = attachment(1024 * 1024 - 64);
+        for _ in 0..18 {
+            content.push_str(&filler);
+        }
+        assert!(content.len() as u64 > JSONL_SCAN_MAX_BYTES + 1024 * 1024);
+        assert_eq!(claude_model(&jsonl_file(&content)), None);
+    }
+
+    #[test]
+    fn jsonl_copilot_model_change_at_head_survives_cap() {
+        // Copilot CLI writes session.model_change only at session start: it is
+        // the one head record still taken when the cap stops the scan.
+        let model_change = format!(
+            "{}\n",
+            serde_json::json!({"type": "session.model_change", "data": {"newModel": "gpt-5.5"}})
+        );
+        let mut content = model_change;
+        let filler = attachment(1024 * 1024 - 64);
+        for _ in 0..18 {
+            content.push_str(&filler);
+        }
+        let file = jsonl_file(&content);
+        assert_eq!(
+            extract_model(file.path(), StreamFormat::CopilotEventStreamJsonl, None)
+                .unwrap()
+                .as_deref(),
+            Some("gpt-5.5")
+        );
+    }
+
+    #[test]
+    fn jsonl_line_crossing_chunk_boundaries_is_parsed() {
+        let model_line = assistant_with_model("claude-haiku-5-5");
+        let content = format!("{}{}{}", jsonl_header(4), model_line, attachment(300));
+        let file = jsonl_file(&content);
+        let size = content.len() as u64;
+        // Every chunk size from 1 byte up to beyond the file: each one cuts the
+        // model line, or the lines around it, at a different place.
+        for chunk in 1..=size + 1 {
+            let mut handle = File::open(file.path()).unwrap();
+            assert_eq!(
+                scan_jsonl_backward_for_model(
+                    &mut handle,
+                    size,
+                    chunk,
+                    JSONL_SCAN_MAX_BYTES,
+                    model_from_jsonl_bytes,
+                ),
+                BackwardScan::Found("claude-haiku-5-5".to_string()),
+                "chunk size {chunk}"
+            );
+        }
+    }
+
+    #[test]
+    fn jsonl_cap_cutting_the_model_line_never_returns_it() {
+        let model_line = assistant_with_model("claude-haiku-5-5");
+        let tail = attachment(200);
+        let content = format!("{}{}", model_line, tail);
+        let file = jsonl_file(&content);
+        let size = content.len() as u64;
+        // A cap that ends inside the model line must not parse the partial line.
+        for cap in (tail.len() as u64 + 1)..size {
+            let mut handle = File::open(file.path()).unwrap();
+            assert_eq!(
+                scan_jsonl_backward_for_model(&mut handle, size, 16, cap, model_from_jsonl_bytes),
+                BackwardScan::CapReached,
+                "cap {cap}"
+            );
+        }
+        let mut handle = File::open(file.path()).unwrap();
+        assert_eq!(
+            scan_jsonl_backward_for_model(&mut handle, size, 16, size, model_from_jsonl_bytes),
+            BackwardScan::Found("claude-haiku-5-5".to_string())
+        );
+    }
+
     #[test]
     fn codex_model_prefers_latest_turn_context_and_ignores_prompt_content() {
         let file = tempfile::NamedTempFile::new().unwrap();
@@ -1276,6 +1572,46 @@ mod tests {
         assert_eq!(
             extract_model(file.path(), StreamFormat::CodexJsonl, None).unwrap(),
             Some("head-model".to_string())
+        );
+    }
+
+    /// Task13b M2: a Codex rollout whose model line sits past the first 20
+    /// lines and is followed by more than 50 KB of non-model lines. `main` read
+    /// only the last 50 KB plus 20 head lines and returned no model.
+    #[test]
+    fn codex_model_found_behind_more_than_50_kb_of_later_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let rollout = dir.path().join("rollout-task13b.jsonl");
+        let mut content = "{\"type\":\"event_msg\",\"payload\":{}}\n".repeat(30);
+        content
+            .push_str("{\"type\":\"turn_context\",\"payload\":{\"model\":\"codex-deep-model\"}}\n");
+        let filler = format!(
+            "{{\"type\":\"response_item\",\"payload\":{{\"text\":\"{}\"}}}}\n",
+            "x".repeat(1_000)
+        );
+        content.push_str(&filler.repeat(60));
+        assert!(content.len() > 60_000);
+        std::fs::write(&rollout, content).unwrap();
+        assert_eq!(
+            extract_model(&rollout, StreamFormat::CodexJsonl, None).unwrap(),
+            Some("codex-deep-model".to_string())
+        );
+    }
+
+    /// The cap stops the Codex scan; a model only in the rollout head is still
+    /// found through the head fallback.
+    #[test]
+    fn codex_model_at_head_survives_cap() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut content =
+            "{\"type\":\"session_meta\",\"payload\":{\"model\":\"codex-head-model\"}}\n"
+                .to_string();
+        let block = format!("{{\"prompt\":\"{}\"}}\n", "x".repeat(1024 * 1024));
+        content.push_str(&block.repeat(18));
+        std::fs::write(file.path(), content).unwrap();
+        assert_eq!(
+            extract_model(file.path(), StreamFormat::CodexJsonl, None).unwrap(),
+            Some("codex-head-model".to_string())
         );
     }
 

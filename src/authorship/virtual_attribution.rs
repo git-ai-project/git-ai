@@ -3786,6 +3786,152 @@ pub fn restore_virtual_attribution_carryover(
 mod tests {
     use super::*;
 
+    // --- Task13b: a session record's model across checkpoints ---
+
+    use crate::authorship::working_log::AgentId;
+
+    type Sessions = BTreeMap<String, SessionRecord>;
+    type FileAttributions = HashMap<String, (Vec<Attribution>, Vec<LineAttribution>)>;
+
+    /// One checkpoint per (external session, model, file), as the commit path
+    /// builds them: the session key hashes the model, the lines carry
+    /// `session::trace`.
+    fn checkpoints(entries: &[(&str, &str, &str)]) -> (FileAttributions, Sessions) {
+        let mut attributions = FileAttributions::new();
+        let mut sessions = Sessions::new();
+        for (index, (session, model, file)) in entries.iter().enumerate() {
+            let key = crate::authorship::authorship_log_serialization::generate_model_session_id(
+                session, "claude", model,
+            );
+            sessions.insert(
+                key.clone(),
+                SessionRecord {
+                    agent_id: AgentId {
+                        tool: "claude".to_string(),
+                        id: session.to_string(),
+                        model: model.to_string(),
+                    },
+                    human_author: None,
+                    custom_attributes: None,
+                },
+            );
+            let author_id = format!("{key}::t_{index:014}");
+            attributions.insert(
+                file.to_string(),
+                (
+                    vec![Attribution::new(0, 10, author_id.clone(), 1)],
+                    vec![LineAttribution {
+                        start_line: 1,
+                        end_line: 6,
+                        author_id,
+                        overrode: None,
+                    }],
+                ),
+            );
+        }
+        (attributions, sessions)
+    }
+
+    fn collapse(entries: &[(&str, &str, &str)]) -> (FileAttributions, Sessions) {
+        let (mut attributions, mut sessions) = checkpoints(entries);
+        VirtualAttributions::collapse_unambiguous_unknown_model_sessions(
+            &mut attributions,
+            &mut sessions,
+            &mut HashMap::new(),
+            &mut HashMap::new(),
+        );
+        (attributions, sessions)
+    }
+
+    fn models(sessions: &Sessions) -> Vec<(String, String)> {
+        let mut models: Vec<_> = sessions
+            .values()
+            .map(|r| (r.agent_id.id.clone(), r.agent_id.model.clone()))
+            .collect();
+        models.sort();
+        models
+    }
+
+    fn line_model(attributions: &FileAttributions, sessions: &Sessions, file: &str) -> String {
+        let author = &attributions[file].1[0].author_id;
+        let key = author.split("::").next().unwrap();
+        sessions[key].agent_id.model.clone()
+    }
+
+    #[test]
+    fn unknown_session_record_takes_later_known_model_of_same_session() {
+        let (attributions, sessions) = collapse(&[
+            ("sess-a", "unknown", "first.py"),
+            ("sess-a", "claude-haiku-5-5", "second.py"),
+        ]);
+        assert_eq!(
+            models(&sessions),
+            vec![("sess-a".into(), "claude-haiku-5-5".into())]
+        );
+        // The lines written under `unknown` move to the known record, and keep
+        // their own trace id.
+        assert_eq!(
+            line_model(&attributions, &sessions, "first.py"),
+            "claude-haiku-5-5"
+        );
+        assert!(
+            attributions["first.py"].1[0]
+                .author_id
+                .ends_with("::t_00000000000000")
+        );
+    }
+
+    #[test]
+    fn known_model_is_never_replaced_by_another_known_model() {
+        let (attributions, sessions) = collapse(&[
+            ("sess-a", "claude-opus-5-5", "first.py"),
+            ("sess-a", "claude-sonnet-5-5", "second.py"),
+        ]);
+        assert_eq!(
+            models(&sessions),
+            vec![
+                ("sess-a".into(), "claude-opus-5-5".into()),
+                ("sess-a".into(), "claude-sonnet-5-5".into()),
+            ]
+        );
+        assert_eq!(
+            line_model(&attributions, &sessions, "first.py"),
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            line_model(&attributions, &sessions, "second.py"),
+            "claude-sonnet-5-5"
+        );
+    }
+
+    #[test]
+    fn unknown_session_never_takes_a_model_from_another_session() {
+        let (attributions, sessions) = collapse(&[
+            ("sess-a", "unknown", "first.py"),
+            ("sess-b", "claude-haiku-5-5", "second.py"),
+        ]);
+        assert_eq!(
+            models(&sessions),
+            vec![
+                ("sess-a".into(), "unknown".into()),
+                ("sess-b".into(), "claude-haiku-5-5".into()),
+            ]
+        );
+        assert_eq!(line_model(&attributions, &sessions, "first.py"), "unknown");
+    }
+
+    #[test]
+    fn unknown_session_with_two_known_models_stays_unknown() {
+        // Two candidates: picking one would be a guess.
+        let (attributions, sessions) = collapse(&[
+            ("sess-a", "unknown", "first.py"),
+            ("sess-a", "claude-opus-5-5", "second.py"),
+            ("sess-a", "claude-sonnet-5-5", "third.py"),
+        ]);
+        assert_eq!(sessions.len(), 3);
+        assert_eq!(line_model(&attributions, &sessions, "first.py"), "unknown");
+    }
+
     #[test]
     fn checkout_merge_rebased_content_preserves_clean_local_hunk_on_target_edit() {
         let base = "one\ntwo\n";
