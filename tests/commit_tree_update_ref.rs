@@ -1078,8 +1078,11 @@ fn test_delayed_multi_cherry_pick_trace_replay_starts_at_first_pick_when_interme
 
     assert_note_has_ai_for_file(&repo, &picked_commits[0], "multi-picked.txt");
     assert_note_has_ai_for_file(&repo, &picked_commits[1], "multi-picked.txt");
+    // Fork rule (TrackAI): "base" was written as known human in the base
+    // commit and the replayed commits only add lines after it, so blame keeps
+    // it human; nothing observed makes it AI.
     file.assert_committed_lines(lines![
-        "base".ai(),
+        "base".human(),
         "first picked ai".ai(),
         "second picked ai".ai(),
     ]);
@@ -1212,8 +1215,11 @@ fn test_delayed_pull_rebase_trace_replay_starts_at_start_when_intermediate_ref_k
 
     assert_note_has_ai_for_file(&local, &rebased_commits[0], "pull-rebase-picked.txt");
     assert_note_has_ai_for_file(&local, &rebased_commits[1], "pull-rebase-picked.txt");
+    // Fork rule (TrackAI): "base" was written as known human in the base
+    // commit and the replayed commits only add lines after it, so blame keeps
+    // it human; nothing observed makes it AI.
     file.assert_committed_lines(lines![
-        "base".ai(),
+        "base".human(),
         "first local ai".ai(),
         "second local ai".ai(),
     ]);
