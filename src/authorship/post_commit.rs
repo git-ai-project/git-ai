@@ -404,8 +404,11 @@ where
     let is_debug_self_check = repo.workdir().is_ok_and(|workdir| {
         crate::diagnostic_sentinels::path_is_in_debug_self_check_root(&workdir)
     });
+    // A single metric URL cannot express exclusions on other remotes.
+    let config = Config::fresh();
+    let tracking = config.allows_tracking(repo);
     // Synthetic self-check commits already provide explicit attribution for every line.
-    if options.recover_attribution && !is_debug_self_check {
+    if tracking && options.recover_attribution && !is_debug_self_check {
         let recovery_hunks = recovery_committed_hunks(
             repo,
             &parent_sha,
@@ -427,10 +430,6 @@ where
         authorship_log.metadata.base_commit_sha = commit_sha.clone();
     }
 
-    // Long-lived daemon processes should read a fresh config snapshot.
-    // Always use Config::fresh() to support runtime config updates
-    // (especially important for daemon mode, but also good for consistency)
-    let config = Config::fresh();
     let custom_attrs = config.custom_attributes().clone();
 
     // Inject custom attributes into all PromptRecords and SessionRecords.
@@ -454,7 +453,7 @@ where
     let mut stats: Option<crate::authorship::stats::CommitStats> = None;
     let mut skip_reason = None;
 
-    if options.compute_stats {
+    if tracking && options.compute_stats {
         let stats_diff_base = single_commit_diff_base(&parent_sha, &commit_sha);
         let is_merge_commit = repo
             .find_commit(commit_sha.clone())
@@ -790,19 +789,22 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
         }
     }
 
-    let recovery_hunks = recovery_committed_hunks(repo, &parent_sha, amended_commit, None)?;
-    crate::authorship::attribution_recovery::recover_attribution(
-        repo,
-        &parent_sha,
-        amended_commit,
-        &human_author,
-        &mut authorship_log,
-        &recovery_hunks,
-        AttributionRecoveryContext {
-            file_timestamps: recovery_file_timestamps,
-            before_external_recovery,
-        },
-    )?;
+    let config = Config::fresh();
+    if config.allows_tracking(repo) {
+        let recovery_hunks = recovery_committed_hunks(repo, &parent_sha, amended_commit, None)?;
+        crate::authorship::attribution_recovery::recover_attribution(
+            repo,
+            &parent_sha,
+            amended_commit,
+            &human_author,
+            &mut authorship_log,
+            &recovery_hunks,
+            AttributionRecoveryContext {
+                file_timestamps: recovery_file_timestamps,
+                before_external_recovery,
+            },
+        )?;
+    }
     authorship_log.metadata.base_commit_sha = amended_commit.to_string();
 
     // Preserve human/session metadata from the original commit's note. Read
@@ -840,7 +842,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     }
 
     // Inject custom attributes
-    let custom_attrs = Config::fresh().custom_attributes().clone();
+    let custom_attrs = config.custom_attributes().clone();
     if !custom_attrs.is_empty() {
         for pr in authorship_log.metadata.prompts.values_mut() {
             pr.custom_attributes = Some(custom_attrs.clone());

@@ -434,12 +434,17 @@ impl Config {
     }
 
     pub fn is_allowed_repository(&self, repository: &Option<Repository>) -> bool {
-        // Fetch remotes once and reuse for both exclude and allow checks
-        let remotes = repository
-            .as_ref()
-            .and_then(|repo| repo.remotes_with_urls().ok());
+        match repository {
+            Some(repo) => self.allows_tracking(repo),
+            None => self.is_allowed_repository_with_remotes(None),
+        }
+    }
 
-        self.is_allowed_repository_with_remotes(remotes.as_ref())
+    pub(crate) fn allows_tracking(&self, repo: &Repository) -> bool {
+        !self.has_repository_filters()
+            || repo
+                .remote_urls(true)
+                .is_ok_and(|remotes| self.is_allowed_repository_with_remotes(Some(&remotes)))
     }
 
     /// Helper that accepts pre-fetched remotes to avoid multiple git operations

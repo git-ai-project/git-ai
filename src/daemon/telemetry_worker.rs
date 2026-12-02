@@ -1255,18 +1255,26 @@ where
 }
 
 fn should_deliver_metric_event(config: &Config, event: &MetricEvent) -> bool {
-    // Transcript-derived events keep flowing for sessions tracked before a
-    // repo was excluded, so they get the same upload-time repo gate.
-    let transcript_derived = event.event_id == MetricEventId::SessionEvent as u16
-        || event.event_id == MetricEventId::TokenUsage as u16;
-    if !transcript_derived {
+    if !config.has_repository_filters() {
         return true;
     }
-
+    // Untagged repository events must also pass the allowlist. General
+    // telemetry (e.g. hook installation) need not belong to a repository.
+    let repo_scoped = [
+        MetricEventId::Committed,
+        MetricEventId::RewriteCommitted,
+        MetricEventId::Checkpoint,
+        MetricEventId::SessionEvent,
+        MetricEventId::OtelTrace,
+        MetricEventId::TokenUsage,
+    ]
+    .into_iter()
+    .any(|id| event.event_id == id as u16);
     let remotes = sparse_get_string(&event.attrs, attr_pos::REPO_URL)
         .flatten()
         .map(|url| vec![(String::new(), url)]);
-    config.is_allowed_repository_with_remotes(remotes.as_ref())
+    (remotes.is_none() && !repo_scoped)
+        || config.is_allowed_repository_with_remotes(remotes.as_ref())
 }
 
 fn current_unix_ts() -> u64 {
