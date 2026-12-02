@@ -273,18 +273,18 @@ impl CiContext {
                         self.get_rebased_commits(merge_commit_sha, original_commits.len());
 
                     // Exclude commits already on the reported base (#1473).
-                    if !base_sha.is_empty() {
-                        let introduced: std::collections::HashSet<String> =
-                            CommitRange::new_infer_refname(
-                                &self.repo,
-                                base_sha.clone(),
-                                merge_commit_sha.to_string(),
-                                None,
-                            )
-                            .map(|r| r.all_commits())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect();
+                    let mut resolved_base = None;
+                    if !base_sha.is_empty()
+                        && let Ok(range) = CommitRange::new_infer_refname(
+                            &self.repo,
+                            base_sha.clone(),
+                            merge_commit_sha.to_string(),
+                            None,
+                        )
+                    {
+                        let introduced: std::collections::HashSet<_> =
+                            range.all_commits().into_iter().collect();
+                        resolved_base = Some(range.start_oid);
                         if !introduced.is_empty() {
                             new_commits.retain(|sha| introduced.contains(sha));
                         }
@@ -302,7 +302,7 @@ impl CiContext {
                             &original_commits,
                             &new_commits,
                             RebaseCheck::Merge {
-                                exact_base: parent.id() == *base_sha,
+                                exact_base: resolved_base == Some(parent.id()),
                             },
                         )?
                     {
@@ -898,7 +898,11 @@ enum RebaseCheck {
 
 // A teammate can land the same edits independently. A rebase preserves
 // author and message (but not necessarily committer) for every commit.
-fn same_commit_provenance(repo: &Repository, commits: &[String]) -> Result<bool, GitAiError> {
+fn same_commit_provenance(
+    repo: &Repository,
+    commits: &[String],
+    exact_base: bool,
+) -> Result<bool, GitAiError> {
     let mut args = repo.global_args_for_exec();
     args.extend(
         [
@@ -907,7 +911,7 @@ fn same_commit_provenance(repo: &Repository, commits: &[String]) -> Result<bool,
             "--no-walk=unsorted",
             "--no-show-signature",
             "-z",
-            "--format=%H%x00%an%x00%ae%x00%at%x00%B",
+            "--format=%H%x00%an%x00%ae%x00%at%x00%B%x00Signed-off-by: %cn <%ce>%n",
         ]
         .map(String::from),
     );
@@ -916,7 +920,7 @@ fn same_commit_provenance(repo: &Repository, commits: &[String]) -> Result<bool,
         return Ok(false);
     };
     let fields: Vec<_> = records.split(|b| *b == 0).collect();
-    let (records, rest) = fields.as_chunks::<5>();
+    let (records, rest) = fields.as_chunks::<6>();
     if !rest.is_empty()
         || records.len() != commits.len()
         || records
@@ -927,7 +931,16 @@ fn same_commit_provenance(repo: &Repository, commits: &[String]) -> Result<bool,
         return Ok(false);
     }
     let (old, new) = records.split_at(records.len() / 2);
-    Ok(old.iter().zip(new).all(|(a, b)| a[1..] == b[1..]))
+    Ok(old.iter().zip(new).all(|(a, b)| {
+        // --signoff can append the new committer's trailer, with a blank line
+        // if this was the first trailer. Keep strict messages on stale bases.
+        a[1..4] == b[1..4]
+            && (a[4] == b[4]
+                || (exact_base
+                    && b[4]
+                        .strip_suffix(b[5])
+                        .is_some_and(|msg| msg == a[4] || msg.strip_suffix(b"\n") == Some(a[4]))))
+    }))
 }
 
 fn is_rebase_equivalent(
@@ -940,8 +953,21 @@ fn is_rebase_equivalent(
         return Ok(false);
     }
 
+    // A partial rebase can keep a prefix verbatim; git log deduplicates its SHAs.
+    let shared = original_commits
+        .iter()
+        .zip(new_commits)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == original_commits.len() {
+        return Ok(true);
+    }
+    let original_commits = &original_commits[shared..];
+    let new_commits = &new_commits[shared..];
     let commits = [original_commits, new_commits].concat();
-    if matches!(check, RebaseCheck::Merge { .. }) && !same_commit_provenance(repo, &commits)? {
+    if let RebaseCheck::Merge { exact_base } = check
+        && !same_commit_provenance(repo, &commits, exact_base)?
+    {
         return Ok(false);
     }
     let patches = crate::authorship::rewrite_cherry_pick::stable_patch_ids_with_context(

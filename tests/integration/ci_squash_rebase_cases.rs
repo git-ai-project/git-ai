@@ -260,7 +260,53 @@ fn check_ci_squash_after_identical_edit(rename: bool) {
 }
 
 #[test]
+fn test_ci_rebase_merge_with_unchanged_prefix() {
+    let repo = TestRepo::new();
+    let base = setup_main(&repo);
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    let files = ["prefix.txt", "middle.txt", "last.txt"];
+    for name in files {
+        let mut file = repo.filename(name);
+        file.set_contents(crate::lines![name.ai()]);
+        repo.stage_all_and_commit(name).unwrap();
+        file.assert_lines_and_blame(crate::lines![name.ai()]);
+    }
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    // Leave the first commit unchanged and replay the remaining two.
+    repo.git_og(&[
+        "-c",
+        "user.name=Rebaser",
+        "rebase",
+        "--force-rebase",
+        "HEAD~2",
+    ])
+    .unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    assert_ne!(tip, head);
+    let output = run_ci_local_merge(&repo, tip.trim(), head.trim(), &base);
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    for name in files {
+        repo.filename(name)
+            .assert_lines_and_blame(crate::lines![name.ai()]);
+    }
+}
+
+#[test]
 fn test_ci_rebase_merge_after_upstream_rename() {
+    check_rename_rebase(false, &["rebase", "main", "feature"]);
+}
+
+#[test]
+fn test_ci_rebase_merge_after_rename_with_short_base() {
+    check_rename_rebase(true, &["rebase", "main", "feature"]);
+}
+
+#[test]
+fn test_ci_rebase_merge_with_signoff() {
+    check_rename_rebase(false, &["rebase", "--signoff", "main", "feature"]);
+}
+
+fn check_rename_rebase(short_base: bool, rebase: &[&str]) {
     let repo = TestRepo::new();
     setup_main(&repo);
     repo.git(&["checkout", "-b", "feature"]).unwrap();
@@ -279,8 +325,14 @@ fn test_ci_rebase_merge_after_upstream_rename() {
     repo.git_og(&["checkout", "main"]).unwrap();
     repo.git_og(&["mv", "base.txt", "config.txt"]).unwrap();
     repo.git_og(&["commit", "-m", "rename settings"]).unwrap();
-    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
-    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    let base = repo
+        .git_og(&[
+            "rev-parse",
+            if short_base { "--short" } else { "--verify" },
+            "HEAD",
+        ])
+        .unwrap();
+    repo.git_og(rebase).unwrap();
     let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
 
     let output = run_ci_local_merge(&repo, tip.trim(), &head, base.trim());
