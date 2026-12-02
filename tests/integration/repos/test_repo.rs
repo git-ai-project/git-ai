@@ -78,8 +78,9 @@ pub enum DaemonTestScope {
     NoDaemon,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct DaemonProcess {
+    child: Mutex<Option<Child>>,
     pid: u32,
     daemon_home: PathBuf,
     test_db_path: PathBuf,
@@ -261,6 +262,7 @@ impl DaemonProcess {
             assign_daemon_to_test_job(pid);
 
             let daemon = Self {
+                child: Mutex::new(None),
                 pid,
                 daemon_home: test_home.to_path_buf(),
                 test_db_path: test_db_path.to_path_buf(),
@@ -270,7 +272,7 @@ impl DaemonProcess {
             };
             match daemon.wait_until_ready(repo_path, &mut child) {
                 Ok(()) => {
-                    drop(child);
+                    *daemon.child.lock().unwrap() = Some(child);
                     return daemon;
                 }
                 Err(error) => {
@@ -473,35 +475,43 @@ impl DaemonProcess {
         )
     }
 
-    fn shutdown(&self) {
+    fn shutdown(&self) -> std::io::Result<()> {
+        // Retain the process handle until exit: taskkill can return while
+        // Windows is still closing the daemon's exclusive lock on this home.
+        // Taking it also makes Drop after an explicit shutdown a no-op.
+        let Some(mut child) = self
+            .child
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        else {
+            return Ok(());
+        };
         let _ = send_control_request(&self.control_socket_path, &ControlRequest::Shutdown);
-
-        #[cfg(unix)]
-        {
-            for _ in 0..200 {
-                if reap_child_if_exited(self.pid) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(10));
+        for _ in 0..200 {
+            if child.try_wait()?.is_some() {
+                return Ok(());
             }
-
-            let _ = unsafe { libc::kill(self.pid as libc::pid_t, libc::SIGKILL) };
-            for _ in 0..100 {
-                if reap_child_if_exited(self.pid) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+            thread::sleep(Duration::from_millis(10));
         }
 
-        #[cfg(not(unix))]
-        {
-            let _ = Command::new("taskkill")
-                .args(["/PID", &self.pid.to_string(), "/T", "/F"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .output();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill")
+            .args(["/PID", &self.pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        let _ = child.kill();
+        for _ in 0..100 {
+            if child.try_wait()?.is_some() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(10));
         }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("daemon {} did not exit after forced shutdown", self.pid),
+        ))
     }
 }
 
@@ -749,7 +759,7 @@ fn shared_daemon_pool_size() -> usize {
 
 extern "C" fn shutdown_shared_daemon_at_process_exit() {
     if let Some(daemon) = SHARED_DAEMON_PROCESS.get() {
-        daemon.shutdown();
+        let _ = daemon.shutdown();
     }
     if let Some(pool) = SHARED_DAEMON_POOL.get() {
         let daemons = {
@@ -757,7 +767,7 @@ extern "C" fn shutdown_shared_daemon_at_process_exit() {
             pool.drain().map(|(_, daemon)| daemon).collect::<Vec<_>>()
         };
         for daemon in daemons {
-            daemon.shutdown();
+            let _ = daemon.shutdown();
         }
     }
 }
@@ -800,7 +810,7 @@ fn start_shared_daemon_process(repo_path: &Path, shard: Option<usize>) -> Daemon
 
 impl Drop for DaemonProcess {
     fn drop(&mut self) {
-        self.shutdown();
+        let _ = self.shutdown();
     }
 }
 
@@ -1943,7 +1953,7 @@ impl TestRepo {
             pending_summary.unwrap_or_default()
         );
         if let Some(daemon) = self.daemon_process.take() {
-            daemon.shutdown();
+            daemon.shutdown().expect("stop dedicated test daemon");
         }
     }
 
@@ -3452,7 +3462,7 @@ impl Drop for TestRepo {
         if self.daemon_scope == DaemonTestScope::Dedicated
             && let Some(daemon) = self.daemon_process.take()
         {
-            daemon.shutdown();
+            let _ = daemon.shutdown();
         }
 
         let remove_test_db = self.daemon_scope != DaemonTestScope::Shared;
@@ -3527,19 +3537,6 @@ fn is_process_alive(pid: u32) -> bool {
     std::io::Error::last_os_error()
         .raw_os_error()
         .is_some_and(|code| code == libc::EPERM)
-}
-
-#[cfg(unix)]
-fn reap_child_if_exited(pid: u32) -> bool {
-    let mut status: libc::c_int = 0;
-    let rc = unsafe {
-        libc::waitpid(
-            pid as libc::pid_t,
-            &mut status as *mut libc::c_int,
-            libc::WNOHANG,
-        )
-    };
-    rc == pid as libc::pid_t || rc == -1
 }
 
 fn should_retry_remove_dir_error(err: &std::io::Error) -> bool {

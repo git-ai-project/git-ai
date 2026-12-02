@@ -29,7 +29,11 @@ fn daemon_limits_glibc_allocator_arenas() {
 
 #[test]
 fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
-    const FILE_COUNT: usize = 12;
+    // Amortize fixed CLI startup and sync delays on Windows runners. With
+    // four helpers the injected work takes 2.4s; two already use the full
+    // 4.8s budget before overhead, so a two-worker regression still fails.
+    const FILE_COUNT: usize = if cfg!(windows) { 48 } else { 12 };
+    const BLAME_CHECKS: usize = 12;
     const FILE_WORK_MILLIS: u64 = 200;
     const MIN_FILES_PER_SECOND: f64 = 10.0;
 
@@ -46,7 +50,7 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
         fs::write(repo.path().join(filename), "base\n").unwrap();
     }
     repo.stage_all_and_commit("throughput base").unwrap();
-    for filename in &filenames {
+    for filename in filenames.iter().take(BLAME_CHECKS) {
         repo.filename(filename)
             .assert_committed_lines(lines!["base".unattributed_human()]);
     }
@@ -81,8 +85,10 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
          ({FILE_COUNT} files in {elapsed:?}, minimum {MIN_FILES_PER_SECOND:.1} files/s)"
     );
 
-    repo.stage_all_and_commit("throughput checkpoint").unwrap();
-    for (index, filename) in filenames.iter().enumerate() {
+    let commit = repo.stage_all_and_commit("throughput checkpoint").unwrap();
+    assert_eq!(commit.authorship_log.attestations.len(), FILE_COUNT);
+    // Check the full batch above without adding per-file blame processes.
+    for (index, filename) in filenames.iter().take(BLAME_CHECKS).enumerate() {
         repo.filename(filename).assert_committed_lines(lines![
             "base".unattributed_human(),
             format!("AI throughput line {index}").ai(),
