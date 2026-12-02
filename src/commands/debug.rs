@@ -1565,8 +1565,9 @@ mod tests {
     #[test]
     fn test_run_command_capture_with_timeout_reports_partial_output() {
         let (program, args) = stdout_stderr_sleep_command();
-        let err = run_command_capture_with_timeout(program, &args, Duration::from_millis(300))
-            .unwrap_err();
+        // Allow powershell.exe to start and write both streams on busy CI runners.
+        let timeout = Duration::from_millis(if cfg!(windows) { 5_000 } else { 300 });
+        let err = run_command_capture_with_timeout(program, &args, timeout).unwrap_err();
 
         assert!(err.contains("timed out after"), "{err}");
         assert!(
