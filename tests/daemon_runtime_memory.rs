@@ -1,3 +1,10 @@
+// Keep the wall-clock throughput guard in its own Cargo target, serialized
+// with the other daemon workloads so concurrent integration tests cannot
+// contend for the same runner during the timed checkpoint.
+#[macro_use]
+#[path = "integration/repos/mod.rs"]
+mod repos;
+
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
 use std::fs;
@@ -9,6 +16,7 @@ fn runtime_build_count(path: &std::path::Path) -> usize {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+#[serial_test::serial]
 fn daemon_limits_glibc_allocator_arenas() {
     let temp = tempfile::tempdir().unwrap();
     let allocator_policy_log = temp.path().join("allocator-policy.log");
@@ -28,6 +36,7 @@ fn daemon_limits_glibc_allocator_arenas() {
 }
 
 #[test]
+#[serial_test::serial]
 fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
     // Amortize fixed CLI startup and sync delays on loaded runners. With
     // four helpers the injected work takes 2.4s; two already use the full
@@ -97,6 +106,7 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
 }
 
 #[test]
+#[serial_test::serial]
 fn repeated_agent_commits_reuse_the_daemon_helper_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let runtime_build_log = temp.path().join("runtime-builds.log");
