@@ -460,6 +460,14 @@ pub(crate) fn handle_non_fast_forward_rewrite_with_operation(
     operation: RewriteMetricOperation,
 ) -> Result<RewriteOutcome, GitAiError> {
     let mappings = derive_mappings_from_range_diff(repo, old_tip, new_tip, onto)?;
+    apply_rewrite_mappings(repo, mappings, operation)
+}
+
+pub(crate) fn apply_rewrite_mappings(
+    repo: &Repository,
+    mappings: Vec<(String, String)>,
+    operation: RewriteMetricOperation,
+) -> Result<RewriteOutcome, GitAiError> {
     if mappings.is_empty() {
         return Ok(RewriteOutcome::empty());
     }

@@ -1,5 +1,7 @@
 use crate::authorship::authorship_log_serialization::AuthorshipLog;
-use crate::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+use crate::authorship::rewrite::{
+    RewriteEvent, RewriteMetricOperation, apply_rewrite_mappings, handle_rewrite_event,
+};
 use crate::error::GitAiError;
 use crate::git::notes_api::{read_authorship_v3, read_note};
 use crate::git::refs::{
@@ -268,7 +270,7 @@ impl CiContext {
                 // For multi-commit PRs, decide whether the merge is a rebase
                 // (N original → N new commits) or a squash (N → 1) by walking
                 // back from merge_commit_sha.
-                let rebase_parent = if original_commits.len() > 1 {
+                let rebase_commits = if original_commits.len() > 1 {
                     let mut new_commits =
                         self.get_rebased_commits(merge_commit_sha, original_commits.len());
 
@@ -306,7 +308,7 @@ impl CiContext {
                             },
                         )?
                     {
-                        Some(parent.id())
+                        Some(new_commits)
                     } else {
                         None
                     }
@@ -314,22 +316,23 @@ impl CiContext {
                     None
                 };
 
-                if let Some(parent) = rebase_parent {
+                if let Some(new_commits) = rebase_commits {
                     println!(
                         "Detected rebase merge: {} original commits → {} new commits",
                         original_commits.len(),
                         original_commits.len()
                     );
-                    // Rebase merge — shift each original commit's note onto its
-                    // rebased counterpart via the range-diff/hunk-shift path.
-                    handle_rewrite_event(
+                    // Use the verified pairs: range-diff can swap repeated patches
+                    // or map a rewritten commit onto an unchanged prefix.
+                    let mappings = original_commits
+                        .into_iter()
+                        .zip(new_commits)
+                        .filter(|(old, new)| old != new)
+                        .collect();
+                    apply_rewrite_mappings(
                         &self.repo,
-                        RewriteEvent::NonFastForward {
-                            old_tip: head_sha.to_string(),
-                            new_tip: merge_commit_sha.to_string(),
-                            // Only rewrite the verified suffix, even if the base advanced.
-                            onto: Some(parent),
-                        },
+                        mappings,
+                        RewriteMetricOperation::NonFastForward,
                     )?;
                 } else {
                     println!(

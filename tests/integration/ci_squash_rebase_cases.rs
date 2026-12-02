@@ -260,6 +260,41 @@ fn check_ci_squash_after_identical_edit(rename: bool) {
 }
 
 #[test]
+fn test_ci_rebase_merge_with_repeated_patch() {
+    for boundary in ["HEAD~4", "HEAD~2"] {
+        let repo = TestRepo::new();
+        let base = setup_main(&repo);
+        repo.git(&["checkout", "-b", "feature"]).unwrap();
+        let mut flag = repo.filename("base.txt");
+        flag.set_contents(crate::lines!["enabled".human()]);
+        let first = repo.stage_all_and_commit("enable").unwrap().commit_sha;
+        flag.assert_lines_and_blame(crate::lines!["enabled".human()]);
+        let first_note = repo.read_authorship_note(&first);
+        flag.set_contents(crate::lines!["base".human()]);
+        repo.stage_all_and_commit("disable").unwrap();
+        flag.assert_lines_and_blame(crate::lines!["base".human()]);
+
+        // Same edit, author and message, but only the second edit was AI.
+        flag.set_contents(crate::lines!["enabled".ai()]);
+        repo.stage_all_and_commit("enable").unwrap();
+        flag.assert_lines_and_blame(crate::lines!["enabled".ai()]);
+        let mut last = repo.filename("last.txt");
+        last.set_contents(crate::lines!["last".ai()]);
+        let head = repo.stage_all_and_commit("last").unwrap().commit_sha;
+        last.assert_lines_and_blame(crate::lines!["last".ai()]);
+
+        repo.git_og(&["rebase", "--force-rebase", "--signoff", boundary])
+            .unwrap();
+        let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+        let output = run_ci_local_merge(&repo, tip.trim(), &head, &base);
+        assert!(output.contains("Detected rebase merge"), "{output}");
+        assert_eq!(repo.read_authorship_note(&first), first_note);
+        flag.assert_lines_and_blame(crate::lines!["enabled".ai()]);
+        last.assert_lines_and_blame(crate::lines!["last".ai()]);
+    }
+}
+
+#[test]
 fn test_ci_rebase_merge_with_unchanged_prefix() {
     let repo = TestRepo::new();
     let base = setup_main(&repo);
