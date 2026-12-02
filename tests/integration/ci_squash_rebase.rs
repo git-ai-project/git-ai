@@ -209,21 +209,23 @@ fn test_ci_squash_merge_no_notes_no_authorship_created() {
 #[test]
 fn test_ci_rebase_merge_commit_order_pairing() {
     let repo = TestRepo::new();
-    let base_sha = setup_main(&repo);
+    setup_main(&repo);
+    let mut file_a = repo.filename("file_a.txt");
+    file_a.set_contents(crate::lines!["original", "unchanged", "old"]);
+    let base_sha = repo.stage_all_and_commit("add file_a").unwrap().commit_sha;
 
     repo.git(&["checkout", "-b", "feature"]).unwrap();
-    let mut file_a = repo.filename("file_a.txt");
-    file_a.set_contents(crate::lines!["ai content in file_a".ai()]);
-    let feature_sha1 = repo.stage_all_and_commit("add file_a").unwrap().commit_sha;
+    file_a.set_contents(crate::lines!["original", "unchanged", "ai content".ai()]);
+    let feature_sha1 = repo.stage_all_and_commit("edit file_a").unwrap().commit_sha;
 
     let mut file_b = repo.filename("file_b.txt");
     file_b.set_contents(crate::lines!["ai content in file_b".ai()]);
     let feature_sha2 = repo.stage_all_and_commit("add file_b").unwrap().commit_sha;
 
     repo.git_og(&["checkout", "main"]).unwrap();
-    let mut main_only = repo.filename("main_only.txt");
-    main_only.set_contents(crate::lines!["main-only content"]);
-    repo.git_og(&["add", "main_only.txt"]).unwrap();
+    // The rebase is clean, but the surrounding context of the first patch changes.
+    std::fs::write(repo.path().join("file_a.txt"), "main-only\nunchanged\nold").unwrap();
+    repo.git_og(&["add", "file_a.txt"]).unwrap();
     repo.git_og(&["commit", "-m", "advance main"]).unwrap();
 
     repo.git_og(&["checkout", "feature"]).unwrap();
@@ -245,7 +247,10 @@ fn test_ci_rebase_merge_commit_order_pairing() {
     repo.git_og(&["checkout", "main"]).unwrap();
     repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
 
+    repo.git_og(&["config", "log.abbrevCommit", "true"])
+        .unwrap();
     let output = run_ci_local_merge(&repo, &new_sha2, &feature_sha2, &base_sha);
+    assert!(output.contains("Detected rebase merge"), "{output}");
     assert_ci_rewrite_succeeded(&output);
 
     let files1 = authorship_files(&repo, &new_sha1);
@@ -621,6 +626,15 @@ fn test_ci_local_open_pr_rebase_two_commits() {
 
 #[test]
 fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
+    check_ci_squash_on_linear_main(false);
+}
+
+#[test]
+fn test_ci_local_merge_squash_with_stale_base() {
+    check_ci_squash_on_linear_main(true);
+}
+
+fn check_ci_squash_on_linear_main(stale_base: bool) {
     let repo = direct_test_repo();
     repo.git_og(&["config", "user.name", "Test User"]).unwrap();
     repo.git_og(&["config", "user.email", "test@example.com"])
@@ -659,32 +673,26 @@ fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
         .trim()
         .to_string();
 
+    let b1 = repo.git_og(&["rev-parse", "HEAD~2"]).unwrap();
+    repo.git_og(&["notes", "--ref=ai", "add", "-m", "existing note", b1.trim()])
+        .unwrap();
+
     // feature branch off B0 with 3 AI commits (each gets a note via the wrapper)
     repo.git_og(&["checkout", "-b", "feature", &b0_sha])
         .unwrap();
-    let mut feat = repo.filename("feature.txt");
-    feat.set_contents(crate::lines!["// P1 ai line".ai()]);
-    repo.stage_all_and_commit("P1").unwrap();
-    feat.insert_at(1, crate::lines!["// P2 ai line".ai()]);
-    repo.stage_all_and_commit("P2").unwrap();
-    feat.insert_at(2, crate::lines!["// P3 ai line".ai()]);
-    let head_sha = repo.stage_all_and_commit("P3").unwrap().commit_sha;
-
-    // Squash merge: GitHub creates one new commit S on top of B3 (raw git)
-    repo.git_og(&["checkout", "main"]).unwrap();
-    std::fs::write(
-        repo.path().join("feature.txt"),
-        "// P1 ai line\n// P2 ai line\n// P3 ai line\n",
-    )
-    .unwrap();
-    repo.git_og(&["add", "-A"]).unwrap();
-    repo.git_og(&["commit", "-m", "Squash merge feature (#PR)"])
-        .unwrap();
-    let squash_sha = repo
+    let files = ["a.txt", "b.txt", "c.txt"];
+    for file in files {
+        let mut feature = repo.filename(file);
+        feature.set_contents(crate::lines![file.ai()]);
+        repo.stage_all_and_commit(file).unwrap();
+        feature.assert_lines_and_blame(crate::lines![file.ai()]);
+    }
+    let head_sha = repo
         .git_og(&["rev-parse", "HEAD"])
         .unwrap()
         .trim()
         .to_string();
+    let squash_sha = squash_feature_with_raw_git(&repo, "Squash merge feature (#PR)");
 
     // Bare origin so `ci local merge` can push authorship
     let origin_dir = tempfile::tempdir().unwrap();
@@ -699,6 +707,8 @@ fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
     repo.git_og(&["remote", "add", "origin", origin_path.to_str().unwrap()])
         .unwrap();
 
+    repo.git_og(&["config", "log.abbrevCommit", "true"])
+        .unwrap();
     // Run the real CLI exactly as CI would after a squash merge
     let output = repo
         .git_ai(&[
@@ -714,7 +724,7 @@ fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
             "--base-ref",
             "main",
             "--base-sha",
-            b3_sha.as_str(),
+            if stale_base { &b0_sha } else { &b3_sha },
             "--skip-fetch-notes",
             "--skip-fetch-base",
         ])
@@ -725,7 +735,17 @@ fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
         "expected authorship rewritten, got: {output}"
     );
 
-    // Only the squash commit S carries a note; the base commits are untouched.
+    assert!(output.contains("Detected squash merge"), "{output}");
+    assert_eq!(
+        repo.git_og(&["notes", "--ref=ai", "show", b1.trim()])
+            .unwrap()
+            .trim(),
+        "existing note"
+    );
+    for file in files {
+        repo.filename(file)
+            .assert_lines_and_blame(crate::lines![file.ai()]);
+    }
     assert!(
         repo.read_authorship_note(&squash_sha).is_some(),
         "squash commit S ({squash_sha}) should receive the rewritten authorship note"
