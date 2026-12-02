@@ -96,6 +96,11 @@ impl AgentPreset for CodexPreset {
         let cwd = parse::required_str(&data, "cwd")?;
         let session_id = Self::session_id_from_hook_data(&data)?;
         let hook_event = parse::optional_str_multi(&data, &["hook_event_name", "hookEventName"]);
+        // Stop carries no edit: accept it, attribute nothing (W36: the desktop
+        // app's code-mode writes fire no tool hook and stay Unknown).
+        if hook_event == Some("Stop") {
+            return Ok(vec![]);
+        }
         let tool_name = parse::optional_str_multi(&data, &["tool_name", "toolName"]);
         let tool_use_id =
             parse::optional_str_multi(&data, &["tool_use_id", "toolUseId"]).unwrap_or("bash");
@@ -569,6 +574,24 @@ mod tests {
         .to_string();
         let result = CodexPreset.parse(&input, "t_test123456789a");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_codex_stop_yields_no_events() {
+        let input = json!({
+            "cwd": "/home/user/project",
+            "hook_event_name": "Stop",
+            "session_id": "codex-sess-1",
+            "model": "gpt-6-luna",
+            "transcript_path": null
+        })
+        .to_string();
+        assert!(
+            CodexPreset
+                .parse(&input, "t_test123456789a")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
