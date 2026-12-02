@@ -2512,6 +2512,10 @@ impl TestRepo {
         &self.test_home
     }
 
+    pub fn base_repo_path(&self) -> Option<&Path> {
+        self._base_repo_path.as_deref()
+    }
+
     fn has_active_daemon(&self) -> bool {
         self.daemon_process.is_some()
     }
