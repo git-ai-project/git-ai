@@ -23,6 +23,14 @@ impl ClaudePreset {
         }
     }
 
+    /// xAI Grok's agent host fires Claude-compatible hooks; its transcripts live
+    /// under the Grok home (`~/.grok/...`). That observed origin is never Claude.
+    fn is_grok_transcript_path(transcript_path: &str) -> bool {
+        Path::new(transcript_path)
+            .components()
+            .any(|component| component.as_os_str() == ".grok")
+    }
+
     fn is_cursor_hook_payload(data: &serde_json::Value) -> bool {
         data.get("cursor_version").is_some()
             || parse::optional_str(data, "transcript_path")
@@ -69,10 +77,12 @@ impl AgentPreset for ClaudePreset {
         let tool_use_id = parse::str_or_default_multi(&data, &["tool_use_id", "toolUseId"], "bash");
 
         let is_bash = tool_class == ToolClass::Bash;
+        let is_grok = Self::is_grok_transcript_path(transcript_path);
+        let agent_tool = if is_grok { "grok" } else { "claude" };
 
         let context = PresetContext {
             agent_id: AgentId {
-                tool: "claude".to_string(),
+                tool: agent_tool.to_string(),
                 id: session_id.clone(),
                 model: crate::streams::model_extraction::extract_model(
                     Path::new(transcript_path),
@@ -89,17 +99,20 @@ impl AgentPreset for ClaudePreset {
             metadata: HashMap::from([("transcript_path".to_string(), transcript_path.to_string())]),
         };
 
-        let transcript_path_buf = PathBuf::from(transcript_path);
-        let external_parent_session_id =
-            crate::streams::agents::claude::ClaudeAgent::detect_subagent_parent(
-                &transcript_path_buf,
-            );
-        let stream_source = Some(StreamSource {
-            path: transcript_path_buf,
-            format: StreamFormat::ClaudeJsonl,
-            session_id: generate_session_id(&session_id, "claude"),
-            external_session_id: session_id.clone(),
-            external_parent_session_id,
+        // No Grok transcript reader exists yet, so a Grok session uploads none.
+        let stream_source = (!is_grok).then(|| {
+            let transcript_path_buf = PathBuf::from(transcript_path);
+            let external_parent_session_id =
+                crate::streams::agents::claude::ClaudeAgent::detect_subagent_parent(
+                    &transcript_path_buf,
+                );
+            StreamSource {
+                path: transcript_path_buf,
+                format: StreamFormat::ClaudeJsonl,
+                session_id: generate_session_id(&session_id, agent_tool),
+                external_session_id: session_id.clone(),
+                external_parent_session_id,
+            }
         });
 
         let bash_command = parse::bash_command_from_hook_input(&data);

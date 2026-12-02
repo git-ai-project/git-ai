@@ -17,6 +17,7 @@ const AI_AUTHOR_NAMES: &[&str] = &[
     "amp",
     "windsurf",
     "devin",
+    "grok",
     "cloud-agent",
     "codex-cloud",
     "git-ai-cloud-agent",
