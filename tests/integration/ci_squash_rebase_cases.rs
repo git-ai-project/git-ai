@@ -207,6 +207,59 @@ fn test_ci_squash_merge_no_notes_no_authorship_created() {
 }
 
 #[test]
+fn test_ci_squash_after_independent_identical_edit() {
+    check_ci_squash_after_identical_edit(false);
+}
+
+#[test]
+fn test_ci_squash_after_identical_edit_with_upstream_rename() {
+    check_ci_squash_after_identical_edit(true);
+}
+
+fn check_ci_squash_after_identical_edit(rename: bool) {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    let mut settings = repo.filename("base.txt");
+    settings.set_contents(crate::lines!["unchanged settings", "original"]);
+    let base = repo.stage_all_and_commit("settings").unwrap().commit_sha;
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    settings.set_contents(crate::lines!["unchanged settings", "edited"]);
+    let mut first = repo.filename("first.txt");
+    first.set_contents(crate::lines!["first".ai()]);
+    let a = repo.stage_all_and_commit("first").unwrap().commit_sha;
+    first.assert_lines_and_blame(crate::lines!["first".ai()]);
+    let mut second = repo.filename("second.txt");
+    second.set_contents(crate::lines!["second".ai()]);
+    let b = repo.stage_all_and_commit("second").unwrap().commit_sha;
+    second.assert_lines_and_blame(crate::lines!["second".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    if rename {
+        repo.git_og(&["mv", "base.txt", "config.txt"]).unwrap();
+        repo.git_og(&["commit", "-m", "rename"]).unwrap();
+        // Even a clean replay with identical metadata isn't evidence that the
+        // independently landed cherry-pick belongs to this squash.
+        repo.git_og(&["cherry-pick", &a]).unwrap();
+    } else {
+        // Same patch, message and date, different author.
+        repo.git_og(&["checkout", &a, "--", "base.txt", "first.txt"])
+            .unwrap();
+        repo.git_og(&["commit", "-C", &a, "--author=Teammate <other@example.com>"])
+            .unwrap();
+    }
+    let independent = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["commit", "-C", &b]).unwrap();
+    let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    let output = run_ci_local_merge(&repo, squash.trim(), &b, &base);
+    assert!(output.contains("Detected squash merge"), "{output}");
+    assert!(repo.read_authorship_note(independent.trim()).is_none());
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+    second.assert_lines_and_blame(crate::lines!["second".ai()]);
+}
+
+#[test]
 fn test_ci_rebase_merge_after_upstream_rename() {
     let repo = TestRepo::new();
     setup_main(&repo);
