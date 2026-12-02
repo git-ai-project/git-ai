@@ -2754,6 +2754,10 @@ impl TestRepo {
             command.env("GIT_AI_TEST_CONFIG_PATCH", patch_json);
         }
 
+        // Synthetic GitHub events use local remotes, not the runner's credentials.
+        if envs.iter().any(|(key, _)| *key == "GITHUB_EVENT_PATH") {
+            command.env_remove("GITHUB_TOKEN");
+        }
         for (key, value) in envs {
             command.env(key, value);
         }
