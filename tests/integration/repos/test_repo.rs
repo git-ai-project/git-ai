@@ -172,6 +172,27 @@ fn assign_daemon_to_test_job(pid: u32) {
 #[cfg(not(windows))]
 fn assign_daemon_to_test_job(_pid: u32) {}
 
+/// After startup Windows redirects stderr to a per-process log, even in
+/// test mode. Unix test daemons keep the handle supplied by the harness.
+pub(crate) fn running_daemon_log_path(home: &Path, pid: u32, capture: &Path) -> PathBuf {
+    if cfg!(windows) {
+        let log = DaemonConfig::from_home(home)
+            .internal_dir
+            .join("daemon")
+            .join("logs")
+            .join(format!("{pid}.log"));
+        // Successful redirection writes a banner before accepting requests.
+        // If setup failed, diagnostics still go to the inherited stderr.
+        if fs::File::open(&log)
+            .and_then(|file| file.metadata())
+            .is_ok_and(|meta| meta.len() > 0)
+        {
+            return log;
+        }
+    }
+    capture.to_path_buf()
+}
+
 impl DaemonProcess {
     fn control_socket_path_for_home(test_home: &Path) -> PathBuf {
         DaemonConfig::from_home(test_home).control_socket_path
@@ -261,7 +282,7 @@ impl DaemonProcess {
             let pid = child.id();
             assign_daemon_to_test_job(pid);
 
-            let daemon = Self {
+            let mut daemon = Self {
                 child: Mutex::new(None),
                 pid,
                 daemon_home: test_home.to_path_buf(),
@@ -272,6 +293,8 @@ impl DaemonProcess {
             };
             match daemon.wait_until_ready(repo_path, &mut child) {
                 Ok(()) => {
+                    daemon.stderr_log_path =
+                        running_daemon_log_path(test_home, pid, &stderr_log_path);
                     *daemon.child.lock().unwrap() = Some(child);
                     return daemon;
                 }
@@ -1989,11 +2012,17 @@ impl TestRepo {
         self.daemon_completion_entries_for_family(&family_key)
     }
 
+    pub(crate) fn daemon_stderr_log_path(&self) -> Option<&Path> {
+        self.daemon_process
+            .as_ref()
+            .map(|daemon| daemon.stderr_log_path.as_path())
+    }
+
     pub(crate) fn daemon_stderr_contents(&self) -> String {
-        let Some(daemon) = self.daemon_process.as_ref() else {
+        let Some(path) = self.daemon_stderr_log_path() else {
             return String::new();
         };
-        fs::read_to_string(&daemon.stderr_log_path).unwrap_or_default()
+        fs::read_to_string(path).unwrap_or_default()
     }
 
     fn daemon_completion_entries_for_family(

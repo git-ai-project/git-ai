@@ -29,7 +29,7 @@ use repos::test_repo::live_pid_trace_sid;
 use repos::test_repo::{
     DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS, DaemonTestCompletionLogEntry, DaemonTestScope, TestRepo,
     configure_raw_traced_git_env_for, get_binary_path, is_windows_loader_init_failure,
-    real_git_executable, trace_atexit_frame, write_trace_frames,
+    real_git_executable, running_daemon_log_path, trace_atexit_frame, write_trace_frames,
 };
 use serde_json::Value;
 use serde_json::json;
@@ -542,7 +542,11 @@ impl DaemonGuard {
                 stderr_log_path: stderr_log_path.clone(),
             };
             match daemon.wait_until_ready() {
-                Ok(()) => return daemon,
+                Ok(()) => {
+                    daemon.stderr_log_path =
+                        running_daemon_log_path(&daemon_home, daemon.child.id(), &stderr_log_path);
+                    return daemon;
+                }
                 Err(DaemonReadyOutcome::LoaderInitFailure(message)) => {
                     let _ = daemon.child.kill();
                     let _ = daemon.child.wait();
