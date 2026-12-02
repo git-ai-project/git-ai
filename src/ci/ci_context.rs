@@ -5,9 +5,7 @@ use crate::git::notes_api::{read_authorship_v3, read_note};
 use crate::git::refs::{
     AI_AUTHORSHIP_FORK_TRACKING_REF, copy_missing_notes_for_commits_from_ref, ref_exists,
 };
-use crate::git::repository::{
-    CommitRange, Repository, exec_git, exec_git_allow_nonzero, exec_git_stdin,
-};
+use crate::git::repository::{CommitRange, Repository, exec_git, exec_git_allow_nonzero};
 use crate::git::sync_authorship::fetch_authorship_notes;
 use std::fs;
 use std::path::PathBuf;
@@ -254,9 +252,6 @@ impl CiContext {
                     println!("Fetched base branch.");
                 }
 
-                // Detect squash vs rebase merge by counting commits:
-                //   squash: N original commits → 1 merge commit
-                //   rebase: N original commits → N rebased commits
                 let (original_commits_base, original_commits) =
                     self.original_pr_commits(head_sha, base_ref, base_sha);
 
@@ -275,15 +270,7 @@ impl CiContext {
                     let mut new_commits =
                         self.get_rebased_commits(merge_commit_sha, original_commits.len());
 
-                    // #1473: on a linear base branch the first-parent walk above can
-                    // return pre-existing base commits rather than rebased PR commits,
-                    // so a squash merge's count matches a rebase's and gets
-                    // misclassified (PR notes then land on unrelated commits). Restrict
-                    // to commits the merge actually introduced
-                    // (`base_sha..merge_commit_sha`; see gitrevisions(7)) — a squash
-                    // yields exactly one, so it can't look like a rebase. An empty
-                    // `base_sha` (transient API failure) safely skips the filter and
-                    // falls back to the pre-#1473 behavior.
+                    // Exclude commits already on the reported base (#1473).
                     if !base_sha.is_empty() {
                         let introduced: std::collections::HashSet<String> =
                             CommitRange::new_infer_refname(
@@ -301,7 +288,15 @@ impl CiContext {
                         }
                     }
 
-                    new_commits.len() == original_commits.len()
+                    // A stale base can leave unrelated commits in this range
+                    // (#2471). Require the PR's patches in order, not just N commits.
+                    // Clean rebases can change surrounding lines; compare just the edits.
+                    commit_ranges_have_same_patch_ids(
+                        &self.repo,
+                        &original_commits,
+                        &new_commits,
+                        Some(0),
+                    )?
                 } else {
                     false
                 };
@@ -319,11 +314,15 @@ impl CiContext {
                         RewriteEvent::NonFastForward {
                             old_tip: head_sha.to_string(),
                             new_tip: merge_commit_sha.to_string(),
-                            onto: if base_sha.is_empty() {
-                                None
-                            } else {
-                                Some(base_sha.to_string())
-                            },
+                            // Only rewrite the verified suffix, even if the base advanced.
+                            onto: Some(
+                                self.repo
+                                    .revparse_single(&format!(
+                                        "{merge_commit_sha}~{}",
+                                        original_commits.len()
+                                    ))?
+                                    .id(),
+                            ),
                         },
                     )?;
                 } else {
@@ -334,18 +333,7 @@ impl CiContext {
                     // Squash merge — reconstruct the single merge commit's
                     // authorship by unioning every source commit's note, using the
                     // exact same handler the local daemon uses for `merge --squash`.
-                    let onto = if base_sha.is_empty() {
-                        // No base SHA: fall back to the merge commit's first parent
-                        // so the squash handler can still enumerate source commits.
-                        self.repo
-                            .find_commit(merge_commit_sha.to_string())
-                            .ok()
-                            .and_then(|c| c.parent(0).ok())
-                            .map(|p| p.id())
-                            .unwrap_or_else(|| base_ref.to_string())
-                    } else {
-                        base_sha.to_string()
-                    };
+                    let onto = merge_commit.parent(0)?.id();
                     handle_rewrite_event(
                         &self.repo,
                         RewriteEvent::SquashMerge {
@@ -516,8 +504,12 @@ impl CiContext {
                     return Ok(CiRunResult::SkippedExistingSyncNotes);
                 }
 
-                if !commit_ranges_have_same_patch_ids(&self.repo, &original_commits, &new_commits)?
-                {
+                if !commit_ranges_have_same_patch_ids(
+                    &self.repo,
+                    &original_commits,
+                    &new_commits,
+                    None,
+                )? {
                     println!(
                         "Skipping PR sync authorship rewrite: previous and current commit ranges are not rebase-equivalent"
                     );
@@ -892,62 +884,27 @@ fn sync_fetch_remote_supports_lazy_blobs(
     }
 }
 
-fn stable_patch_id_for_commit(repo: &Repository, commit_sha: &str) -> Result<String, GitAiError> {
-    let mut show_args = repo.global_args_for_exec();
-    show_args.extend(
-        [
-            "show",
-            "--format=",
-            "--no-notes",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--diff-algorithm=default",
-            "--indent-heuristic",
-            commit_sha,
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    let patch = exec_git(&show_args)?;
-
-    let mut patch_id_args = repo.global_args_for_exec();
-    patch_id_args.push("patch-id".to_string());
-    patch_id_args.push("--stable".to_string());
-    let patch_id_output = exec_git_stdin(&patch_id_args, &patch.stdout)?;
-    let stdout = String::from_utf8_lossy(&patch_id_output.stdout);
-    let patch_id = stdout
-        .split_whitespace()
-        .next()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "empty-patch".to_string());
-    Ok(patch_id)
-}
-
-fn stable_patch_ids_for_commits(
-    repo: &Repository,
-    commit_shas: &[String],
-) -> Result<Vec<String>, GitAiError> {
-    commit_shas
-        .iter()
-        .map(|sha| stable_patch_id_for_commit(repo, sha))
-        .collect()
-}
-
 fn commit_ranges_have_same_patch_ids(
     repo: &Repository,
     original_commits: &[String],
     new_commits: &[String],
+    context: Option<usize>,
 ) -> Result<bool, GitAiError> {
     if original_commits.len() != new_commits.len() {
         return Ok(false);
     }
 
-    let original_patch_ids = stable_patch_ids_for_commits(repo, original_commits)?;
-    let new_patch_ids = stable_patch_ids_for_commits(repo, new_commits)?;
-    Ok(original_patch_ids == new_patch_ids)
+    let patches = crate::authorship::rewrite_cherry_pick::stable_patch_ids_with_context(
+        repo,
+        &[original_commits, new_commits].concat(),
+        context,
+    )?;
+    // Missing patch IDs (e.g. two empty commits) are not evidence of a rebase.
+    Ok(original_commits.iter().zip(new_commits).all(|(old, new)| {
+        patches
+            .get(old)
+            .is_some_and(|id| Some(id) == patches.get(new))
+    }))
 }
 
 fn commit_is_ancestor(
