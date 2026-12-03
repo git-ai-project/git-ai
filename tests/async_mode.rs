@@ -47,6 +47,7 @@ fn daemon_control_socket_path(repo: &TestRepo) -> PathBuf {
 }
 
 fn configure_test_home_env(command: &mut Command, repo: &TestRepo) {
+    repos::test_repo::strip_inherited_test_credentials(command);
     command.env("HOME", repo.test_home_path());
     command.env(
         "GIT_CONFIG_GLOBAL",
