@@ -2808,6 +2808,14 @@ pub(crate) const INTERNAL_GIT_ENV_SET: &[(&str, &str)] = &[
 ];
 
 pub(crate) fn apply_internal_git_env(cmd: &mut Command) {
+    if crate::daemon::daemon_process_active() {
+        // A background fetch waiting for input holds a shared side-effect
+        // permit. Keep credential helpers, but disable interactive fallback.
+        // Empty (not unset) masks both core.askPass and SSH_ASKPASS in Git.
+        cmd.env("GIT_ASKPASS", "")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+    }
     for key in INTERNAL_GIT_ENV_REMOVE {
         cmd.env_remove(key);
     }
@@ -3351,6 +3359,15 @@ mod tests {
                 explicit_command_env(&cmd, key),
                 Some(Some((*value).to_string()))
             );
+        }
+    }
+
+    #[test]
+    fn foreground_internal_git_preserves_credential_prompt_settings() {
+        let mut cmd = Command::new("git");
+        apply_internal_git_machine_env(&mut cmd);
+        for key in ["GIT_ASKPASS", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE"] {
+            assert!(explicit_command_env(&cmd, key).is_none());
         }
     }
 

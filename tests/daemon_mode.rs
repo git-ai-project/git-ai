@@ -8831,3 +8831,84 @@ fn await_rejects_zero_timeout() {
         "await should report an input validation error: {error}"
     );
 }
+
+#[test]
+fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
+    let temp = tempfile::tempdir().unwrap();
+    let askpass = temp.path().join("askpass.sh");
+    let called = temp.path().join("askpass.sh.called");
+    let script = "#!/bin/sh\necho called >> \"$0.called\"\necho fixture\n";
+    fs::write(&askpass, script).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&askpass, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let askpass = askpass.to_str().unwrap();
+    let env = [
+        ("GIT_ASKPASS", askpass),
+        ("SSH_ASKPASS", askpass),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ALLOW_PROTOCOL", "file:http"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+    ];
+    let healthy = TestRepo::new_with_daemon_env(&env);
+    let harness = WorkdirRaceHarness::new(&healthy, healthy.daemon_trace_socket_path());
+    let mut server = mockito::Server::new();
+    let challenge = server
+        .mock("GET", mockito::Matcher::Any)
+        .match_header("authorization", mockito::Matcher::Missing)
+        .with_status(401)
+        .with_header("www-authenticate", "Basic realm=\"test\"")
+        .expect_at_least(2)
+        .create();
+    let repos = [0, 1].map(|index| {
+        let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+        let remote = format!("{}/repo{index}", server.url());
+        repo.git_og(&["commit", "--allow-empty", "-m", "base"])
+            .unwrap();
+        repo.git_og(&["remote", "add", "origin", &remote]).unwrap();
+        repo.git_og(&["config", "credential.helper", ""]).unwrap();
+        let helper = "!echo \"$GCM_INTERACTIVE:$GIT_TERMINAL_PROMPT\" > helper.called; :";
+        repo.git_og(&["config", "--add", "credential.helper", helper])
+            .unwrap();
+        if index == 0 {
+            repo.git_og(&["config", "core.askPass", askpass]).unwrap();
+        }
+        // Only the foreground pull uses a local remote. The daemon's
+        // follow-up notes fetch hits the loopback authentication challenge.
+        let redirect = format!("url.{}.insteadOf={remote}", repo.path().display());
+        harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        repo
+    });
+
+    let timeout = Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    while !challenge.matched() {
+        assert!(start.elapsed() < timeout, "missing HTTP challenges");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let mut file = healthy.filename("credit.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    healthy.stage_all_and_commit("healthy").unwrap();
+    file.assert_committed_lines(lines!["AI line".ai()]);
+    for repo in &repos {
+        let sync = ControlRequest::SyncFamily {
+            repo_working_dir: repo_workdir_string(repo),
+        };
+        let socket = healthy.daemon_control_socket_path();
+        let response = send_control_request_with_timeout(&socket, &sync, timeout).unwrap();
+        assert!(response.ok);
+        let mode = fs::read_to_string(repo.path().join("helper.called")).unwrap();
+        assert!(mode.trim() == "never:0", "helper must run noninteractively");
+    }
+    assert!(!called.exists(), "daemon invoked askpass");
+    let authenticated = server
+        .mock("GET", mockito::Matcher::Any)
+        .match_header("authorization", mockito::Matcher::Regex("^Basic ".into()))
+        .with_status(200)
+        .expect_at_least(1)
+        .create();
+    let login = repos[0].git_og_with_env(&["ls-remote", "origin"], &env);
+    assert!(login.is_ok() && authenticated.matched() && called.exists());
+}
