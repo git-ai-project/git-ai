@@ -2461,3 +2461,32 @@ fn rebase_spawn_count_is_constant_in_commit_count() {
         "rebase spawn count scales with commit count: n=2 -> {small}, n=8 -> {large}"
     );
 }
+
+#[test]
+fn idle_reads_skip_repository_discovery_and_preserve_pending_credit() {
+    let logs = tempfile::tempdir().unwrap();
+    let log = logs.path().join("spawns.log");
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_SPAWN_LOG", log.to_str().unwrap())]);
+    fs::write(repo.path().join("base"), "base\n").unwrap();
+    repo.stage_all_and_commit("base").unwrap();
+    fs::write(repo.path().join("ai.txt"), "tracked\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "ai.txt"]).unwrap();
+    repo.sync_daemon();
+
+    let spawns = || fs::read_to_string(&log).unwrap().lines().count();
+    let before = spawns();
+    assert!(before > 0, "daemon spawn logging must be active");
+    for _ in 0..16 {
+        repo.git_without_test_sync_for_test(&["config", "--get", "user.name"], &[])
+            .unwrap();
+        repo.git_without_test_sync_for_test(&["reflog", "show", "-1"], &[])
+            .unwrap();
+    }
+    repo.sync_daemon();
+    let read_spawns = spawns() - before;
+
+    repo.stage_all_and_commit("tracked").unwrap();
+    repo.filename("ai.txt")
+        .assert_committed_lines(crate::lines!["tracked".ai()]);
+    assert_eq!(read_spawns, 0);
+}
