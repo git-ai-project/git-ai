@@ -6,7 +6,7 @@ mod continue_cli;
 mod copilot;
 pub(crate) mod copilot_cli;
 pub mod copilot_otel;
-mod cursor;
+pub mod cursor;
 mod droid;
 mod gemini;
 pub mod opencode;

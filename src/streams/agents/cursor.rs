@@ -9,6 +9,44 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Where Cursor keeps the transcript of one reported conversation and workspace.
+///
+/// The ID becomes a file name, so an ID that isn't a plain name gives `None`.
+pub fn transcript_path(home: &Path, workspace: &str, conversation_id: &str) -> Option<PathBuf> {
+    let is_plain_name = !conversation_id.is_empty()
+        && conversation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    let project = workspace
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    (is_plain_name && !project.is_empty()).then(|| {
+        home.join(".cursor/projects")
+            .join(project)
+            .join("agent-transcripts")
+            .join(conversation_id)
+            .join(format!("{conversation_id}.jsonl"))
+    })
+}
+
+/// `path` if it exists, else the same file under the root of Cursor's newer agent
+/// host. Only these two fixed places are checked; no folder is scanned.
+pub fn existing_transcript(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let cursor_root = path
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == ".cursor"))?;
+    let hosted = cursor_root
+        .parent()?
+        .join(".grok/agent-host-daemon")
+        .join(path.strip_prefix(cursor_root).ok()?);
+    hosted.is_file().then_some(hosted)
+}
+
 /// Cursor agent that discovers conversations from Cursor storage.
 pub struct CursorAgent {
     batch_size: usize,
@@ -223,7 +261,7 @@ impl Agent for CursorAgent {
             stream_kind: "transcript",
             format,
             watermark_type: format.watermark_type(),
-            path_resolver: PathResolverKind::Identity,
+            path_resolver: PathResolverKind::Custom(Box::new(existing_transcript)),
             shared: false,
             watermark_type_resolver: None,
             format_resolver: None,

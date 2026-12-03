@@ -1017,12 +1017,16 @@ pub fn signal_daemon_bash_hook_attempt(
 }
 
 /// Ask the daemon to re-read the rest of an already tracked transcript.
-pub(crate) fn signal_daemon_transcript_catch_up(transcript_path: &Path) {
+pub(crate) fn signal_daemon_transcript_catch_up(
+    transcript_path: &Path,
+    session_id: Option<String>,
+) {
     let Some(socket) = effective_daemon_socket() else {
         return;
     };
     let request = ControlRequest::TranscriptCatchUp {
         transcript_path: transcript_path.to_string_lossy().to_string(),
+        session_id,
     };
     if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
     {
