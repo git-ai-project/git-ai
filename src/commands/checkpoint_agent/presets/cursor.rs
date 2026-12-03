@@ -8,7 +8,8 @@ use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::{self, Agent, ToolClass};
 use crate::error::GitAiError;
 use crate::mdm::utils::home_dir;
-use crate::streams::agents::cursor::{existing_transcript, transcript_path};
+use crate::streams::agents::cursor::{existing_transcript, tracked_model, transcript_path};
+use crate::streams::model_extraction::observed_model;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -47,11 +48,6 @@ impl AgentPreset for CursorPreset {
             .collect::<Vec<String>>();
 
         let hook_event_name = parse::required_str(&data, "hook_event_name")?;
-
-        // Extract model from hook input (Cursor provides this directly)
-        let model = parse::optional_str(&data, "model")
-            .unwrap_or("unknown")
-            .to_string();
 
         // Legacy hooks no longer installed; return error so orchestrator skips.
         if hook_event_name == "beforeSubmitPrompt" || hook_event_name == "afterFileEdit" {
@@ -132,6 +128,17 @@ impl AgentPreset for CursorPreset {
             vec![]
         };
 
+        // Cursor's newer agent host sends a placeholder for the model. Its tracking
+        // database has the row for an edit by `postToolUse`, not at `preToolUse`.
+        let model = parse::optional_str(&data, "model")
+            .and_then(observed_model)
+            .map(str::to_string)
+            .or_else(|| {
+                (hook_event_name == "postToolUse")
+                    .then(|| tracked_model(&home_dir(), &conversation_id, &file_paths))?
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+
         let mut metadata = HashMap::new();
         if let Some(path) = reported_transcript {
             metadata.insert("transcript_path".to_string(), path);
@@ -141,7 +148,7 @@ impl AgentPreset for CursorPreset {
             agent_id: AgentId {
                 tool: "cursor".to_string(),
                 id: conversation_id.clone(),
-                model: model.clone(),
+                model,
             },
             external_session_id: conversation_id.clone(),
             trace_id: trace_id.to_string(),
