@@ -407,7 +407,21 @@ fn print_help() {
     std::process::exit(0);
 }
 
+/// Antigravity blocks the user's edit when its hook overruns the installed timeout
+/// (30 s), so that hook gives up long before, whatever it is waiting for.
+const HOOK_TIME_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn exit_when_hook_time_budget_is_spent() {
+    std::thread::spawn(|| {
+        std::thread::sleep(HOOK_TIME_BUDGET);
+        std::process::exit(0);
+    });
+}
+
 fn handle_checkpoint(args: &[String]) {
+    if args.first().is_some_and(|preset| preset == "antigravity") {
+        exit_when_hook_time_budget_is_spent();
+    }
     let perf = std::env::var("GIT_AI_DEBUG_PERFORMANCE").is_ok_and(|v| !v.is_empty() && v != "0");
     let t0 = std::time::Instant::now();
 
