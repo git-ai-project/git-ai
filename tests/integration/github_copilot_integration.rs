@@ -516,6 +516,35 @@ fn test_vscode_copilot_auto_uses_resolved_model() {
     assert_eq!(copilot_model(&commit), "claude-sonnet-5");
 }
 
+/// Lead rule R-M1: the daemon fills in this model later, and `copilot/auto` is a
+/// mode word there too.
+#[test]
+fn test_vscode_copilot_auto_without_a_resolved_model_is_unknown() {
+    let repo = TestRepo::new();
+    let file_path = create_committed_human_file(&repo, "auto.ts");
+    let session_id = "auto-unresolved-session";
+    let (_storage, transcript_path, _chat_session_path) =
+        setup_vscode_copilot_session(session_id, "copilot/auto", None);
+    checkpoint_native_copilot_edit(
+        &repo,
+        &file_path,
+        "const human = true;\nconst generatedByAuto = true;\n",
+        &transcript_path,
+        session_id,
+        "tool-auto",
+    );
+
+    let commit = repo
+        .stage_all_and_commit("Add Auto-generated line")
+        .unwrap();
+    repo.filename("auto.ts")
+        .assert_committed_lines(crate::lines![
+            "const human = true;".human(),
+            "const generatedByAuto = true;".ai(),
+        ]);
+    assert_eq!(copilot_model(&commit), "unknown");
+}
+
 #[test]
 fn test_vscode_copilot_caches_first_concrete_session_model() {
     let repo = TestRepo::new();

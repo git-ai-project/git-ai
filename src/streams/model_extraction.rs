@@ -41,7 +41,7 @@ pub fn extract_model(
 
 /// Lead rule R-M1: agents send these words when they don't name a model. A closed
 /// list of exact words, so a real model name can never be dropped by accident.
-const MODE_WORDS: &[&str] = &["", "auto", "default", "headless"];
+const MODE_WORDS: &[&str] = &["", "auto", "copilot/auto", "default", "headless"];
 
 /// `name` if it is a real model name, `None` if it is a mode word.
 pub fn observed_model(name: &str) -> Option<&str> {
@@ -973,8 +973,9 @@ pub(crate) fn enrich_copilot_agent_model(
     };
     if let Ok(Some(model)) =
         extract_cached_copilot_vscode_model(Path::new(stream_path), &agent_id.id)
+        && let Some(model) = observed_model(&model)
     {
-        agent_id.model = model;
+        agent_id.model = model.to_string();
     }
 }
 
@@ -1732,10 +1733,16 @@ mod tests {
 
     #[test]
     fn observed_model_drops_only_the_exact_mode_words() {
-        for word in ["", "  ", "auto", "default", "headless"] {
+        for word in ["", "  ", "auto", "copilot/auto", "default", "headless"] {
             assert_eq!(observed_model(word), None, "{word:?}");
         }
-        for model in ["gpt-auto", "Auto-Pilot-1", "default-model", "headless2"] {
+        for model in [
+            "copilot/auto-1",
+            "gpt-auto",
+            "Auto-Pilot-1",
+            "default-model",
+            "headless2",
+        ] {
             assert_eq!(observed_model(model), Some(model));
         }
     }
