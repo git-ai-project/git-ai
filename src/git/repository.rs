@@ -1278,6 +1278,13 @@ impl Repository {
 
     // List all remotes with their URLs as tuples (name, url)
     pub fn remotes_with_urls(&self) -> Result<Vec<(String, String)>, GitAiError> {
+        self.remote_urls(false)
+    }
+
+    pub(crate) fn remote_urls(
+        &self,
+        include_all: bool,
+    ) -> Result<Vec<(String, String)>, GitAiError> {
         let config = self.get_git_config_file()?;
         let mut remotes = Vec::new();
 
@@ -1288,10 +1295,14 @@ impl Repository {
             let Some(name) = section.header().subsection_name() else {
                 continue;
             };
-            let Some(url) = section.body().value("url") else {
-                continue;
-            };
-            remotes.push((name.to_string(), url.to_string()));
+            // A remote can have multiple URLs; none should hide an exclusion.
+            if include_all {
+                for url in section.body().values("url") {
+                    remotes.push((name.to_string(), url.to_string()));
+                }
+            } else if let Some(url) = section.body().value("url") {
+                remotes.push((name.to_string(), url.to_string()));
+            }
         }
 
         Ok(remotes)
