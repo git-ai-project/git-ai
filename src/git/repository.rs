@@ -2954,6 +2954,18 @@ pub fn exec_git_stdin_streaming(
     stdin_data: &[u8],
     mut on_line: impl FnMut(&str),
 ) -> Result<(), GitAiError> {
+    exec_git_stdin_records(args, stdin_data, b'\n', |line| {
+        on_line(&String::from_utf8_lossy(line))
+    })
+}
+
+/// Stream delimited records without the terminator. Only LF accepts CRLF.
+pub(crate) fn exec_git_stdin_records(
+    args: &[String],
+    stdin_data: &[u8],
+    delimiter: u8,
+    mut on_record: impl FnMut(&[u8]),
+) -> Result<(), GitAiError> {
     use std::io::BufRead;
 
     let effective_args = args_with_internal_git_profile(
@@ -2978,16 +2990,16 @@ pub fn exec_git_stdin_streaming(
     let mut buf: Vec<u8> = Vec::new();
     let read_result = loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match reader.read_until(delimiter, &mut buf) {
             Ok(0) => break Ok(()),
             Ok(_) => {
-                if buf.last() == Some(&b'\n') {
+                if buf.last() == Some(&delimiter) {
                     buf.pop();
-                    if buf.last() == Some(&b'\r') {
+                    if delimiter == b'\n' && buf.last() == Some(&b'\r') {
                         buf.pop();
                     }
                 }
-                on_line(&String::from_utf8_lossy(&buf));
+                on_record(&buf);
             }
             Err(e) => break Err(e),
         }
