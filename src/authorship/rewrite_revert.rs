@@ -401,6 +401,7 @@ mod tests {
                 }],
             )]),
             added_lines_by_file: HashMap::new(),
+            newline_only_lines_by_file: HashMap::new(),
             renames: Vec::new(),
         };
         assert!(added_lines_from_diff_result(&diff).is_empty());

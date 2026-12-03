@@ -141,8 +141,8 @@ fn test_github_copilot_human_then_ai_checkpoint() {
     // Verify attribution
     file.assert_lines_and_blame(crate::lines![
         "const x = 1;".human(),
-        "const y = 2;".ai(), // Reattributed to AI after subsequent AI checkpoint
-        "const z = 3;".ai(), // AI from mock_ai checkpoint
+        "const y = 2;".human(), // The AI append only added its final newline
+        "const z = 3;".ai(),    // AI from mock_ai checkpoint
     ]);
 }
 

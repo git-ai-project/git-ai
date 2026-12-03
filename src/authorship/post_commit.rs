@@ -1,6 +1,7 @@
 use crate::authorship::attribution_recovery::{
     AttributionRecoveryContext, FileTimestampsByPath, UnknownLinesByFile,
 };
+use crate::authorship::authorship_log::LineRange;
 use crate::authorship::authorship_log_serialization::AuthorshipLog;
 use crate::authorship::diff_base::single_commit_diff_base;
 use crate::authorship::ignore::{
@@ -8,12 +9,16 @@ use crate::authorship::ignore::{
 };
 use crate::authorship::rewrite::DiffTreeResult;
 use crate::authorship::stats::{stats_for_commit_stats_from_hunks, write_stats_to_terminal};
-use crate::authorship::virtual_attribution::{AuthorshipLogDiffContext, VirtualAttributions};
+use crate::authorship::virtual_attribution::{
+    AuthorshipLogDiffContext, KnownHumanFinalLines, VirtualAttributions,
+};
 use crate::authorship::working_log::{Checkpoint, CheckpointKind, WorkingLogEntry};
 use crate::config::Config;
 use crate::error::GitAiError;
 use crate::git::notes_api::write_note;
-use crate::git::repository::{Repository, batch_read_paths_at_treeishes, exec_git};
+use crate::git::repository::{
+    NewlineOnlyLines, Repository, batch_read_paths_at_treeishes, exec_git,
+};
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 
@@ -315,6 +320,23 @@ where
         pathspecs.insert(file_path.clone());
     }
 
+    let is_debug_self_check = repo.workdir().is_ok_and(|workdir| {
+        crate::diagnostic_sentinels::path_is_in_debug_self_check_root(&workdir)
+    });
+    // Synthetic self-check commits already provide explicit attribution for every line.
+    let mut recovery = if options.recover_attribution && !is_debug_self_check {
+        let (hunks, newline_only) = recovery_committed_hunks(
+            repo,
+            &parent_sha,
+            &commit_sha,
+            context.precomputed_parent_diff,
+        )?;
+        let known_human = known_human_final_lines(repo, &commit_sha, &newline_only);
+        Some((hunks, known_human))
+    } else {
+        None
+    };
+
     let committed_diff_base = single_commit_diff_base(&parent_sha, &commit_sha);
     let (mut authorship_log, initial_attributions, initial_file_contents) = working_va
         .to_authorship_log_and_initial_working_log_with_precomputed_diff(
@@ -326,8 +348,12 @@ where
             AuthorshipLogDiffContext {
                 precomputed_parent_diff: context.precomputed_parent_diff,
                 fallback_committed_diff_base: Some(&committed_diff_base),
+                known_human_final_lines: recovery.as_ref().map(|(_, known_human)| known_human),
             },
         )?;
+    if let Some((hunks, known_human)) = recovery.as_mut() {
+        hide_known_human_final_lines(known_human, &authorship_log, hunks);
+    }
 
     authorship_log.metadata.base_commit_sha = commit_sha.clone();
 
@@ -373,7 +399,10 @@ where
                         .collect()
                 })
         };
-        if let Some(committed_hunks) = committed_hunks {
+        if let Some(mut committed_hunks) = committed_hunks {
+            if let Some((_, known_human)) = &recovery {
+                hide_known_human_final_lines(known_human, &authorship_log, &mut committed_hunks);
+            }
             crate::authorship::background_agent::fill_unattributed_lines(
                 &mut authorship_log,
                 &committed_hunks,
@@ -385,24 +414,14 @@ where
     authorship_log = transform(authorship_log)?;
     authorship_log.metadata.base_commit_sha = commit_sha.clone();
 
-    let is_debug_self_check = repo.workdir().is_ok_and(|workdir| {
-        crate::diagnostic_sentinels::path_is_in_debug_self_check_root(&workdir)
-    });
-    // Synthetic self-check commits already provide explicit attribution for every line.
-    if options.recover_attribution && !is_debug_self_check {
-        let recovery_hunks = recovery_committed_hunks(
-            repo,
-            &parent_sha,
-            &commit_sha,
-            context.precomputed_parent_diff,
-        )?;
+    if let Some((recovery_hunks, _)) = &recovery {
         crate::authorship::attribution_recovery::recover_attribution(
             repo,
             &parent_sha,
             &commit_sha,
             &human_author,
             &mut authorship_log,
-            &recovery_hunks,
+            recovery_hunks,
             AttributionRecoveryContext {
                 file_timestamps: context.recovery_file_timestamps,
                 before_external_recovery: context.before_external_recovery,
@@ -593,23 +612,27 @@ fn commit_tree_snapshot_for_files(
     Ok(snapshot)
 }
 
+type LineRangesByFile = HashMap<String, Vec<LineRange>>;
+
 fn recovery_committed_hunks(
     repo: &Repository,
     parent_sha: &str,
     commit_sha: &str,
     precomputed_parent_diff: Option<&crate::authorship::rewrite::DiffTreeResult>,
-) -> Result<HashMap<String, Vec<crate::authorship::authorship_log::LineRange>>, GitAiError> {
+) -> Result<(LineRangesByFile, NewlineOnlyLines), GitAiError> {
     if let Some(diff) = precomputed_parent_diff {
-        return Ok(
+        return Ok((
             crate::authorship::virtual_attribution::committed_hunks_from_diff_result(diff, None),
-        );
+            diff.newline_only_lines_by_file.clone(),
+        ));
     }
 
     // Recovery only attributes lines added by the commit being finalized, so the
     // diff must be bounded to that single commit (see `single_commit_diff_base`).
     let diff_base = single_commit_diff_base(parent_sha, commit_sha);
-    let added_lines = repo.diff_added_lines(&diff_base, commit_sha, None)?;
-    Ok(added_lines
+    let (added_lines, newline_only) =
+        repo.diff_added_and_newline_only_lines(&diff_base, commit_sha, None)?;
+    let hunks = added_lines
         .into_iter()
         .filter(|(_, lines)| !lines.is_empty())
         .map(|(path, lines)| {
@@ -618,7 +641,77 @@ fn recovery_committed_hunks(
                 crate::authorship::authorship_log::LineRange::compress_lines(&lines),
             )
         })
-        .collect())
+        .collect();
+    Ok((hunks, newline_only))
+}
+
+/// A change that only adds or removes the final newline never transfers ownership. The
+/// commit's diff still lists such a line as added, so the steps that fill gaps from adjacent
+/// lines would hand it to an AI. Find these lines when the parent commit's note attests them
+/// to a known human. Evidence only: one note is read, and a line it does not cover is left out.
+fn known_human_final_lines(
+    repo: &Repository,
+    commit_sha: &str,
+    newline_only: &NewlineOnlyLines,
+) -> KnownHumanFinalLines {
+    let mut found = KnownHumanFinalLines::new();
+    if newline_only.is_empty() {
+        return found;
+    }
+    let Ok(parent_log) = repo
+        .find_commit(commit_sha.to_string())
+        .and_then(|commit| commit.parent(0))
+        .and_then(|parent| crate::git::notes_api::read_authorship_v3(repo, &parent.id()))
+    else {
+        return found;
+    };
+    for (file, lines) in newline_only {
+        // Several added lines can have the old last line's text; they share its old number.
+        for group in lines.chunk_by(|a, b| a.1 == b.1) {
+            if attested_by(&parent_log, file, group[0].1, |hash| hash.starts_with("h_")) {
+                found
+                    .entry(file.clone())
+                    .or_default()
+                    .push(group.iter().map(|(new_line, _)| *new_line).collect());
+            }
+        }
+    }
+    found
+}
+
+/// Hide from the gap-filling steps the one line per group that no checkpoint claimed. A claim
+/// a checkpoint made is never removed. If it is not exactly one line, hide nothing.
+fn hide_known_human_final_lines(
+    known_human: &KnownHumanFinalLines,
+    authorship_log: &AuthorshipLog,
+    hunks: &mut LineRangesByFile,
+) {
+    for (file, groups) in known_human {
+        let Some(ranges) = hunks.get_mut(file) else {
+            continue;
+        };
+        for group in groups {
+            let mut unclaimed = group
+                .iter()
+                .filter(|line| !attested_by(authorship_log, file, **line, |_| true));
+            if let (Some(line), None) = (unclaimed.next(), unclaimed.next()) {
+                *ranges = ranges
+                    .iter()
+                    .flat_map(|range| range.remove(&LineRange::Single(*line)))
+                    .collect();
+            }
+        }
+    }
+}
+
+fn attested_by(log: &AuthorshipLog, file: &str, line: u32, author: impl Fn(&str) -> bool) -> bool {
+    log.attestations
+        .iter()
+        .filter(|attestation| attestation.file_path == file)
+        .flat_map(|attestation| &attestation.entries)
+        .any(|entry| {
+            author(&entry.hash) && entry.line_ranges.iter().any(|range| range.contains(line))
+        })
 }
 
 /// Amend-specific post-commit that merges blame-sourced attributions from the
@@ -729,14 +822,22 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
         "initial".to_string()
     };
 
+    let (mut recovery_hunks, newline_only) =
+        recovery_committed_hunks(repo, &parent_sha, amended_commit, None)?;
+    let known_human = known_human_final_lines(repo, amended_commit, &newline_only);
     let (mut authorship_log, initial_attributions, initial_file_contents) = working_va
-        .to_authorship_log_and_initial_working_log(
+        .to_authorship_log_and_initial_working_log_with_precomputed_diff(
             repo,
             &parent_sha,
             amended_commit,
             Some(&pathspecs),
             Some(&final_state_snapshot),
+            AuthorshipLogDiffContext {
+                known_human_final_lines: Some(&known_human),
+                ..Default::default()
+            },
         )?;
+    hide_known_human_final_lines(&known_human, &authorship_log, &mut recovery_hunks);
 
     authorship_log.metadata.base_commit_sha = amended_commit.to_string();
 
@@ -752,7 +853,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
             &parent_sha
         };
         if let Ok(added_lines) = repo.diff_added_lines(diff_base, amended_commit, None) {
-            let committed_hunks: HashMap<
+            let mut committed_hunks: HashMap<
                 String,
                 Vec<crate::authorship::authorship_log::LineRange>,
             > = added_lines
@@ -765,6 +866,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
                     )
                 })
                 .collect();
+            hide_known_human_final_lines(&known_human, &authorship_log, &mut committed_hunks);
             crate::authorship::background_agent::fill_unattributed_lines(
                 &mut authorship_log,
                 &committed_hunks,
@@ -773,7 +875,6 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
         }
     }
 
-    let recovery_hunks = recovery_committed_hunks(repo, &parent_sha, amended_commit, None)?;
     crate::authorship::attribution_recovery::recover_attribution(
         repo,
         &parent_sha,

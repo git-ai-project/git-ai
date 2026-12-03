@@ -118,7 +118,13 @@ pub struct VirtualAttributions {
 pub(crate) struct AuthorshipLogDiffContext<'a> {
     pub precomputed_parent_diff: Option<&'a crate::authorship::rewrite::DiffTreeResult>,
     pub fallback_committed_diff_base: Option<&'a str>,
+    /// Lines gap filling must leave alone: see `known_human_final_lines`.
+    pub known_human_final_lines: Option<&'a KnownHumanFinalLines>,
 }
+
+/// Per file, groups of added lines of which one is the parent's last line, attested there to
+/// a known human, with only its final newline changed.
+pub(crate) type KnownHumanFinalLines = HashMap<String, Vec<Vec<u32>>>;
 
 impl VirtualAttributions {
     /// Create a new VirtualAttributions for the given base commit with initial pathspecs
@@ -2558,8 +2564,18 @@ impl VirtualAttributions {
                     }
                 }
 
+                let known_human_final_lines = diff_context
+                    .known_human_final_lines
+                    .and_then(|lines| lines.get(file_path).or_else(|| lines.get(&nfc_file_path)));
+
                 for hunk in hunks {
                     for line in hunk.expand() {
+                        // Only a checkpoint may claim a known human's old last line.
+                        if known_human_final_lines
+                            .is_some_and(|groups| groups.iter().any(|g| g.contains(&line)))
+                        {
+                            continue;
+                        }
                         // Skip lines that already have attribution
                         if line_to_author
                             .binary_search_by_key(&line, |(l, _)| *l)

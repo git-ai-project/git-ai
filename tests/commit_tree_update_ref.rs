@@ -1142,7 +1142,7 @@ fn test_delayed_failed_cherry_pick_with_unresolved_source_does_not_consume_later
     repo.sync_daemon_external_completion_sessions(&[failed_session, good_session]);
 
     assert_note_has_ai_for_file(&repo, &picked_commit, "file.txt");
-    file.assert_committed_lines(lines!["base line".ai(), "AI line 1".ai()]);
+    file.assert_committed_lines(lines!["base line".human(), "AI line 1".ai()]);
 }
 
 #[test]

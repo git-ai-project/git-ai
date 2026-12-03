@@ -63,6 +63,7 @@ mod e2e_user_scenarios;
 mod event_timestamp_extraction;
 mod fast_reader;
 mod fetch_notes;
+mod final_newline;
 mod firebender;
 mod fleet_commands;
 mod formatting_non_substantial_ai_attribution;
