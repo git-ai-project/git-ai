@@ -200,7 +200,7 @@ impl<'a> TestFile<'a> {
     /// Helper function to check if an author string indicates AI authorship.
     /// Strips email (angle-bracket portion) before matching to avoid false positives
     /// like "amp" inside "example.com".
-    fn is_ai_author_helper(author: &str) -> bool {
+    pub fn is_ai_author_helper(author: &str) -> bool {
         let name_only = if let Some(bracket) = author.find('<') {
             &author[..bracket]
         } else {
