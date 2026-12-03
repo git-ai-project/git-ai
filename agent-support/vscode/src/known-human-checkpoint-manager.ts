@@ -3,11 +3,6 @@ import * as path from "node:path";
 import { spawn } from "child_process";
 import { getGitAiBinary } from "./utils/binary-path";
 import { getGitRepoRoot } from "./utils/git-api";
-import {
-  AntigravityCompletedEdit,
-  AntigravityEditDetector,
-  AntigravityEditMatch,
-} from "./antigravity-edit-detector";
 
 /**
  * Fires a `git-ai checkpoint known_human --hook-input stdin` whenever a
@@ -29,56 +24,11 @@ export class KnownHumanCheckpointManager {
   // read from disk (notably workspace file deletion). An empty string means
   // the file's current content is empty/deleted; presence in the map matters.
   private pendingContentOverrides = new Map<string, Map<string, string>>();
-  private readonly antigravityDetector: AntigravityEditDetector | null;
-  private readonly antigravityWatcher: import("node:fs").FSWatcher | null;
 
   constructor(
     private readonly editorVersion: string,
     private readonly extensionVersion: string,
-    antigravityEnabled = false,
-  ) {
-    this.antigravityDetector = antigravityEnabled ? new AntigravityEditDetector() : null;
-    this.antigravityWatcher = this.antigravityDetector?.watchCompletedEdits((edit) => {
-      this.handleCompletedAntigravityEdit(edit).catch((error) => {
-        console.error("[git-ai] Antigravity transcript checkpoint failed", error);
-      });
-    }) ?? null;
-  }
-
-  private async handleCompletedAntigravityEdit(edit: AntigravityCompletedEdit): Promise<void> {
-    const uri = vscode.Uri.file(edit.filePath);
-    const repoRoot = getGitRepoRoot(uri)
-      ?? vscode.workspace.getWorkspaceFolder(uri)?.uri.fsPath
-      ?? vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-    if (!repoRoot) {
-      console.warn("[git-ai] Antigravity edit has no workspace/repository root", edit.filePath);
-      return;
-    }
-
-    let content = "";
-    try {
-      const document = vscode.workspace.textDocuments.find(
-        (candidate) => candidate.uri.fsPath === edit.filePath && candidate.uri.scheme === "file"
-      );
-      content = document
-        ? document.getText()
-        : Buffer.from(await vscode.workspace.fs.readFile(uri)).toString("utf8");
-    } catch {
-      // A confirmed delete action intentionally has empty current content.
-    }
-
-    const hookInput = JSON.stringify({
-      cwd: repoRoot,
-      conversation_id: edit.conversationId,
-      model: edit.model,
-      transcript_path: edit.transcriptPath,
-      tool_use_id: edit.toolUseId,
-      edited_filepaths: [edit.filePath],
-      dirty_files: { [edit.filePath]: content },
-    });
-    console.log("[git-ai] Dispatching confirmed Antigravity CODE_ACTION for", edit.filePath);
-    await this.spawnCheckpoint(repoRoot, "antigravity", hookInput);
-  }
+  ) {}
 
   public handleSaveEvent(doc: vscode.TextDocument): void {
     if (doc.uri.scheme !== "file") {
@@ -197,58 +147,16 @@ export class KnownHumanCheckpointManager {
 
     const editedFilepaths = Object.keys(dirtyFiles);
 
-    const antigravityGroups = new Map<string, {
-      match: AntigravityEditMatch;
-      paths: string[];
-    }>();
-    const humanPaths: string[] = [];
-    for (const absolutePath of editedFilepaths) {
-      const match = this.antigravityDetector?.findRecentEdit(absolutePath) ?? null;
-      if (!match) {
-        humanPaths.push(absolutePath);
-        continue;
-      }
-      const key = `${match.conversationId}:${match.model}:${match.transcriptPath}`;
-      const group = antigravityGroups.get(key) ?? { match, paths: [] };
-      group.paths.push(absolutePath);
-      antigravityGroups.set(key, group);
-    }
-
-    for (const { match, paths } of antigravityGroups.values()) {
-      const antigravityDirtyFiles = Object.fromEntries(
-        paths.map((filePath) => [filePath, dirtyFiles[filePath]])
-      );
-      const hookInput = JSON.stringify({
-        cwd: repoRoot,
-        conversation_id: match.conversationId,
-        model: match.model,
-        transcript_path: match.transcriptPath,
-        tool_use_id: match.toolUseId,
-        edited_filepaths: paths,
-        dirty_files: antigravityDirtyFiles,
-      });
-      console.log("[git-ai] KnownHumanCheckpointManager: Reclassifying recent Antigravity edit for", paths);
-      await this.spawnCheckpoint(repoRoot, "antigravity", hookInput);
-    }
-
-    if (humanPaths.length === 0) {
-      return;
-    }
-
-    const humanDirtyFiles = Object.fromEntries(
-      humanPaths.map((filePath) => [filePath, dirtyFiles[filePath]])
-    );
-
     const hookInput = JSON.stringify({
       editor: "vscode",
       editor_version: this.editorVersion,
       extension_version: this.extensionVersion,
       cwd: repoRoot,
-      edited_filepaths: humanPaths,
-      dirty_files: humanDirtyFiles,
+      edited_filepaths: editedFilepaths,
+      dirty_files: dirtyFiles,
     });
 
-    console.log("[git-ai] KnownHumanCheckpointManager: Firing known_human checkpoint for", humanPaths);
+    console.log("[git-ai] KnownHumanCheckpointManager: Firing known_human checkpoint for", editedFilepaths);
 
     await this.spawnCheckpoint(repoRoot, "known_human", hookInput);
   }
@@ -290,7 +198,6 @@ export class KnownHumanCheckpointManager {
   }
 
   public dispose(): void {
-    this.antigravityWatcher?.close();
     for (const timer of this.pendingTimers.values()) {
       clearTimeout(timer);
     }
