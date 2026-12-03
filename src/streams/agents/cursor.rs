@@ -59,6 +59,10 @@ const TRACKED_MODEL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// never held up; a rollback journal next to the file means Cursor is writing, and
 /// then the file isn't trusted. The database is private to Cursor: a schema that
 /// doesn't match is an error, and every error is `None`.
+///
+/// Known limit (W46): a row can't be linked to its edit. If the user switches models
+/// in one chat and edits the same file again, and Cursor writes the new row late,
+/// only the earlier model is there and it is returned.
 pub fn tracked_model(home: &Path, conversation_id: &str, files: &[PathBuf]) -> Option<String> {
     let db_path = home.join(".cursor/ai-tracking/ai-code-tracking.db");
     let journal = db_path.with_extension("db-journal");
