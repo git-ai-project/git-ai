@@ -125,6 +125,7 @@ pub enum StreamFormat {
     ContinueJson,
     GeminiJsonl,
     WindsurfJsonl,
+    AntigravityJsonl,
     CodexJsonl,
     CursorJsonl,
     DroidJsonl,
@@ -143,6 +144,7 @@ impl StreamFormat {
             | Self::CursorJsonl
             | Self::GeminiJsonl
             | Self::WindsurfJsonl
+            | Self::AntigravityJsonl
             | Self::CodexJsonl
             | Self::PiJsonl
             | Self::CopilotEventStreamJsonl => WatermarkType::ByteOffset,

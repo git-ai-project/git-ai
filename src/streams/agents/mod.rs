@@ -1,4 +1,5 @@
 mod amp;
+mod antigravity;
 pub mod claude;
 mod codex;
 mod continue_cli;
@@ -13,6 +14,7 @@ mod pi;
 mod windsurf;
 
 pub use amp::AmpAgent;
+pub use antigravity::AntigravityAgent;
 pub use claude::ClaudeAgent;
 pub use codex::CodexAgent;
 pub use continue_cli::ContinueAgent;

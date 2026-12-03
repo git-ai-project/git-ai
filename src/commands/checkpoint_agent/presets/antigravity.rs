@@ -1,8 +1,9 @@
 use super::parse;
 use super::{
     AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, TranscriptCatchUp,
+    PresetContext, StreamFormat, StreamSource, TranscriptCatchUp,
 };
+use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::{self, Agent, ToolClass};
 use crate::error::GitAiError;
@@ -64,6 +65,14 @@ impl AgentPreset for AntigravityPreset {
             metadata: HashMap::from([("transcript_path".to_string(), transcript_path.to_string())]),
         };
 
+        let stream_source = Some(StreamSource {
+            path: PathBuf::from(transcript_path),
+            format: StreamFormat::AntigravityJsonl,
+            session_id: generate_session_id(conversation_id, "antigravity"),
+            external_session_id: conversation_id.to_string(),
+            external_parent_session_id: None,
+        });
+
         if tool_class == ToolClass::Bash {
             let command = argument("CommandLine").map(str::to_string);
             // A command that fails may still have changed files, so `error` is not checked.
@@ -78,7 +87,7 @@ impl AgentPreset for AntigravityPreset {
                     context,
                     tool_use_id,
                     command,
-                    stream_source: None,
+                    stream_source,
                 })
             }]);
         }
@@ -103,7 +112,7 @@ impl AgentPreset for AntigravityPreset {
                 context,
                 file_paths,
                 dirty_files: None,
-                stream_source: None,
+                stream_source,
                 tool_use_id: Some(tool_use_id),
             })
         }])

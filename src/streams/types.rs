@@ -1,6 +1,9 @@
 //! Core types for transcript processing.
 
-use std::io::BufRead;
+use super::watermark::{ByteOffsetWatermark, WatermarkStrategy};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::path::Path;
 use std::time::Duration;
 
 /// Result of reading a single line from a JSONL reader.
@@ -73,6 +76,98 @@ pub struct StreamBatch {
     pub events: Vec<serde_json::Value>,
     /// Updated watermark position after processing this batch.
     pub new_watermark: Box<dyn crate::streams::WatermarkStrategy>,
+}
+
+/// Read up to `batch_limit` complete JSONL records, starting at a byte offset.
+///
+/// A line still being written is left for the next read. Errors and log lines
+/// never name the file: its path can hold a conversation ID.
+pub fn read_jsonl_from_offset(
+    path: &Path,
+    watermark: &dyn WatermarkStrategy,
+    batch_limit: usize,
+) -> Result<StreamBatch, StreamError> {
+    let byte_watermark = watermark
+        .as_any()
+        .downcast_ref::<ByteOffsetWatermark>()
+        .ok_or_else(|| StreamError::Fatal {
+            message: "JSONL reader requires ByteOffsetWatermark".to_string(),
+        })?;
+
+    let start_offset = byte_watermark.0;
+
+    let file = File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            StreamError::Fatal {
+                message: "Transcript file not found".to_string(),
+            }
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied {
+            StreamError::Fatal {
+                message: "Permission denied reading transcript".to_string(),
+            }
+        } else {
+            StreamError::Transient {
+                message: format!("Failed to open transcript file: {}", e),
+                retry_after: Duration::from_secs(5),
+            }
+        }
+    })?;
+
+    let mut reader = BufReader::new(file);
+
+    reader
+        .seek(SeekFrom::Start(start_offset))
+        .map_err(|e| StreamError::Transient {
+            message: format!("Failed to seek to offset {}: {}", start_offset, e),
+            retry_after: Duration::from_secs(5),
+        })?;
+
+    let mut events = Vec::with_capacity(batch_limit);
+    let mut current_offset = start_offset;
+    let mut line_number = 0;
+
+    let mut line = String::new();
+    loop {
+        match read_jsonl_line(&mut reader, &mut line).map_err(|e| StreamError::Transient {
+            message: format!("I/O error reading line: {}", e),
+            retry_after: Duration::from_secs(5),
+        })? {
+            JsonlLineState::Eof => break,
+            JsonlLineState::Partial => break,
+            JsonlLineState::Complete(bytes_read) => {
+                line_number += 1;
+                current_offset += bytes_read as u64;
+            }
+        }
+
+        if line.trim().is_empty() {
+            continue;
+        }
+
+        let entry: serde_json::Value = match serde_json::from_str(&line) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(
+                    line = line_number,
+                    error = %e,
+                    "skipping malformed JSON line"
+                );
+                continue;
+            }
+        };
+
+        events.push(entry);
+        if events.len() >= batch_limit {
+            break;
+        }
+    }
+
+    let new_watermark = Box::new(ByteOffsetWatermark::new(current_offset));
+
+    Ok(StreamBatch {
+        events,
+        new_watermark,
+    })
 }
 
 #[cfg(test)]

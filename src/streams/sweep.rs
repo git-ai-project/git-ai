@@ -37,6 +37,7 @@ pub enum StreamFormat {
     GeminiJsonl,
     ContinueJson,
     WindsurfJsonl,
+    AntigravityJsonl,
     CodexJsonl,
     AmpThreadJson,
     OpenCodeSqlite,
@@ -55,6 +56,7 @@ impl std::fmt::Display for StreamFormat {
             Self::GeminiJsonl => write!(f, "GeminiJsonl"),
             Self::ContinueJson => write!(f, "ContinueJson"),
             Self::WindsurfJsonl => write!(f, "WindsurfJsonl"),
+            Self::AntigravityJsonl => write!(f, "AntigravityJsonl"),
             Self::CodexJsonl => write!(f, "CodexJsonl"),
             Self::AmpThreadJson => write!(f, "AmpThreadJson"),
             Self::OpenCodeSqlite => write!(f, "OpenCodeSqlite"),
@@ -72,6 +74,7 @@ impl StreamFormat {
             | Self::CursorJsonl
             | Self::GeminiJsonl
             | Self::WindsurfJsonl
+            | Self::AntigravityJsonl
             | Self::CodexJsonl
             | Self::PiJsonl
             | Self::CopilotEventStreamJsonl => WatermarkType::ByteOffset,

@@ -4,6 +4,7 @@
 use crate::lines;
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{NewCommit, TestRepo};
+use crate::transcript_catch_up::{append, assert_fully_read_for, drain, repo_without_sweep};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -313,4 +314,75 @@ fn test_shell_command_changes_are_captured_even_when_it_fails() {
     repo.filename("b.txt")
         .assert_committed_lines(lines!["shell".ai()]);
     assert_eq!(agent_labels(&commit), [format!("antigravity::{MODEL}")]);
+}
+
+fn generic_record(step_index: u64, content: &str) -> String {
+    let record = json!({
+        "step_index": step_index, "type": "GENERIC", "source": "MODEL", "status": "DONE",
+        "created_at": "2026-12-03T08:40:34Z", "content": content,
+    });
+    format!("{record}\n")
+}
+
+/// One edit, while the transcript holds only the response that made the call.
+fn one_edit_with_transcript(repo: &TestRepo, tool: &str) -> PathBuf {
+    write_transcript(repo, &[planner_record(1, Some(MODEL), &[tool])]);
+    let file = repo.canonical_path().join("a.txt");
+    if tool == "write_file" {
+        agent_writes(repo, &file, "alpha\n", json!({}));
+    } else {
+        let args = json!({"CommandLine": "echo alpha > a.txt"});
+        for event in ["PreToolUse", "PostToolUse"] {
+            if event == "PostToolUse" {
+                fs::write(&file, "alpha\n").unwrap();
+            }
+            fire(repo, &payload(repo, event, tool, args.clone(), json!({})));
+        }
+    }
+    drain(repo);
+    transcript_path(repo)
+}
+
+fn stop(repo: &TestRepo) {
+    let mut payload = payload(repo, "Stop", "", json!({}), json!({"error": ""}));
+    for key in ["toolCall", "stepIdx"] {
+        payload.as_object_mut().unwrap().remove(key);
+    }
+    fire(repo, &payload);
+    drain(repo);
+}
+
+#[test]
+fn test_stop_reads_every_transcript_line_once() {
+    for tool in ["write_file", "run_command"] {
+        let repo = repo_without_sweep();
+        let transcript = one_edit_with_transcript(&repo, tool);
+        assert_fully_read_for(&repo, "antigravity", &transcript, 1);
+
+        // Written after the last edit hook: the tool's result and the final reply.
+        append(
+            &transcript,
+            &[
+                generic_record(2, "Created file."),
+                generic_record(3, "Done"),
+            ],
+        );
+        stop(&repo);
+        assert_fully_read_for(&repo, "antigravity", &transcript, 3);
+        stop(&repo);
+        assert_fully_read_for(&repo, "antigravity", &transcript, 3);
+    }
+}
+
+/// A turn that ends in a service error fires no `Stop` hook.
+#[test]
+fn test_commit_reads_the_rest_when_stop_never_fires() {
+    let repo = repo_without_sweep();
+    let transcript = one_edit_with_transcript(&repo, "write_file");
+    append(&transcript, &[generic_record(2, "Created file.")]);
+    repo.stage_all_and_commit("After the turn").unwrap();
+    repo.filename("a.txt")
+        .assert_committed_lines(lines!["alpha".ai()]);
+    drain(&repo);
+    assert_fully_read_for(&repo, "antigravity", &transcript, 2);
 }
