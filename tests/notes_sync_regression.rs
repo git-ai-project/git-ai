@@ -529,13 +529,10 @@ fn notes_sync_http_backend_clone_warms_notes_cache() {
     );
 
     let daemon_log_path = source
-        .test_home_path()
-        .join(".git-ai")
-        .join("internal")
-        .join("daemon")
-        .join("daemon.test.stderr.log");
+        .daemon_stderr_log_path()
+        .expect("dedicated daemon log path");
     let daemon_log =
-        fs::read_to_string(&daemon_log_path).expect("read test daemon stderr log after clone");
+        fs::read_to_string(daemon_log_path).expect("read test daemon stderr log after clone");
     assert!(
         daemon_log.contains("handling clone notes sync"),
         "daemon log should record the clone notes side effect\npath: {}\ncontents:\n{}",
@@ -1271,13 +1268,10 @@ fn notes_sync_http_backend_plain_pull_warms_notes_cache() {
     );
 
     let daemon_log_path = local
-        .test_home_path()
-        .join(".git-ai")
-        .join("internal")
-        .join("daemon")
-        .join("daemon.test.stderr.log");
+        .daemon_stderr_log_path()
+        .expect("dedicated daemon log path");
     let daemon_log =
-        fs::read_to_string(&daemon_log_path).expect("read test daemon stderr log after pull");
+        fs::read_to_string(daemon_log_path).expect("read test daemon stderr log after pull");
     assert!(
         daemon_log.contains("handling pull notes sync"),
         "daemon log should record the pull notes side effect\npath: {}\ncontents:\n{}",
