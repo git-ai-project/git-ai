@@ -1,5 +1,7 @@
 use crate::authorship::authorship_log_serialization::AuthorshipLog;
-use crate::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+use crate::authorship::rewrite::{
+    RewriteEvent, RewriteMetricOperation, apply_rewrite_mappings, handle_rewrite_event,
+};
 use crate::error::GitAiError;
 use crate::git::notes_api::{read_authorship_v3, read_note};
 use crate::git::refs::{
@@ -254,9 +256,6 @@ impl CiContext {
                     println!("Fetched base branch.");
                 }
 
-                // Detect squash vs rebase merge by counting commits:
-                //   squash: N original commits → 1 merge commit
-                //   rebase: N original commits → N rebased commits
                 let (original_commits_base, original_commits) =
                     self.original_pr_commits(head_sha, base_ref, base_sha);
 
@@ -271,60 +270,69 @@ impl CiContext {
                 // For multi-commit PRs, decide whether the merge is a rebase
                 // (N original → N new commits) or a squash (N → 1) by walking
                 // back from merge_commit_sha.
-                let is_rebase_merge = if original_commits.len() > 1 {
+                let rebase_commits = if original_commits.len() > 1 {
                     let mut new_commits =
                         self.get_rebased_commits(merge_commit_sha, original_commits.len());
 
-                    // #1473: on a linear base branch the first-parent walk above can
-                    // return pre-existing base commits rather than rebased PR commits,
-                    // so a squash merge's count matches a rebase's and gets
-                    // misclassified (PR notes then land on unrelated commits). Restrict
-                    // to commits the merge actually introduced
-                    // (`base_sha..merge_commit_sha`; see gitrevisions(7)) — a squash
-                    // yields exactly one, so it can't look like a rebase. An empty
-                    // `base_sha` (transient API failure) safely skips the filter and
-                    // falls back to the pre-#1473 behavior.
-                    if !base_sha.is_empty() {
-                        let introduced: std::collections::HashSet<String> =
-                            CommitRange::new_infer_refname(
-                                &self.repo,
-                                base_sha.clone(),
-                                merge_commit_sha.to_string(),
-                                None,
-                            )
-                            .map(|r| r.all_commits())
-                            .unwrap_or_default()
-                            .into_iter()
-                            .collect();
+                    // Exclude commits already on the reported base (#1473).
+                    let mut resolved_base = None;
+                    if !base_sha.is_empty()
+                        && let Ok(range) = CommitRange::new_infer_refname(
+                            &self.repo,
+                            base_sha.clone(),
+                            merge_commit_sha.to_string(),
+                            None,
+                        )
+                    {
+                        let introduced: std::collections::HashSet<_> =
+                            range.all_commits().into_iter().collect();
+                        resolved_base = Some(range.start_oid);
                         if !introduced.is_empty() {
                             new_commits.retain(|sha| introduced.contains(sha));
                         }
                     }
 
-                    new_commits.len() == original_commits.len()
+                    // A stale base can leave unrelated commits in this range
+                    // (#2471). Require the PR's patches in order, not just N commits.
+                    // Clean rebases can change surrounding lines; compare just the edits.
+                    if new_commits.len() == original_commits.len()
+                        && let Ok(parent) = self
+                            .repo
+                            .revparse_single(&format!("{merge_commit_sha}~{}", new_commits.len()))
+                        && is_rebase_equivalent(
+                            &self.repo,
+                            &original_commits,
+                            &new_commits,
+                            RebaseCheck::Merge {
+                                exact_base: resolved_base == Some(parent.id()),
+                            },
+                        )?
+                    {
+                        Some(new_commits)
+                    } else {
+                        None
+                    }
                 } else {
-                    false
+                    None
                 };
 
-                if is_rebase_merge {
+                if let Some(new_commits) = rebase_commits {
                     println!(
                         "Detected rebase merge: {} original commits → {} new commits",
                         original_commits.len(),
                         original_commits.len()
                     );
-                    // Rebase merge — shift each original commit's note onto its
-                    // rebased counterpart via the range-diff/hunk-shift path.
-                    handle_rewrite_event(
+                    // Use the verified pairs: range-diff can swap repeated patches
+                    // or map a rewritten commit onto an unchanged prefix.
+                    let mappings = original_commits
+                        .into_iter()
+                        .zip(new_commits)
+                        .filter(|(old, new)| old != new)
+                        .collect();
+                    apply_rewrite_mappings(
                         &self.repo,
-                        RewriteEvent::NonFastForward {
-                            old_tip: head_sha.to_string(),
-                            new_tip: merge_commit_sha.to_string(),
-                            onto: if base_sha.is_empty() {
-                                None
-                            } else {
-                                Some(base_sha.to_string())
-                            },
-                        },
+                        mappings,
+                        RewriteMetricOperation::NonFastForward,
                     )?;
                 } else {
                     println!(
@@ -334,18 +342,7 @@ impl CiContext {
                     // Squash merge — reconstruct the single merge commit's
                     // authorship by unioning every source commit's note, using the
                     // exact same handler the local daemon uses for `merge --squash`.
-                    let onto = if base_sha.is_empty() {
-                        // No base SHA: fall back to the merge commit's first parent
-                        // so the squash handler can still enumerate source commits.
-                        self.repo
-                            .find_commit(merge_commit_sha.to_string())
-                            .ok()
-                            .and_then(|c| c.parent(0).ok())
-                            .map(|p| p.id())
-                            .unwrap_or_else(|| base_ref.to_string())
-                    } else {
-                        base_sha.to_string()
-                    };
+                    let onto = merge_commit.parent(0)?.id();
                     handle_rewrite_event(
                         &self.repo,
                         RewriteEvent::SquashMerge {
@@ -516,8 +513,12 @@ impl CiContext {
                     return Ok(CiRunResult::SkippedExistingSyncNotes);
                 }
 
-                if !commit_ranges_have_same_patch_ids(&self.repo, &original_commits, &new_commits)?
-                {
+                if !is_rebase_equivalent(
+                    &self.repo,
+                    &original_commits,
+                    &new_commits,
+                    RebaseCheck::Sync,
+                )? {
                     println!(
                         "Skipping PR sync authorship rewrite: previous and current commit ranges are not rebase-equivalent"
                     );
@@ -892,62 +893,152 @@ fn sync_fetch_remote_supports_lazy_blobs(
     }
 }
 
-fn stable_patch_id_for_commit(repo: &Repository, commit_sha: &str) -> Result<String, GitAiError> {
-    let mut show_args = repo.global_args_for_exec();
-    show_args.extend(
-        [
-            "show",
-            "--format=",
-            "--no-notes",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--diff-algorithm=default",
-            "--indent-heuristic",
-            commit_sha,
-        ]
-        .iter()
-        .map(|s| s.to_string()),
-    );
-    let patch = exec_git(&show_args)?;
-
-    let mut patch_id_args = repo.global_args_for_exec();
-    patch_id_args.push("patch-id".to_string());
-    patch_id_args.push("--stable".to_string());
-    let patch_id_output = exec_git_stdin(&patch_id_args, &patch.stdout)?;
-    let stdout = String::from_utf8_lossy(&patch_id_output.stdout);
-    let patch_id = stdout
-        .split_whitespace()
-        .next()
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "empty-patch".to_string());
-    Ok(patch_id)
+#[derive(Clone, Copy)]
+enum RebaseCheck {
+    Merge { exact_base: bool },
+    Sync,
 }
 
-fn stable_patch_ids_for_commits(
+// A teammate can land the same edits independently. A rebase preserves
+// author and message (but not necessarily committer) for every commit.
+fn same_commit_provenance(
     repo: &Repository,
-    commit_shas: &[String],
-) -> Result<Vec<String>, GitAiError> {
-    commit_shas
-        .iter()
-        .map(|sha| stable_patch_id_for_commit(repo, sha))
-        .collect()
+    commits: &[String],
+    exact_base: bool,
+) -> Result<bool, GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    args.extend(
+        [
+            "log",
+            "--stdin",
+            "--no-walk=unsorted",
+            "--no-show-signature",
+            "-z",
+            "--format=%H%x00%an%x00%ae%x00%at%x00%B%x00Signed-off-by: %cn <%ce>%n",
+        ]
+        .map(String::from),
+    );
+    let output = exec_git_stdin(&args, commits.join("\n").as_bytes())?;
+    let Some(records) = output.stdout.strip_suffix(&[0]) else {
+        return Ok(false);
+    };
+    let fields: Vec<_> = records.split(|b| *b == 0).collect();
+    let (records, rest) = fields.as_chunks::<6>();
+    if !rest.is_empty()
+        || records.len() != commits.len()
+        || records
+            .iter()
+            .zip(commits)
+            .any(|(r, sha)| r[0] != sha.as_bytes() || r[1..4].iter().any(|field| field.is_empty()))
+    {
+        return Ok(false);
+    }
+    let (old, new) = records.split_at(records.len() / 2);
+    Ok(old.iter().zip(new).all(|(a, b)| {
+        // --signoff can append the new committer's trailer, with a blank line
+        // if this was the first trailer. Keep strict messages on stale bases.
+        a[1..4] == b[1..4]
+            && (a[4] == b[4]
+                || (exact_base
+                    && b[4]
+                        .strip_suffix(b[5])
+                        .is_some_and(|msg| msg == a[4] || msg.strip_suffix(b"\n") == Some(a[4]))))
+    }))
 }
 
-fn commit_ranges_have_same_patch_ids(
+fn is_rebase_equivalent(
     repo: &Repository,
     original_commits: &[String],
     new_commits: &[String],
+    check: RebaseCheck,
 ) -> Result<bool, GitAiError> {
     if original_commits.len() != new_commits.len() {
         return Ok(false);
     }
 
-    let original_patch_ids = stable_patch_ids_for_commits(repo, original_commits)?;
-    let new_patch_ids = stable_patch_ids_for_commits(repo, new_commits)?;
-    Ok(original_patch_ids == new_patch_ids)
+    // A partial rebase can keep a prefix verbatim; git log deduplicates its SHAs.
+    let shared = original_commits
+        .iter()
+        .zip(new_commits)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if shared == original_commits.len() {
+        return Ok(true);
+    }
+    let original_commits = &original_commits[shared..];
+    let new_commits = &new_commits[shared..];
+    let commits = [original_commits, new_commits].concat();
+    if let RebaseCheck::Merge { exact_base } = check
+        && !same_commit_provenance(repo, &commits, exact_base)?
+    {
+        return Ok(false);
+    }
+    let patches = crate::authorship::rewrite_cherry_pick::stable_patch_ids_with_context(
+        repo,
+        &commits,
+        match check {
+            RebaseCheck::Merge { .. } => Some(0),
+            RebaseCheck::Sync => None,
+        },
+    )?;
+
+    let mut trees = String::new();
+    let mut replays = String::new();
+    for (old, new) in original_commits.iter().zip(new_commits) {
+        match (patches.get(old), patches.get(new), check) {
+            (Some(a), Some(b), _) if a == b => {}
+            // An upstream rename can change patch headers in a clean rebase.
+            // Only replay mismatches inside a known boundary, never across older base history.
+            (Some(_), Some(_), RebaseCheck::Merge { exact_base: true }) => {
+                replays.push_str(&format!("{old}^ -- {new}^ {old}\n"));
+                trees.push_str(&format!("{new}^{{tree}}\n"));
+            }
+            // Sync compares two known PR ranges. Verify paired missing patches
+            // are empty; never use them to infer where a merge started.
+            (None, None, RebaseCheck::Sync) => {
+                for sha in [old, new] {
+                    trees.push_str(&format!("{sha}^{{tree}}\n{sha}^^{{tree}}\n"));
+                }
+            }
+            _ => return Ok(false),
+        }
+    }
+    if trees.is_empty() {
+        return Ok(true);
+    }
+
+    let mut args = repo.global_args_for_exec();
+    args.extend(["cat-file".into(), "--batch-check=%(objectname)".into()]);
+    let output = exec_git_stdin(&args, trees.as_bytes())?;
+    let ids = String::from_utf8_lossy(&output.stdout);
+    let ids: Vec<_> = ids.lines().collect();
+    if ids.len() != trees.lines().count()
+        || !ids
+            .iter()
+            .all(|id| crate::git::repo_state::is_valid_git_oid(id))
+    {
+        return Ok(false);
+    }
+    if matches!(check, RebaseCheck::Sync) {
+        return Ok(ids.chunks_exact(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    let mut args = repo.global_args_for_exec();
+    args.extend([
+        "merge-tree".into(),
+        "--stdin".into(),
+        "--no-messages".into(),
+    ]);
+    // Older Git may not support batched replays. Only accept the complete
+    // clean-result stream: 1 NUL tree-id NUL NUL for each input, in order.
+    let Ok(output) = exec_git_stdin(&args, replays.as_bytes()) else {
+        return Ok(false);
+    };
+    let mut expected = String::new();
+    for tree in ids {
+        expected.push_str(&format!("1\0{tree}\0\0"));
+    }
+    Ok(output.stdout == expected.as_bytes())
 }
 
 fn commit_is_ancestor(

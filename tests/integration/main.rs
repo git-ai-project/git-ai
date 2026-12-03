@@ -38,7 +38,8 @@ mod ci_handlers_comprehensive;
 mod ci_local_skip_fetch;
 mod ci_local_skip_push;
 mod ci_partial_clone;
-mod ci_squash_rebase;
+// Avoid ending in rebase::, which the CI sharder skips by substring.
+mod ci_squash_rebase_cases;
 mod claude_code;
 mod cli_parser_rebase_args;
 mod codex;

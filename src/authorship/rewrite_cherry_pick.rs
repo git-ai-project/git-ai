@@ -103,6 +103,14 @@ pub(crate) fn stable_patch_ids_for_commits(
     repo: &Repository,
     commit_shas: &[String],
 ) -> Result<HashMap<String, String>, crate::error::GitAiError> {
+    stable_patch_ids_with_context(repo, commit_shas, None)
+}
+
+pub(crate) fn stable_patch_ids_with_context(
+    repo: &Repository,
+    commit_shas: &[String],
+    context: Option<usize>,
+) -> Result<HashMap<String, String>, crate::error::GitAiError> {
     let mut commits = Vec::new();
     let mut seen = HashSet::new();
     for sha in commit_shas {
@@ -123,9 +131,12 @@ pub(crate) fn stable_patch_ids_for_commits(
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
         "--no-color".to_string(),
-        "--format=medium".to_string(),
+        "--format=commit %H".to_string(),
         "-p".to_string(),
     ]);
+    if let Some(lines) = context {
+        log_args.push(format!("--unified={lines}"));
+    }
     let stdin_data = commits.join("\n") + "\n";
     let log_output = exec_git_stdin(&log_args, stdin_data.as_bytes())?;
     if log_output.stdout.is_empty() {
