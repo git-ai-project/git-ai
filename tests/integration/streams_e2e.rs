@@ -789,14 +789,14 @@ fn test_copilot_agent_streams_otel_path_resolution() {
 
 #[test]
 fn codex_fork_rollout_checkpoint_tracks_one_stream_keyed_by_filename() {
-    use crate::repos::test_repo::TestRepo;
+    use crate::repos::test_repo::{TEST_HOME_METRICS_DB, TestRepo};
     use serde_json::json;
 
     // A fork/subagent rollout reports the PARENT thread id in hook payloads.
     // The checkpoint path must key the stream by the rollout FILENAME (like
     // sweep discovery); keying by the hook id would track the same file a
     // second time under a different identity and ingest every line twice.
-    let repo = TestRepo::new();
+    let repo = TestRepo::new_with_daemon_env(&[TEST_HOME_METRICS_DB]);
     let parent_id = "01a00000-0000-7000-8000-0000000000aa";
     let child_id = "01a00000-0000-7000-8000-0000000000bb";
 
