@@ -38,6 +38,48 @@ pub fn extract_model(
     }
 }
 
+/// Lead rule R-M1: agents send these words when they don't name a model. A closed
+/// list of exact words, so a real model name can never be dropped by accident.
+const MODE_WORDS: &[&str] = &["", "auto", "default", "headless"];
+
+/// `name` if it is a real model name, `None` if it is a mode word.
+pub fn observed_model(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!MODE_WORDS.contains(&name)).then_some(name)
+}
+
+/// The model on the Antigravity transcript record that made the call at `step`.
+///
+/// Records have no call ID, but steps are numbered: a response at `step_index` N
+/// that makes k calls runs them as steps N+1 to N+k, in order. Only that record
+/// can answer; a neighbouring record's model is never used.
+pub fn antigravity_model_for_step(path: &Path, step: u64, tool_name: &str) -> Option<String> {
+    let model_of_call = |line: &[u8]| {
+        let record: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let position = step.checked_sub(record.get("step_index")?.as_u64()? + 1)?;
+        let call = record
+            .get("tool_calls")?
+            .get(usize::try_from(position).ok()?)?;
+        if call.get("name")?.as_str()? != tool_name {
+            return None;
+        }
+        let model = record.get("model").and_then(|model| model.as_str());
+        Some(model.unwrap_or_default().to_string())
+    };
+    let mut file = File::open(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
+    match scan_jsonl_backward_for_model(
+        &mut file,
+        file_size,
+        JSONL_SCAN_CHUNK_BYTES,
+        JSONL_SCAN_MAX_BYTES,
+        model_of_call,
+    ) {
+        BackwardScan::Found(model) => observed_model(&model).map(str::to_string),
+        _ => None,
+    }
+}
+
 pub fn extract_model_from_droid_settings(
     settings_path: &Path,
 ) -> Result<Option<String>, StreamError> {
@@ -112,7 +154,7 @@ fn scan_jsonl_backward_for_model(
     file_size: u64,
     chunk: u64,
     cap: u64,
-    parse: fn(&[u8]) -> Option<String>,
+    parse: impl Fn(&[u8]) -> Option<String>,
 ) -> BackwardScan {
     let mut pos = file_size;
     let mut read_total = 0u64;
@@ -152,7 +194,7 @@ fn scan_jsonl_backward_for_model(
             && let Some(model) = buf[first_nl + 1..last_nl]
                 .split(|b| *b == b'\n')
                 .rev()
-                .find_map(parse)
+                .find_map(&parse)
         {
             return BackwardScan::Found(model);
         }
@@ -1688,6 +1730,16 @@ mod tests {
                 Some(expected),
                 "{event_type}"
             );
+        }
+    }
+
+    #[test]
+    fn observed_model_drops_only_the_exact_mode_words() {
+        for word in ["", "  ", "auto", "default", "headless"] {
+            assert_eq!(observed_model(word), None, "{word:?}");
+        }
+        for model in ["gpt-auto", "Auto-Pilot-1", "default-model", "headless2"] {
+            assert_eq!(observed_model(model), Some(model));
         }
     }
 

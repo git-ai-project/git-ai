@@ -378,6 +378,11 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
             "run_command" => ToolClass::Bash,
             _ => ToolClass::Skip,
         },
+        Agent::Antigravity => match tool_name {
+            "write_file" | "edit_file" => ToolClass::FileEdit,
+            "run_command" => ToolClass::Bash,
+            _ => ToolClass::Skip,
+        },
         Agent::Cursor => match tool_name {
             "Write" | "Delete" | "StrReplace" | "ApplyPatch" => ToolClass::FileEdit,
             "Shell" => ToolClass::Bash,
@@ -410,6 +415,7 @@ pub enum Agent {
     Codex,
     Pi,
     Windsurf,
+    Antigravity,
     Cursor,
     Cline,
 }
