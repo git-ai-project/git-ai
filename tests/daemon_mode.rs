@@ -29,7 +29,7 @@ use repos::test_repo::live_pid_trace_sid;
 use repos::test_repo::{
     DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS, DaemonTestCompletionLogEntry, DaemonTestScope, TestRepo,
     configure_raw_traced_git_env_for, get_binary_path, is_windows_loader_init_failure,
-    real_git_executable, trace_atexit_frame, write_trace_frames,
+    real_git_executable, running_daemon_log_path, trace_atexit_frame, write_trace_frames,
 };
 use serde_json::Value;
 use serde_json::json;
@@ -169,33 +169,6 @@ fn repo_workdir_string(repo: &TestRepo) -> String {
     repo.path().to_string_lossy().to_string()
 }
 
-struct ScopedEnvVar {
-    key: &'static str,
-    previous: Option<std::ffi::OsString>,
-}
-
-impl ScopedEnvVar {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var_os(key);
-        unsafe {
-            std::env::set_var(key, value);
-        }
-        Self { key, previous }
-    }
-}
-
-impl Drop for ScopedEnvVar {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some(previous) = self.previous.as_ref() {
-                std::env::set_var(self.key, previous);
-            } else {
-                std::env::remove_var(self.key);
-            }
-        }
-    }
-}
-
 struct MockApiServer {
     base_url: String,
     stop: Arc<AtomicBool>,
@@ -261,6 +234,11 @@ impl Drop for MockApiServer {
 }
 
 fn handle_http_connection(mut stream: TcpStream, tx: &mpsc::Sender<Value>) {
+    // Windows inherits the nonblocking listener mode on accepted sockets.
+    // Wait for the complete request under the existing read timeout.
+    stream
+        .set_nonblocking(false)
+        .expect("set blocking mock API stream");
     let Some((path, body)) = read_http_request(&mut stream) else {
         return;
     };
@@ -391,6 +369,7 @@ fn write_http_response(stream: &mut TcpStream, body: &[u8]) {
 }
 
 fn configure_test_home_env(command: &mut Command, test_home: &Path) {
+    repos::test_repo::strip_inherited_test_credentials(command);
     command.env("HOME", test_home);
     command.env("GIT_CONFIG_GLOBAL", test_home.join(".gitconfig"));
     // Redirect XDG_CONFIG_HOME so git does not read the real user's
@@ -542,7 +521,11 @@ impl DaemonGuard {
                 stderr_log_path: stderr_log_path.clone(),
             };
             match daemon.wait_until_ready() {
-                Ok(()) => return daemon,
+                Ok(()) => {
+                    daemon.stderr_log_path =
+                        running_daemon_log_path(&daemon_home, daemon.child.id(), &stderr_log_path);
+                    return daemon;
+                }
                 Err(DaemonReadyOutcome::LoaderInitFailure(message)) => {
                     let _ = daemon.child.kill();
                     let _ = daemon.child.wait();
@@ -867,12 +850,7 @@ fn claude_fixture_path() -> PathBuf {
 
 fn assert_post_commit_uploads_prompt_cas() {
     let mock_api = MockApiServer::start();
-    let _api_base_url = ScopedEnvVar::set("GIT_AI_API_BASE_URL", mock_api.base_url());
-    let _api_key = ScopedEnvVar::set("GIT_AI_API_KEY", "test-api-key");
-
-    // These tests depend on per-test API env vars being visible to the daemon.
-    // A shared daemon may already be running from an earlier test with different env.
-    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::Dedicated);
+    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     repo.patch_git_ai_config(|patch| {
         patch.exclude_prompts_in_repositories = Some(vec![]);
         patch.prompt_storage = Some("default".to_string());
@@ -882,7 +860,11 @@ fn assert_post_commit_uploads_prompt_cas() {
             backend_url: None,
         });
     });
-    repo.restart_dedicated_daemon_with_env_for_test(&[("GIT_AI_NOTES_BACKEND_KIND", "git_notes")]);
+    repo.start_dedicated_daemon_with_env_for_test(&[
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        ("GIT_AI_API_BASE_URL", mock_api.base_url()),
+        ("GIT_AI_API_KEY", "test-api-key"),
+    ]);
 
     let repo_root = repo.canonical_path();
     let file_path = repo_root.join("test.ts");
@@ -6342,6 +6324,14 @@ fn daemon_memory_threshold_logs_uploads_and_aborts_without_draining() {
             ("GIT_AI_API_KEY", "test-api-key"),
         ],
     );
+    // Exclude crash-collector latency from this deliberate abort. Linux skips
+    // even piped core dumps at a soft limit of 1 byte (not 0). Best effort
+    // for hosts without util-linux or with a zero hard limit.
+    #[cfg(target_os = "linux")]
+    let _ = Command::new("/usr/bin/prlimit")
+        .env_clear()
+        .args(["--core=1:", "--pid", &daemon.child.id().to_string()])
+        .output();
     let head = repo.git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
 
     fs::write(&file_path, "Untracked base\nAI before emergency\n").unwrap();
@@ -6376,9 +6366,10 @@ fn daemon_memory_threshold_logs_uploads_and_aborts_without_draining() {
     let started = std::time::Instant::now();
     let status = daemon.child.wait().expect("wait for emergency daemon stop");
     assert!(!status.success(), "85% threshold should abort the daemon");
+    let elapsed = started.elapsed();
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "memory emergency shutdown waited for the delayed checkpoint"
+        elapsed < Duration::from_secs(5),
+        "memory emergency shutdown took {elapsed:?} ({status}); checkpoint delay is 10s"
     );
     let logs = daemon.stderr_contents();
     assert!(
