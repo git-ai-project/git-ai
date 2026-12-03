@@ -558,6 +558,50 @@ impl StreamsDatabase {
         Ok(())
     }
 
+    /// Streams processed since `since` (unix seconds), newest first, at most
+    /// `limit`, optionally only those at `stream_path`.
+    pub fn recent_streams(
+        &self,
+        stream_path: Option<&str>,
+        since: i64,
+        limit: usize,
+    ) -> Result<Vec<StreamRecord>, StreamError> {
+        let conn = self
+            .conn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut stmt = conn
+            .prepare(
+                r#"
+            SELECT session_id, stream_kind, tool, stream_path, stream_format,
+                   watermark_type, watermark_value, external_session_id,
+                   external_parent_session_id,
+                   first_seen_at, last_processed_at, last_known_size, last_modified,
+                   processing_errors, last_error, repo_work_dir
+            FROM tracked_streams
+            WHERE (?1 IS NULL OR stream_path = ?1)
+              AND last_processed_at >= ?2
+            ORDER BY last_processed_at DESC
+            LIMIT ?3
+            "#,
+            )
+            .map_err(|e| StreamError::Fatal {
+                message: format!("Failed to prepare recent_streams query: {}", e),
+            })?;
+        let rows = stmt
+            .query_map(
+                params![stream_path, since, limit as i64],
+                Self::row_to_stream,
+            )
+            .map_err(|e| StreamError::Fatal {
+                message: format!("Failed to query recent streams: {}", e),
+            })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StreamError::Fatal {
+                message: format!("Failed to read stream row: {}", e),
+            })
+    }
+
     /// Get all stream records.
     pub fn all_streams(&self) -> Result<Vec<StreamRecord>, StreamError> {
         let conn = self

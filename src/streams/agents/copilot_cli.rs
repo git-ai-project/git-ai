@@ -4,6 +4,7 @@ use crate::streams::sweep::{DiscoveredSession, StreamFormat, SweepStrategy};
 use crate::streams::types::{StreamBatch, StreamError};
 use crate::streams::watermark::WatermarkStrategy;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +26,31 @@ impl CopilotCliAgent {
 
     fn session_state_base_dir() -> Option<PathBuf> {
         dirs::home_dir().map(|h| h.join(".copilot/session-state"))
+    }
+}
+
+const WORKSPACE_YAML_MAX_BYTES: u64 = 64 * 1024;
+
+/// Agent tool for a Copilot runtime session folder. VS Code's Copilot agent
+/// host runs the same runtime and writes `client_name: vscode-agent-host` in
+/// the session's `workspace.yaml`; that observed marker makes it
+/// `github-copilot`. Anything else keeps the CLI label.
+pub(crate) fn copilot_runtime_session_tool(session_dir: &Path) -> &'static str {
+    let mut yaml = String::new();
+    let is_vscode = fs::File::open(session_dir.join("workspace.yaml"))
+        .and_then(|file| {
+            file.take(WORKSPACE_YAML_MAX_BYTES)
+                .read_to_string(&mut yaml)
+        })
+        .is_ok()
+        && yaml.lines().any(|line| {
+            line.strip_prefix("client_name:")
+                .is_some_and(|name| name.trim().trim_matches(['"', '\'']).starts_with("vscode"))
+        });
+    if is_vscode {
+        "github-copilot"
+    } else {
+        "github-copilot-cli"
     }
 }
 
@@ -78,11 +104,12 @@ impl Agent for CopilotCliAgent {
                 continue;
             };
 
-            let session_id = generate_session_id(&external_session_id, "github-copilot-cli");
+            let tool = copilot_runtime_session_tool(&dir_path);
+            let session_id = generate_session_id(&external_session_id, tool);
 
             sessions.push(DiscoveredSession {
                 session_id,
-                tool: "github-copilot-cli".to_string(),
+                tool: tool.to_string(),
                 stream_path: events_path,
                 external_session_id,
                 external_parent_session_id: None,
@@ -167,6 +194,37 @@ impl Agent for CopilotCliAgent {
 mod tests {
     use super::*;
     use crate::streams::watermark::ByteOffsetWatermark;
+
+    #[test]
+    fn runtime_session_tool_follows_observed_client_name() {
+        let cases = [
+            (Some("client_name: vscode-agent-host\n"), "github-copilot"),
+            (
+                Some("client_name: \"vscode-agent-host\"\n"),
+                "github-copilot",
+            ),
+            (
+                Some("id: x\nclient_name: github/cli\nlast_client_name: github/cli\n"),
+                "github-copilot-cli",
+            ),
+            (
+                Some("summary: client_name: vscode-agent-host\n"),
+                "github-copilot-cli",
+            ),
+            (None, "github-copilot-cli"),
+        ];
+        for (yaml, expected) in cases {
+            let dir = tempfile::TempDir::new().unwrap();
+            if let Some(yaml) = yaml {
+                fs::write(dir.path().join("workspace.yaml"), yaml).unwrap();
+            }
+            assert_eq!(
+                copilot_runtime_session_tool(dir.path()),
+                expected,
+                "{yaml:?}"
+            );
+        }
+    }
 
     #[test]
     fn test_sweep_strategy() {

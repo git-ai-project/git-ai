@@ -3,7 +3,7 @@ pub mod claude;
 mod codex;
 mod continue_cli;
 mod copilot;
-mod copilot_cli;
+pub(crate) mod copilot_cli;
 pub mod copilot_otel;
 mod cursor;
 mod droid;

@@ -202,7 +202,7 @@ impl SweepTriggerGate {
 /// Handle for sending checkpoint notifications and sweep requests to the worker.
 #[derive(Clone)]
 pub struct StreamWorkerHandle {
-    checkpoint_tx: tokio::sync::mpsc::UnboundedSender<CheckpointNotification>,
+    checkpoint_tx: tokio::sync::mpsc::UnboundedSender<WorkerNotification>,
     sweep_tx: tokio::sync::mpsc::UnboundedSender<SweepRequest>,
     drain_tx: tokio::sync::mpsc::UnboundedSender<DrainRequest>,
     sweep_trigger_gate: SweepTriggerGate,
@@ -232,7 +232,17 @@ impl StreamWorkerHandle {
             external_session_id,
             external_parent_session_id,
         };
-        let _ = self.checkpoint_tx.send(notification);
+        let _ = self
+            .checkpoint_tx
+            .send(WorkerNotification::Checkpoint(notification));
+    }
+
+    /// Re-read already-tracked transcripts in `scope` that grew since they were
+    /// last read (W21: lines written after the last hook). Incremental from each
+    /// stream's watermark and bounded; it discovers no new transcripts, so it
+    /// runs whether or not `transcript_sweep` is enabled.
+    pub fn catch_up(&self, scope: CatchUpScope) {
+        let _ = self.checkpoint_tx.send(WorkerNotification::CatchUp(scope));
     }
 
     /// Request a full sweep unless another sweep was triggered recently.
@@ -304,6 +314,27 @@ impl StreamWorkerHandle {
     }
 }
 
+/// Which tracked transcripts a catch-up re-reads.
+#[derive(Debug, Clone)]
+pub enum CatchUpScope {
+    /// The transcript at this path (the agent reported its turn ended).
+    Transcript(PathBuf),
+    /// Transcripts last read for this repo's checkpoints (it committed).
+    Repo(PathBuf),
+}
+
+#[derive(Debug)]
+enum WorkerNotification {
+    Checkpoint(CheckpointNotification),
+    CatchUp(CatchUpScope),
+}
+
+/// Only transcripts read within this window are caught up: at most
+/// `CATCH_UP_MAX_STREAMS`, chosen from the `CATCH_UP_SCAN_LIMIT` newest.
+const CATCH_UP_WINDOW_SECS: i64 = 24 * 60 * 60;
+const CATCH_UP_MAX_STREAMS: usize = 32;
+const CATCH_UP_SCAN_LIMIT: usize = 256;
+
 #[derive(Debug, Clone)]
 struct CheckpointNotification {
     session_id: String,
@@ -326,7 +357,7 @@ struct StreamWorker {
     telemetry_handle: DaemonTelemetryWorkerHandle,
     shutdown_notify: Arc<Notify>,
     shutdown_flag: Arc<AtomicBool>,
-    checkpoint_rx: tokio::sync::mpsc::UnboundedReceiver<CheckpointNotification>,
+    checkpoint_rx: tokio::sync::mpsc::UnboundedReceiver<WorkerNotification>,
     sweep_rx: tokio::sync::mpsc::UnboundedReceiver<SweepRequest>,
     drain_rx: tokio::sync::mpsc::UnboundedReceiver<DrainRequest>,
     sweep_trigger_gate: SweepTriggerGate,
@@ -340,7 +371,7 @@ impl StreamWorker {
         telemetry_handle: DaemonTelemetryWorkerHandle,
         shutdown_notify: Arc<Notify>,
         shutdown_flag: Arc<AtomicBool>,
-        checkpoint_rx: tokio::sync::mpsc::UnboundedReceiver<CheckpointNotification>,
+        checkpoint_rx: tokio::sync::mpsc::UnboundedReceiver<WorkerNotification>,
         sweep_rx: tokio::sync::mpsc::UnboundedReceiver<SweepRequest>,
         drain_rx: tokio::sync::mpsc::UnboundedReceiver<DrainRequest>,
         sweep_trigger_gate: SweepTriggerGate,
@@ -419,7 +450,7 @@ impl StreamWorker {
                     }
                 }
                 Some(notification) = self.checkpoint_rx.recv() => {
-                    self.handle_checkpoint_notification(notification).await;
+                    self.handle_worker_notification(notification).await;
                 }
                 Some(request) = self.sweep_rx.recv() => {
                     self.handle_sweep_request(request, sweep_enabled).await;
@@ -470,7 +501,7 @@ impl StreamWorker {
         // Checkpoint and sweep requests use separate channels from the drain
         // barrier, so consume ingress that was already queued before the barrier.
         while let Ok(notification) = self.checkpoint_rx.try_recv() {
-            self.handle_checkpoint_notification(notification).await;
+            self.handle_worker_notification(notification).await;
         }
         while let Ok(sweep_request) = self.sweep_rx.try_recv() {
             self.handle_sweep_request(sweep_request, sweep_enabled)
@@ -636,6 +667,78 @@ impl StreamWorker {
     }
 
     /// Handle a checkpoint notification.
+    async fn handle_worker_notification(&mut self, notification: WorkerNotification) {
+        match notification {
+            WorkerNotification::Checkpoint(notification) => {
+                self.handle_checkpoint_notification(notification).await
+            }
+            WorkerNotification::CatchUp(scope) => self.handle_catch_up(scope),
+        }
+    }
+
+    fn handle_catch_up(&mut self, scope: CatchUpScope) {
+        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+        let since = chrono::Utc::now().timestamp() - CATCH_UP_WINDOW_SECS;
+        let (stream_path, repo) = match &scope {
+            CatchUpScope::Transcript(path) => (Some(canonical(path).display().to_string()), None),
+            CatchUpScope::Repo(path) => (None, Some(canonical(path))),
+        };
+        let records =
+            match self
+                .streams_db
+                .recent_streams(stream_path.as_deref(), since, CATCH_UP_SCAN_LIMIT)
+            {
+                Ok(records) => records,
+                Err(error) => {
+                    tracing::warn!(error = %error, "transcript catch-up query failed");
+                    return;
+                }
+            };
+        // Stored repo paths may be in a non-canonical form (e.g. macOS /var vs
+        // /private/var), so the repo is matched after canonicalizing both.
+        let records = records
+            .into_iter()
+            .filter(|record| {
+                repo.as_ref().is_none_or(|repo| {
+                    record
+                        .repo_work_dir
+                        .as_deref()
+                        .is_some_and(|dir| &canonical(Path::new(dir)) == repo)
+                })
+            })
+            .take(CATCH_UP_MAX_STREAMS);
+
+        let mut enqueued = 0usize;
+        for record in records {
+            let path = PathBuf::from(&record.stream_path);
+            if record.session_id == SHARED_STREAM_SESSION_ID
+                || self
+                    .in_flight
+                    .contains(&(path.clone(), record.stream_kind.clone()))
+                || !crate::daemon::sweep_coordinator::SweepCoordinator::is_file_stale(
+                    &path, &record,
+                )
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            self.priority_queue.push(ProcessingTask {
+                priority: Priority::Immediate,
+                session_id: record.session_id,
+                stream_kind: record.stream_kind,
+                tool: record.tool,
+                trace_id: None,
+                tool_use_id: None,
+                canonical_path: path,
+                repo_work_dir: record.repo_work_dir.map(PathBuf::from),
+                retry_count: 0,
+                next_retry_at: None,
+            });
+            enqueued += 1;
+        }
+        tracing::debug!(enqueued, "transcript catch-up enqueued");
+    }
+
     async fn handle_checkpoint_notification(&mut self, notification: CheckpointNotification) {
         let canonical_path = std::fs::canonicalize(&notification.stream_path)
             .unwrap_or_else(|_| notification.stream_path.clone());
@@ -1509,7 +1612,7 @@ mod scheduling_tests {
         TempDir,
         StreamWorker,
         Arc<Notify>,
-        tokio::sync::mpsc::UnboundedSender<CheckpointNotification>,
+        tokio::sync::mpsc::UnboundedSender<WorkerNotification>,
     ) {
         let temp = TempDir::new().unwrap();
         let db = Arc::new(StreamsDatabase::open(temp.path().join("streams.db")).unwrap());
@@ -1653,7 +1756,7 @@ mod scheduling_tests {
     async fn drain_processes_queued_checkpoint_notifications_before_completing() {
         let (temp, mut worker, _shutdown, checkpoint_tx) = make_worker();
         checkpoint_tx
-            .send(CheckpointNotification {
+            .send(WorkerNotification::Checkpoint(CheckpointNotification {
                 session_id: "session".to_string(),
                 tool: "unknown".to_string(),
                 trace_id: "trace".to_string(),
@@ -1662,7 +1765,7 @@ mod scheduling_tests {
                 repo_work_dir: Some(temp.path().to_path_buf()),
                 external_session_id: "external".to_string(),
                 external_parent_session_id: None,
-            })
+            }))
             .unwrap();
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
 

@@ -553,6 +553,93 @@ fn test_vscode_copilot_caches_first_concrete_session_model() {
     assert_eq!(copilot_model(&commit), "copilot/claude-sonnet-5");
 }
 
+/// Task13c W35: VS Code's Copilot agent host runs the Copilot CLI runtime and
+/// writes `~/.copilot/session-state/<id>`. Its hook payload is CLI-shaped (no
+/// transcript path); only the session's `workspace.yaml` `client_name` tells
+/// VS Code apart from the CLI.
+fn checkpoint_copilot_runtime_edit(repo: &TestRepo, client_name: &str) -> std::path::PathBuf {
+    let session_id = "copilot-runtime-session";
+    let session_dir = repo
+        .test_home_path()
+        .join(".copilot")
+        .join("session-state")
+        .join(session_id);
+    fs::create_dir_all(&session_dir).unwrap();
+    fs::write(
+        session_dir.join("workspace.yaml"),
+        format!("id: {session_id}\nhost_type: github\nclient_name: {client_name}\n"),
+    )
+    .unwrap();
+    let events = [
+        json!({"type": "session.start", "data": {"producer": "copilot-agent", "selectedModel": "auto"}}),
+        json!({"type": "session.auto_mode_resolved", "data": {"chosenModel": "mai-code-2-flash"}}),
+        json!({"type": "assistant.message", "data": {"model": "mai-code-2-flash"}}),
+    ];
+    fs::write(
+        session_dir.join("events.jsonl"),
+        events.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+
+    let file_path = repo.path().join("w35.txt");
+    let patch = "*** Begin Patch\n*** Add File: w35.txt\n+alpha\n+beta\n+gamma\n*** End Patch\n";
+    for event_name in ["PreToolUse", "PostToolUse"] {
+        if event_name == "PostToolUse" {
+            fs::write(&file_path, "alpha\nbeta\ngamma\n").unwrap();
+        }
+        let hook = json!({
+            "hook_event_name": event_name,
+            "session_id": session_id,
+            "cwd": repo.path(),
+            "timestamp": 1_764_651_536_000u64,
+            "tool_name": "Edit",
+            "tool_use_id": "tool-w35",
+            "tool_input": patch,
+            "tool_result": {"result_type": "success"},
+        })
+        .to_string();
+        repo.git_ai(&["checkpoint", "github-copilot", "--hook-input", &hook])
+            .unwrap();
+    }
+    file_path
+}
+
+fn single_session_agent(commit: &crate::repos::test_repo::NewCommit) -> (String, String) {
+    let sessions = &commit.authorship_log.metadata.sessions;
+    assert_eq!(sessions.len(), 1, "expected exactly one session");
+    let agent = &sessions.values().next().unwrap().agent_id;
+    (agent.tool.clone(), agent.model.clone())
+}
+
+#[test]
+fn test_vscode_agent_host_edit_is_not_labelled_copilot_cli() {
+    let repo = TestRepo::new();
+    checkpoint_copilot_runtime_edit(&repo, "vscode-agent-host");
+    let commit = repo.stage_all_and_commit("VS Code agent edit").unwrap();
+    repo.filename("w35.txt")
+        .assert_committed_lines(crate::lines!["alpha".ai(), "beta".ai(), "gamma".ai()]);
+    assert_eq!(
+        single_session_agent(&commit),
+        ("github-copilot".to_string(), "mai-code-2-flash".to_string())
+    );
+}
+
+#[test]
+fn test_copilot_cli_edit_keeps_cli_label() {
+    let repo = TestRepo::new();
+    checkpoint_copilot_runtime_edit(&repo, "github/cli");
+    let commit = repo.stage_all_and_commit("Copilot CLI edit").unwrap();
+    repo.filename("w35.txt")
+        .assert_committed_lines(crate::lines!["alpha".ai(), "beta".ai(), "gamma".ai()]);
+    assert_eq!(
+        single_session_agent(&commit),
+        (
+            "github-copilot-cli".to_string(),
+            "mai-code-2-flash".to_string()
+        )
+    );
+}
+
 crate::reuse_tests_in_worktree!(
     test_github_copilot_human_checkpoint_before_edit,
     test_github_copilot_human_checkpoint_scoped_to_files,
@@ -563,4 +650,6 @@ crate::reuse_tests_in_worktree!(
     test_vscode_copilot_uses_selected_model_in_authorship,
     test_vscode_copilot_auto_uses_resolved_model,
     test_vscode_copilot_caches_first_concrete_session_model,
+    test_vscode_agent_host_edit_is_not_labelled_copilot_cli,
+    test_copilot_cli_edit_keeps_cli_label,
 );

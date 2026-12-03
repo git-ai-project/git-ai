@@ -7386,6 +7386,13 @@ impl ActorDaemonCoordinator {
                 continue;
             }
             self.trigger_transcript_sweep(trigger);
+            // W21 backstop: also catch up this repo's tracked transcripts,
+            // which the (possibly disabled) sweep may not cover.
+            if let (Some(worker), Some(worktree)) = (&self.stream_worker, cmd.worktree.as_ref()) {
+                worker.catch_up(crate::daemon::stream_worker::CatchUpScope::Repo(
+                    worktree.clone(),
+                ));
+            }
         }
 
         Ok(())
@@ -8050,6 +8057,14 @@ impl ActorDaemonCoordinator {
                         })
                 {
                     tracing::debug!("failed to persist bash hook attempt start: {}", e);
+                }
+                Ok(ControlResponse::ok(None, None))
+            }
+            ControlRequest::TranscriptCatchUp { transcript_path } => {
+                if let Some(worker) = &self.stream_worker {
+                    worker.catch_up(crate::daemon::stream_worker::CatchUpScope::Transcript(
+                        PathBuf::from(transcript_path),
+                    ));
                 }
                 Ok(ControlResponse::ok(None, None))
             }

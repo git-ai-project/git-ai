@@ -24,9 +24,10 @@ pub fn extract_model(
     session_id: Option<&str>,
 ) -> Result<Option<String>, StreamError> {
     match format {
-        StreamFormat::ClaudeJsonl
-        | StreamFormat::CopilotEventStreamJsonl
-        | StreamFormat::GeminiJsonl => extract_model_from_jsonl_tail(path),
+        StreamFormat::ClaudeJsonl | StreamFormat::GeminiJsonl => {
+            extract_model_from_jsonl_tail(path)
+        }
+        StreamFormat::CopilotEventStreamJsonl => extract_copilot_cli_model(path),
         StreamFormat::CopilotSessionJson => extract_model_from_copilot_session_json(path),
         StreamFormat::CodexJsonl => Ok(extract_codex_model(path)),
         StreamFormat::AmpThreadJson => extract_model_from_amp_thread_json(path),
@@ -223,6 +224,56 @@ fn extract_model_from_jsonl_line(line: &str) -> Option<String> {
     }
 
     None
+}
+
+/// Copilot CLI opens a session with `session.model_change` = `auto` and names
+/// the model it resolved to in later events. Those resolved models win (newest
+/// first); `auto` is returned only when none exists in the scanned window.
+fn extract_copilot_cli_model(path: &Path) -> Result<Option<String>, StreamError> {
+    let Ok(mut file) = File::open(path) else {
+        return Ok(None);
+    };
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_size > 0
+        && let BackwardScan::Found(model) = scan_jsonl_backward_for_model(
+            &mut file,
+            file_size,
+            JSONL_SCAN_CHUNK_BYTES,
+            JSONL_SCAN_MAX_BYTES,
+            copilot_cli_resolved_model_from_bytes,
+        )
+    {
+        return Ok(Some(model));
+    }
+    extract_model_from_jsonl_tail(path)
+}
+
+fn copilot_cli_resolved_model_from_bytes(line: &[u8]) -> Option<String> {
+    if !may_hold_model(line) {
+        return None;
+    }
+    let json: serde_json::Value = serde_json::from_slice(line).ok()?;
+    let data = json.get("data");
+    let field = |path: &[&str]| {
+        path.iter()
+            .try_fold(data?, |value, key| value.get(*key))
+            .and_then(|v| v.as_str())
+    };
+    let model = match json.get("type").and_then(|v| v.as_str())? {
+        "assistant.message" | "tool.execution_start" | "tool.execution_complete" => {
+            field(&["model"])
+        }
+        "session.auto_mode_resolved" => field(&["chosenModel"]),
+        "session.usage_record" => field(&["usage", "model"]),
+        "session.shutdown" | "session.usage_checkpoint" => field(&["currentModel"]),
+        "session.model_change" => field(&["newModel"]),
+        _ => None,
+    }?
+    .trim();
+    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    Some(model.to_string())
 }
 
 fn extract_copilot_model_change_from_jsonl_head(path: &Path) -> Option<String> {
@@ -1519,6 +1570,112 @@ mod tests {
             scan_jsonl_backward_for_model(&mut handle, size, 16, size, model_from_jsonl_bytes),
             BackwardScan::Found("claude-haiku-5-5".to_string())
         );
+    }
+
+    // --- Task13c W26: Copilot CLI resolves `auto` to a real model later ---
+
+    fn copilot_jsonl(events: &[serde_json::Value]) -> tempfile::NamedTempFile {
+        let content: String = events.iter().map(|event| format!("{event}\n")).collect();
+        jsonl_file(&content)
+    }
+
+    fn copilot_cli_model(file: &tempfile::NamedTempFile) -> Option<String> {
+        extract_model(file.path(), StreamFormat::CopilotEventStreamJsonl, None).unwrap()
+    }
+
+    #[test]
+    fn copilot_cli_auto_is_replaced_by_the_resolved_model() {
+        let file = copilot_jsonl(&[
+            serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
+            serde_json::json!({"type": "session.auto_mode_resolved", "data": {"chosenModel": "mai-code-2-flash"}}),
+            serde_json::json!({"type": "assistant.message", "data": {"model": "mai-code-2-flash", "content": "SENTINEL_PRIVATE_REPLY"}}),
+            serde_json::json!({"type": "user.message", "data": {"content": "SENTINEL_PRIVATE_PROMPT"}}),
+        ]);
+        assert_eq!(
+            copilot_cli_model(&file).as_deref(),
+            Some("mai-code-2-flash")
+        );
+    }
+
+    #[test]
+    fn copilot_cli_each_resolved_field_is_read() {
+        let cases = [
+            (
+                "assistant.message",
+                serde_json::json!({"model": "m1"}),
+                "m1",
+            ),
+            (
+                "tool.execution_start",
+                serde_json::json!({"model": "m2"}),
+                "m2",
+            ),
+            (
+                "tool.execution_complete",
+                serde_json::json!({"model": "m3"}),
+                "m3",
+            ),
+            (
+                "session.auto_mode_resolved",
+                serde_json::json!({"chosenModel": "m4"}),
+                "m4",
+            ),
+            (
+                "session.usage_record",
+                serde_json::json!({"usage": {"model": "m5"}}),
+                "m5",
+            ),
+            (
+                "session.shutdown",
+                serde_json::json!({"currentModel": "m6"}),
+                "m6",
+            ),
+            (
+                "session.usage_checkpoint",
+                serde_json::json!({"currentModel": "m7"}),
+                "m7",
+            ),
+        ];
+        for (event_type, data, expected) in cases {
+            let file = copilot_jsonl(&[
+                serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
+                serde_json::json!({"type": event_type, "data": data}),
+            ]);
+            assert_eq!(
+                copilot_cli_model(&file).as_deref(),
+                Some(expected),
+                "{event_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn copilot_cli_only_auto_stays_auto() {
+        let file = copilot_jsonl(&[
+            serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
+            serde_json::json!({"type": "user.message", "data": {"content": "hi"}}),
+        ]);
+        assert_eq!(copilot_cli_model(&file).as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn copilot_cli_newest_model_change_wins() {
+        let file = copilot_jsonl(&[
+            serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
+            serde_json::json!({"type": "assistant.message", "data": {"model": "mai-code-2-flash"}}),
+            serde_json::json!({"type": "session.model_change", "data": {"newModel": "gpt-5.5"}}),
+        ]);
+        assert_eq!(copilot_cli_model(&file).as_deref(), Some("gpt-5.5"));
+    }
+
+    #[test]
+    fn copilot_fields_do_not_change_claude_parsing() {
+        // A Claude transcript line shaped like a Copilot event keeps the old result.
+        let file = jsonl_file(&format!(
+            "{}\n",
+            serde_json::json!({"type": "assistant.message", "data": {"model": "not-claude"}})
+        ));
+        assert_eq!(claude_model(&file), None);
     }
 
     #[test]

@@ -65,7 +65,27 @@ impl ClaudeCodeInstaller {
             }
         }
 
-        (hooks_installed, hooks_up_to_date)
+        // Installs from before the Stop hook (W21) are not up to date.
+        let has_stop_hook = settings
+            .get("hooks")
+            .and_then(|h| h.get("Stop"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|blocks| {
+                blocks.iter().any(|block| {
+                    block
+                        .get("hooks")
+                        .and_then(|h| h.as_array())
+                        .is_some_and(|hooks| {
+                            hooks.iter().any(|hook| {
+                                hook.get("command")
+                                    .and_then(|c| c.as_str())
+                                    .is_some_and(is_git_ai_checkpoint_command)
+                            })
+                        })
+                })
+            });
+
+        (hooks_installed, hooks_up_to_date && has_stop_hook)
     }
 
     fn install_hooks_at(
@@ -96,9 +116,11 @@ impl ClaudeCodeInstaller {
         let mut merged = existing.clone();
         let mut hooks_obj = merged.get("hooks").cloned().unwrap_or_else(|| json!({}));
 
+        // Stop: turn end, so the daemon reads the rest of the transcript (W21).
         for (hook_type, desired_cmd) in &[
             ("PreToolUse", &pre_tool_cmd),
             ("PostToolUse", &post_tool_cmd),
+            ("Stop", &post_tool_cmd),
         ] {
             let mut hook_type_array = hooks_obj
                 .get(*hook_type)
@@ -256,7 +278,7 @@ impl ClaudeCodeInstaller {
 
         let mut changed = false;
 
-        for hook_type in &["PreToolUse", "PostToolUse"] {
+        for hook_type in &["PreToolUse", "PostToolUse", "Stop"] {
             if let Some(hook_type_array) =
                 hooks_obj.get_mut(*hook_type).and_then(|v| v.as_array_mut())
             {
@@ -460,7 +482,7 @@ mod tests {
         assert!(diff.is_some(), "should produce a diff");
 
         let settings = read_settings(&path);
-        for hook_type in &["PreToolUse", "PostToolUse"] {
+        for hook_type in &["PreToolUse", "PostToolUse", "Stop"] {
             let hooks = hooks_in_catch_all(&settings, hook_type);
             assert_eq!(hooks.len(), 1, "{hook_type}: expected 1 hook in catch-all");
             assert_eq!(
@@ -479,7 +501,8 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "hooks": {
                     "PreToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
-                    "PostToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
+                    "PostToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
+                    "Stop": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
                 }
             }))
             .unwrap(),
@@ -697,7 +720,8 @@ mod tests {
                 "PostToolUse": [{"matcher": "*", "hooks": [
                     {"type":"command","command": "my-audit-tool"},
                     {"type":"command","command": cmd}
-                ]}]
+                ]}],
+                "Stop": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
             }
         });
         fs::write(&path, serde_json::to_string_pretty(&before).unwrap()).unwrap();
@@ -978,7 +1002,8 @@ mod tests {
             serde_json::to_string_pretty(&json!({
                 "hooks": {
                     "PreToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
-                    "PostToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
+                    "PostToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
+                    "Stop": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
                 }
             }))
             .unwrap(),
@@ -989,7 +1014,7 @@ mod tests {
         assert!(diff.is_some());
 
         let settings = read_settings(&path);
-        for hook_type in &["PreToolUse", "PostToolUse"] {
+        for hook_type in &["PreToolUse", "PostToolUse", "Stop"] {
             let catch_all = hooks_in_catch_all(&settings, hook_type);
             assert!(
                 !catch_all.iter().any(|h| {
@@ -1154,12 +1179,32 @@ mod tests {
         let cmd = expected_cmd();
         let settings = json!({
             "hooks": {
-                "PreToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
+                "Stop": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
             }
         });
         let (installed, up_to_date) = ClaudeCodeInstaller::hook_status(&settings);
         assert!(installed);
         assert!(up_to_date);
+    }
+
+    /// Task13c W21: installs from before the Stop hook are not up to date, so
+    /// `git-ai install` adds the turn-end transcript catch-up.
+    #[test]
+    fn c4_git_ai_without_stop_hook_is_installed_but_not_up_to_date() {
+        let cmd = expected_cmd();
+        let settings = json!({
+            "hooks": {
+                "PreToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}],
+                "PostToolUse": [{"matcher": "*", "hooks": [{"type":"command","command": cmd}]}]
+            }
+        });
+        let (installed, up_to_date) = ClaudeCodeInstaller::hook_status(&settings);
+        assert!(installed);
+        assert!(
+            !up_to_date,
+            "missing Stop hook must not count as up to date"
+        );
     }
 
     #[test]

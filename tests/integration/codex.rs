@@ -1513,6 +1513,40 @@ fn test_codex_e2e_multi_tool_use_parallel_wrapper() {
     tracked_file.assert_lines_and_blame(crate::lines!["fn new_func() {}".ai(),]);
 }
 
+/// Task13c W36 (lead decision D22): the Codex desktop app runs in code mode and
+/// its file writes fire no PreToolUse/PostToolUse hook. Its Stop hook is
+/// accepted without an error but attributes nothing: lines stay Unknown rather
+/// than being assigned to Codex by timing.
+#[test]
+fn test_codex_stop_hook_is_accepted_and_attributes_nothing() {
+    use crate::repos::test_repo::TestRepo;
+    let repo = TestRepo::new();
+    fs::write(repo.path().join("w36-app.txt"), "alpha\nbeta\ngamma\n").unwrap();
+
+    let stop = json!({
+        "hook_event_name": "Stop",
+        "session_id": "codex-app-thread",
+        "turn_id": "turn-1",
+        "cwd": repo.path(),
+        "model": "gpt-6-luna",
+        "permission_mode": "default",
+        "stop_hook_active": false,
+        "transcript_path": null,
+        "last_assistant_message": "done",
+    })
+    .to_string();
+    repo.git_ai(&["checkpoint", "codex", "--hook-input", &stop])
+        .expect("Stop hook should be accepted");
+
+    repo.stage_all_and_commit("Code-mode write").unwrap();
+    repo.filename("w36-app.txt")
+        .assert_committed_lines(crate::lines![
+            "alpha".unattributed_human(),
+            "beta".unattributed_human(),
+            "gamma".unattributed_human(),
+        ]);
+}
+
 crate::reuse_tests_in_worktree!(
     test_codex_raw_event_fidelity,
     test_codex_preset_structured_hook_input,
@@ -1535,4 +1569,5 @@ crate::reuse_tests_in_worktree!(
     test_codex_e2e_namespaced_apply_patch_file_edit_full_cycle,
     test_codex_e2e_namespaced_exec_command_bash_full_cycle,
     test_codex_e2e_multi_tool_use_parallel_wrapper,
+    test_codex_stop_hook_is_accepted_and_attributes_nothing,
 );

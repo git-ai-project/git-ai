@@ -51,6 +51,17 @@ struct CheckpointDebugLogEntry<'a> {
     requests: &'a [CheckpointRequest],
 }
 
+/// A hook the preset rejected: only its event and key names, never values.
+#[derive(Serialize)]
+struct RejectedHookDebugLogEntry<'a> {
+    timestamp: String,
+    preset_name: &'a str,
+    trace_id: &'a str,
+    rejected: bool,
+    hook_event_name: Option<String>,
+    hook_input_keys: Vec<String>,
+}
+
 struct RepoContext {
     repo_work_dir: PathBuf,
     base_commit: BaseCommit,
@@ -192,7 +203,11 @@ pub fn execute_preset_checkpoint(
 
     let trace_id = generate_trace_id();
     let preset = super::presets::resolve_preset(preset_name)?;
-    let events = preset.parse(hook_input, &trace_id)?;
+    let events = preset.parse(hook_input, &trace_id).inspect_err(|_| {
+        if checkpoint_debug_log_enabled() {
+            write_rejected_hook_debug_log(preset_name, hook_input, &trace_id);
+        }
+    })?;
     let events_len = events.len();
 
     if perf {
@@ -219,14 +234,43 @@ pub fn execute_preset_checkpoint(
         requests.extend(new_requests);
     }
 
-    if config::Config::get()
-        .get_feature_flags()
-        .checkpoint_debug_log
-    {
+    if checkpoint_debug_log_enabled() {
         write_checkpoint_debug_log(preset_name, hook_input, &trace_id, events_len, &requests);
     }
 
     Ok(requests)
+}
+
+fn checkpoint_debug_log_enabled() -> bool {
+    config::Config::get()
+        .get_feature_flags()
+        .checkpoint_debug_log
+}
+
+fn write_rejected_hook_debug_log(preset_name: &str, hook_input: &str, trace_id: &str) {
+    let data = serde_json::from_str::<serde_json::Value>(hook_input).ok();
+    let mut hook_input_keys: Vec<String> = data
+        .as_ref()
+        .and_then(|data| data.as_object())
+        .map(|object| object.keys().cloned().collect())
+        .unwrap_or_default();
+    hook_input_keys.sort();
+    append_checkpoint_debug_log(&RejectedHookDebugLogEntry {
+        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        preset_name,
+        trace_id,
+        rejected: true,
+        hook_event_name: data
+            .as_ref()
+            .and_then(|data| {
+                super::presets::parse::optional_str_multi(
+                    data,
+                    &["hook_event_name", "hookEventName"],
+                )
+            })
+            .map(str::to_string),
+        hook_input_keys,
+    });
 }
 
 fn write_checkpoint_debug_log(
@@ -236,6 +280,17 @@ fn write_checkpoint_debug_log(
     event_count: usize,
     requests: &[CheckpointRequest],
 ) {
+    append_checkpoint_debug_log(&CheckpointDebugLogEntry {
+        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        preset_name,
+        hook_input,
+        trace_id,
+        event_count,
+        requests,
+    });
+}
+
+fn append_checkpoint_debug_log(entry: &impl Serialize) {
     let Some(internal_dir) = config::internal_dir_path() else {
         return;
     };
@@ -251,16 +306,7 @@ fn write_checkpoint_debug_log(
 
     cleanup_old_debug_logs(&log_dir);
 
-    let entry = CheckpointDebugLogEntry {
-        timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-        preset_name,
-        hook_input,
-        trace_id,
-        event_count,
-        requests,
-    };
-
-    let Ok(line) = serde_json::to_string(&entry) else {
+    let Ok(line) = serde_json::to_string(entry) else {
         return;
     };
 
@@ -309,6 +355,10 @@ fn execute_event(
         ParsedHookEvent::PostBashCall(e) => execute_post_bash_call(e),
         ParsedHookEvent::KnownHumanEdit(e) => execute_known_human_edit(e),
         ParsedHookEvent::UntrackedEdit(e) => execute_untracked_edit(e),
+        ParsedHookEvent::TranscriptCatchUp(e) => {
+            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path);
+            Ok(vec![])
+        }
     }
 }
 
