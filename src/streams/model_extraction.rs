@@ -23,7 +23,7 @@ pub fn extract_model(
     format: StreamFormat,
     session_id: Option<&str>,
 ) -> Result<Option<String>, StreamError> {
-    match format {
+    let model = match format {
         StreamFormat::ClaudeJsonl | StreamFormat::GeminiJsonl => {
             extract_model_from_jsonl_tail(path)
         }
@@ -35,7 +35,8 @@ pub fn extract_model(
         StreamFormat::CopilotOtelSqlite => extract_model_from_copilot_otel_sqlite(path, session_id),
         // Droid uses extract_model_from_droid_settings() with the settings path instead
         _ => Ok(None),
-    }
+    }?;
+    Ok(model.filter(|model| observed_model(model).is_some()))
 }
 
 /// Lead rule R-M1: agents send these words when they don't name a model. A closed
@@ -270,7 +271,7 @@ fn extract_model_from_jsonl_line(line: &str) -> Option<String> {
 
 /// Copilot CLI opens a session with `session.model_change` = `auto` and names
 /// the model it resolved to in later events. Those resolved models win (newest
-/// first); `auto` is returned only when none exists in the scanned window.
+/// first). `auto` itself is never a model (rule R-M1).
 fn extract_copilot_cli_model(path: &Path) -> Result<Option<String>, StreamError> {
     let Ok(mut file) = File::open(path) else {
         return Ok(None);
@@ -310,12 +311,8 @@ fn copilot_cli_resolved_model_from_bytes(line: &[u8]) -> Option<String> {
         "session.shutdown" | "session.usage_checkpoint" => field(&["currentModel"]),
         "session.model_change" => field(&["newModel"]),
         _ => None,
-    }?
-    .trim();
-    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    Some(model.to_string())
+    }?;
+    observed_model(model).map(str::to_string)
 }
 
 fn extract_copilot_model_change_from_jsonl_head(path: &Path) -> Option<String> {
@@ -1744,12 +1741,14 @@ mod tests {
     }
 
     #[test]
-    fn copilot_cli_only_auto_stays_auto() {
+    fn copilot_cli_only_auto_is_unknown() {
+        // Was `auto` (W26). Lead rule R-M1: a mode word is not a model, so a
+        // session that never resolves one has no model.
         let file = copilot_jsonl(&[
             serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
             serde_json::json!({"type": "user.message", "data": {"content": "hi"}}),
         ]);
-        assert_eq!(copilot_cli_model(&file).as_deref(), Some("auto"));
+        assert_eq!(copilot_cli_model(&file), None);
     }
 
     #[test]

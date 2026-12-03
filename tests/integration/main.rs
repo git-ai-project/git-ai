@@ -96,6 +96,7 @@ mod jetbrains_ide_types;
 mod log;
 mod merge_rebase;
 mod metrics_retry_idle;
+mod model_mode_words;
 mod multi_repo_workspace;
 mod non_utf8_files;
 mod notes_merge_mixed_fanout;
