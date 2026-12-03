@@ -233,18 +233,16 @@ fn add_tracking_row_at(db: &Path, conversation: &str, file: &Path, model: Option
     .unwrap();
 }
 
-/// The label of one `headless` edit, when the tracking database holds `models`
-/// for exactly this conversation and file.
+/// The label of one `headless` edit, when the tracking database holds `models`, in
+/// this order, for this conversation and file.
 fn label_with_tracked_models(models: &[Option<&str>]) -> String {
     let repo = TestRepo::new();
     create_tracking_db(&repo, TRACKING_SCHEMA);
-    let other_file = repo.canonical_path().join("other.txt");
     agent_edit(
         &repo,
         |file| {
-            // Never this edit's: another conversation, and another file.
+            // Another conversation's row for the same file is never used.
             add_tracking_row(&repo, "another", file, Some("other-model"));
-            add_tracking_row(&repo, CONVERSATION, &other_file, Some("other-model"));
             for model in models {
                 add_tracking_row(&repo, CONVERSATION, file, *model);
             }
@@ -266,14 +264,21 @@ fn test_headless_edit_uses_the_one_tracked_model() {
 }
 
 #[test]
-fn test_headless_edit_without_exactly_one_tracked_model_is_unknown() {
-    for models in [
-        &[][..],
-        &[Some("grok-4.6"), Some("grok-4.7")],
-        &[Some("default")],
-        &[None],
-    ] {
+fn test_headless_edit_without_a_real_tracked_model_is_unknown() {
+    for models in [&[][..], &[Some("default")], &[None]] {
         assert_eq!(label_with_tracked_models(models), "cursor::unknown");
+    }
+}
+
+/// Founder decision, 2026-12-03: when a chat names more than one model, record the
+/// best one available, not `unknown`.
+#[test]
+fn test_two_tracked_models_give_the_newest() {
+    for (older, newer) in [("grok-4.6", "grok-4.7"), ("grok-4.7", "grok-4.6")] {
+        assert_eq!(
+            label_with_tracked_models(&[Some(older), Some(newer)]),
+            format!("cursor::{newer}")
+        );
     }
 }
 
@@ -336,15 +341,22 @@ fn test_a_row_written_while_the_hook_runs_is_found() {
     assert_eq!(commit_label(&repo), "cursor::grok-4.6");
 }
 
-/// The user switched models in the same chat and edits the same file again. The
-/// earlier edit's row alone must never answer for this one.
+/// The user switched models in one chat and edits the same file again.
 #[test]
-fn test_an_earlier_edits_model_is_not_used_for_a_later_edit() {
-    for new_row in [None, Some("grok-4.7")] {
+fn test_after_a_model_switch_this_edits_own_row_wins() {
+    // (this edit's row, the label)
+    for (new_row, label) in [
+        (Some("grok-4.7"), "cursor::grok-4.7"),
+        // No row for this edit, or one without a model: the chat's latest model.
+        (None, "cursor::grok-4.6"),
+        (Some("default"), "cursor::grok-4.6"),
+    ] {
         let repo = TestRepo::new();
         create_tracking_db(&repo, TRACKING_SCHEMA);
         let file = repo.canonical_path().join("a.txt");
-        add_tracking_row(&repo, CONVERSATION, &file, Some("grok-4.6"));
+        let other_file = repo.canonical_path().join("other.txt");
+        add_tracking_row(&repo, CONVERSATION, &file, Some("grok-4.5"));
+        add_tracking_row(&repo, CONVERSATION, &other_file, Some("grok-4.6"));
         std::thread::sleep(std::time::Duration::from_millis(20));
         agent_edit(
             &repo,
@@ -355,7 +367,7 @@ fn test_an_earlier_edits_model_is_not_used_for_a_later_edit() {
             },
             json!({}),
         );
-        assert_eq!(commit_label(&repo), "cursor::unknown", "{new_row:?}");
+        assert_eq!(commit_label(&repo), label, "{new_row:?}");
     }
 }
 
