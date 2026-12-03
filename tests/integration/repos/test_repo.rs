@@ -227,7 +227,12 @@ impl DaemonProcess {
                         .expect("failed to clone daemon stderr log file"),
                 );
             for (key, value) in extra_env {
-                command.env(key, value);
+                if *key == TEST_HOME_METRICS_DB.0 {
+                    // Joining an absolute path keeps it as it is.
+                    command.env(key, test_home.join(value));
+                } else {
+                    command.env(key, value);
+                }
             }
             configure_test_home_env(&mut command, test_home);
             command
@@ -488,6 +493,12 @@ impl DaemonProcess {
         }
     }
 }
+
+/// Daemon env that keeps `metrics-db` in the test's own home. Without it, Windows
+/// ignores the test's `HOME` and the daemon writes to the real user's database.
+/// Relative to that home.
+pub const TEST_HOME_METRICS_DB: (&str, &str) =
+    ("GIT_AI_TEST_METRICS_DB_PATH", ".git-ai/internal/metrics-db");
 
 fn configure_test_home_env(command: &mut Command, test_home: &Path) {
     command.env("HOME", test_home);

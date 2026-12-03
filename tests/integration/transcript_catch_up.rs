@@ -3,7 +3,7 @@
 //! even with the periodic/commit sweep disabled: on the Claude `Stop` hook, and
 //! as a backstop when the repo commits.
 
-use crate::repos::test_repo::TestRepo;
+use crate::repos::test_repo::{TEST_HOME_METRICS_DB, TestRepo};
 use git_ai::streams::{StreamRecord, StreamsDatabase};
 use serde_json::json;
 use std::fs;
@@ -145,7 +145,7 @@ pub(crate) fn assert_fully_read_for(
 }
 
 pub(crate) fn repo_without_sweep() -> TestRepo {
-    TestRepo::new_with_daemon_env(&[("GIT_AI_TRANSCRIPT_SWEEP", "false")])
+    TestRepo::new_with_daemon_env(&[("GIT_AI_TRANSCRIPT_SWEEP", "false"), TEST_HOME_METRICS_DB])
 }
 
 #[test]

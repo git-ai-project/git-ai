@@ -1,0 +1,2 @@
+# `status_unit` compares these line by line; a Windows checkout must not add CRs.
+tests/fixtures/task2_e20_*.py text eol=lf
