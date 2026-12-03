@@ -216,7 +216,11 @@ fn create_tracking_db(repo: &TestRepo, schema: &str) {
 }
 
 fn add_tracking_row(repo: &TestRepo, conversation: &str, file: &Path, model: Option<&str>) {
-    let db = open_with_memory_limits(tracking_db(repo)).unwrap();
+    add_tracking_row_at(&tracking_db(repo), conversation, file, model);
+}
+
+fn add_tracking_row_at(db: &Path, conversation: &str, file: &Path, model: Option<&str>) {
+    let db = open_with_memory_limits(db).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -310,7 +314,52 @@ fn test_an_unexpected_tracking_database_gives_unknown() {
     assert!(!tracking_db(&repo).exists(), "never created by us");
 }
 
-/// Cursor is in the middle of a write: don't wait, don't trust the file.
+/// The lab run of 2026-12-03: Cursor wrote its row 128 ms after the file, just as
+/// the hook looked.
+#[test]
+fn test_a_row_written_while_the_hook_runs_is_found() {
+    let repo = TestRepo::new();
+    create_tracking_db(&repo, TRACKING_SCHEMA);
+    let mut cursor = None;
+    agent_edit(
+        &repo,
+        |file| {
+            let (db, file) = (tracking_db(&repo), file.to_path_buf());
+            cursor = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                add_tracking_row_at(&db, CONVERSATION, &file, Some("grok-4.6"));
+            }));
+        },
+        json!({}),
+    );
+    cursor.unwrap().join().unwrap();
+    assert_eq!(commit_label(&repo), "cursor::grok-4.6");
+}
+
+/// The user switched models in the same chat and edits the same file again. The
+/// earlier edit's row alone must never answer for this one.
+#[test]
+fn test_an_earlier_edits_model_is_not_used_for_a_later_edit() {
+    for new_row in [None, Some("grok-4.7")] {
+        let repo = TestRepo::new();
+        create_tracking_db(&repo, TRACKING_SCHEMA);
+        let file = repo.canonical_path().join("a.txt");
+        add_tracking_row(&repo, CONVERSATION, &file, Some("grok-4.6"));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        agent_edit(
+            &repo,
+            |file| {
+                if new_row.is_some() {
+                    add_tracking_row(&repo, CONVERSATION, file, new_row);
+                }
+            },
+            json!({}),
+        );
+        assert_eq!(commit_label(&repo), "cursor::unknown", "{new_row:?}");
+    }
+}
+
+/// Cursor is in the middle of a write that doesn't finish: don't trust the file.
 #[test]
 fn test_a_tracking_database_being_written_gives_unknown() {
     let repo = TestRepo::new();

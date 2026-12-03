@@ -9,7 +9,7 @@ use crate::streams::watermark::{ByteOffsetWatermark, WatermarkStrategy};
 use rusqlite::OpenFlags;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Where Cursor keeps the transcript of one reported conversation and workspace.
 ///
@@ -52,39 +52,58 @@ pub fn existing_transcript(path: &Path) -> Option<PathBuf> {
 /// Rows older than this are not read: the table has no index on the conversation.
 const TRACKED_MODEL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Cursor writes an edit's row about 0.1 s after the file, often while the
+/// `postToolUse` hook is already running.
+const TRACKED_ROW_WAIT: Duration = Duration::from_secs(1);
+const TRACKED_ROW_POLL: Duration = Duration::from_millis(25);
+
 /// The one real model that Cursor's own tracking database names for this
 /// conversation and every one of `files`; `None` for anything else.
+///
+/// Waits briefly until each file has a row written since its last change, so an
+/// earlier edit's row never answers alone for this edit. After a model switch on the
+/// same file there are then two models, which is `None`.
 ///
 /// Reads only the model column, read-only. `immutable` means no lock, so Cursor is
 /// never held up; a rollback journal next to the file means Cursor is writing, and
 /// then the file isn't trusted. The database is private to Cursor: a schema that
 /// doesn't match is an error, and every error is `None`.
-///
-/// Known limit (W46): a row can't be linked to its edit. If the user switches models
-/// in one chat and edits the same file again, and Cursor writes the new row late,
-/// only the earlier model is there and it is returned.
 pub fn tracked_model(home: &Path, conversation_id: &str, files: &[PathBuf]) -> Option<String> {
     let db_path = home.join(".cursor/ai-tracking/ai-code-tracking.db");
     let journal = db_path.with_extension("db-journal");
-    if !db_path.is_file() || journal.exists() {
+    if !db_path.is_file() || files.is_empty() {
         return None;
     }
-    let models = query_tracked_models(&db_path, conversation_id, files).ok()?;
-    tracing::debug!(models = models.len(), "read Cursor tracking models");
-    match models.as_slice() {
-        [Some(model)] if !journal.exists() => Some(model.clone()),
-        _ => None,
+    let deadline = Instant::now() + TRACKED_ROW_WAIT;
+    loop {
+        if !journal.exists() {
+            let models = query_tracked_models(&db_path, conversation_id, files);
+            if !journal.exists()
+                && let Some(models) = models.ok()?
+            {
+                tracing::debug!(models = models.len(), "read Cursor tracking models");
+                return match models.as_slice() {
+                    [model] => model.clone(),
+                    _ => None,
+                };
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(TRACKED_ROW_POLL);
     }
 }
 
-/// The distinct answers over `files`; a file without exactly one real model is `None`.
+/// The distinct answers over `files`; a file without exactly one real model answers
+/// `None`. No answers at all while a file has no row written since its last change.
 fn query_tracked_models(
     db_path: &Path,
     conversation_id: &str,
     files: &[PathBuf],
-) -> rusqlite::Result<Vec<Option<String>>> {
-    let mut uri = url::Url::from_file_path(db_path)
-        .map_err(|_| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
+) -> rusqlite::Result<Option<Vec<Option<String>>>> {
+    let invalid_path = |path: &Path| rusqlite::Error::InvalidPath(path.to_path_buf());
+    let mut uri = url::Url::from_file_path(db_path).map_err(|_| invalid_path(db_path))?;
     uri.set_query(Some("mode=ro&immutable=1"));
     let db = crate::sqlite::open_with_flags_and_memory_limits(
         uri.as_str(),
@@ -92,17 +111,27 @@ fn query_tracked_models(
     )?;
     let since = (chrono::Utc::now() - TRACKED_MODEL_WINDOW).timestamp_millis();
     let mut statement = db.prepare(
-        "SELECT DISTINCT model FROM ai_code_hashes \
-         WHERE createdAt >= ?1 AND conversationId = ?2 AND fileName = ?3",
+        "SELECT model, MAX(createdAt) >= ?4 FROM ai_code_hashes \
+         WHERE createdAt >= ?1 AND conversationId = ?2 AND fileName = ?3 GROUP BY model",
     )?;
     let mut answers = Vec::new();
     for file in files {
-        let models = statement
-            .query_map((since, conversation_id, file.to_string_lossy()), |row| {
-                row.get::<_, Option<String>>(0)
-            })?
+        let changed_at = fs::metadata(file)
+            .and_then(|metadata| metadata.modified())
+            .map_err(|_| invalid_path(file))?;
+        let changed_at = chrono::DateTime::<chrono::Utc>::from(changed_at).timestamp_millis();
+        let rows = statement
+            .query_map(
+                (since, conversation_id, file.to_string_lossy(), changed_at),
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, bool>(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let mut real = models.iter().flatten().filter_map(|m| observed_model(m));
+        if !rows.iter().any(|(_, is_new)| *is_new) {
+            return Ok(None);
+        }
+        let mut real = rows
+            .iter()
+            .filter_map(|(model, _)| observed_model(model.as_deref()?));
         let answer = match (real.next(), real.next()) {
             (Some(model), None) => Some(model.to_string()),
             _ => None,
@@ -111,7 +140,7 @@ fn query_tracked_models(
             answers.push(answer);
         }
     }
-    Ok(answers)
+    Ok(Some(answers))
 }
 
 /// Cursor agent that discovers conversations from Cursor storage.
