@@ -13,8 +13,10 @@ use unicode_normalization::UnicodeNormalization;
 use gix_index::entry::Stage;
 use regex::Regex;
 use std::cell::Cell;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1775,6 +1777,17 @@ impl Repository {
         to_ref: &str,
         pathspecs: Option<&HashSet<String>>,
     ) -> Result<HashMap<String, Vec<u32>>, GitAiError> {
+        self.diff_added_and_newline_only_lines(from_ref, to_ref, pathspecs)
+            .map(|(added, _)| added)
+    }
+
+    /// Like `diff_added_lines`, plus the lines whose only change is the final newline.
+    pub(crate) fn diff_added_and_newline_only_lines(
+        &self,
+        from_ref: &str,
+        to_ref: &str,
+        pathspecs: Option<&HashSet<String>>,
+    ) -> Result<(HashMap<String, Vec<u32>>, NewlineOnlyLines), GitAiError> {
         let mut args = self.global_args_for_exec();
         args.push("diff".to_string());
         args.push("-U0".to_string()); // Zero context lines
@@ -1790,7 +1803,7 @@ impl Repository {
         // index on macOS when core.precomposeunicode is false.
         let needs_post_filter = if let Some(paths) = pathspecs {
             if paths.is_empty() {
-                return Ok(HashMap::new());
+                return Ok(Default::default());
             }
             if paths.len() > MAX_PATHSPEC_ARGS || has_non_ascii_pathspec(paths) {
                 true
@@ -1808,14 +1821,15 @@ impl Repository {
         let output = exec_git_with_profile(&args, InternalGitProfile::PatchParse)?;
         let diff_output = String::from_utf8_lossy(&output.stdout);
 
-        let (mut result, _deleted_count) = parse_diff_added_lines(&diff_output)?;
+        let parsed = parse_diff_added_lines_internal(&diff_output);
+        let mut result = parsed.all_lines;
 
         if needs_post_filter && let Some(paths) = pathspecs {
             let nfc_paths: HashSet<String> = paths.iter().map(|s| s.nfc().collect()).collect();
             result.retain(|path, _| nfc_paths.contains(path));
         }
 
-        Ok(result)
+        Ok((result, parsed.newline_only_lines))
     }
 
     /// Like `diff_added_lines` but also returns the total number of deleted
@@ -3137,6 +3151,63 @@ pub fn parse_git_version(version_str: &str) -> Option<(u32, u32, u32)> {
     Some((major, minor, patch))
 }
 
+/// Per file: `(line in the new file, line in the old file)` of each line whose only change
+/// is the final newline. When several added lines could be the old last line, each is listed
+/// with the same old line.
+pub(crate) type NewlineOnlyLines = HashMap<String, Vec<(u32, u32)>>;
+
+/// Finds, within one diff hunk, the added line whose only change is the final newline.
+/// Git reports `X` -> `X\n` (and the reverse) as a removed plus an added line. Keeps hashes
+/// instead of line text so streamed diffs stay cheap in memory.
+#[derive(Default)]
+pub(crate) struct FinalNewlineMatcher {
+    old_start: u32,
+    removed: Vec<u64>,
+    old_final_line: Option<u64>,
+    last_added: Option<(u32, u64)>,
+}
+
+impl FinalNewlineMatcher {
+    pub(crate) fn new(old_start: u32) -> Self {
+        Self {
+            old_start,
+            ..Self::default()
+        }
+    }
+
+    /// Feed one hunk body line with its `+`, `-` or `\` prefix. `new_line` is the number an
+    /// added line has in the new file. Returns `(new line, old line)` once they are known.
+    pub(crate) fn feed(&mut self, line: &str, new_line: u32) -> Option<(u32, u32)> {
+        let text_hash = |text: &str| {
+            let mut hasher = DefaultHasher::new();
+            text.strip_suffix('\r').unwrap_or(text).hash(&mut hasher);
+            hasher.finish()
+        };
+        if let Some(text) = line.strip_prefix('-') {
+            self.removed.push(text_hash(text));
+        } else if let Some(text) = line.strip_prefix('+') {
+            let hash = text_hash(text);
+            self.last_added = Some((new_line, hash));
+            if self.old_final_line == Some(hash) {
+                return Some((new_line, self.old_start + self.removed.len() as u32 - 1));
+            }
+        } else if line.starts_with('\\') {
+            // "\ No newline at end of file" describes the line just before it.
+            if let Some((added_line, hash)) = self.last_added {
+                let mut matches = (0u32..).zip(&self.removed).filter(|(_, h)| **h == hash);
+                let (index, _) = matches.next()?;
+                // Several equal removed lines: which one this is stays unknown.
+                return matches
+                    .next()
+                    .is_none()
+                    .then_some((added_line, self.old_start + index));
+            }
+            self.old_final_line = self.removed.last().copied();
+        }
+        None
+    }
+}
+
 /// Parse git diff output to extract added line numbers per file
 ///
 /// Parses unified diff format hunk headers like:
@@ -3158,17 +3229,20 @@ fn parse_diff_added_lines(
 struct ParsedDiffAddedLines {
     all_lines: HashMap<String, Vec<u32>>,
     insertion_lines: HashMap<String, Vec<u32>>,
+    newline_only_lines: NewlineOnlyLines,
     total_deleted: usize,
 }
 
 struct ActiveDiffHunk {
     new_line: u32,
     is_pure_insertion: bool,
+    final_newline: FinalNewlineMatcher,
 }
 
 fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
     let mut result: HashMap<String, Vec<u32>> = HashMap::new();
     let mut insertion_lines: HashMap<String, Vec<u32>> = HashMap::new();
+    let mut newline_only_lines = NewlineOnlyLines::new();
     let mut current_file: Option<String> = None;
     let mut current_hunk: Option<ActiveDiffHunk> = None;
     let mut total_deleted: usize = 0;
@@ -3186,9 +3260,21 @@ fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
                 current_hunk = Some(ActiveDiffHunk {
                     new_line: new_start,
                     is_pure_insertion: old_count == 0,
+                    final_newline: FinalNewlineMatcher::new(
+                        crate::authorship::hunk_shift::parse_hunk_header(line)
+                            .map_or(0, |hunk| hunk.old_start),
+                    ),
                 });
             }
         } else if let Some(hunk) = current_hunk.as_mut() {
+            if let Some(lines) = hunk.final_newline.feed(line, hunk.new_line)
+                && let Some(ref file) = current_file
+            {
+                newline_only_lines
+                    .entry(file.clone())
+                    .or_default()
+                    .push(lines);
+            }
             if line.starts_with('+') {
                 if let Some(ref file) = current_file {
                     result.entry(file.clone()).or_default().push(hunk.new_line);
@@ -3222,6 +3308,7 @@ fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
     ParsedDiffAddedLines {
         all_lines: result,
         insertion_lines,
+        newline_only_lines,
         total_deleted,
     }
 }
@@ -3615,5 +3702,45 @@ mod tests {
         assert!(rewritten.iter().any(|arg| arg == "--no-textconv"));
         assert!(rewritten.iter().any(|arg| arg == "--no-color"));
         assert!(rewritten.iter().any(|arg| arg == "--no-relative"));
+    }
+
+    #[test]
+    fn finds_lines_whose_only_change_is_the_final_newline() {
+        const NO_NL: &str = "\\ No newline at end of file";
+        for (body, expected) in [
+            (
+                format!("@@ -2 +2,2 @@\n-X\n{NO_NL}\n+X\n+Y\n"),
+                Some((2, 2)),
+            ),
+            (
+                format!("@@ -2 +2,2 @@\n-X\n{NO_NL}\n+X\r\n+Y\r\n"),
+                Some((2, 2)),
+            ),
+            (format!("@@ -2 +2 @@\n-X\n+X\n{NO_NL}\n"), Some((2, 2))),
+            (
+                format!("@@ -2,2 +2 @@\n-X\n-Y\n{NO_NL}\n+X\n{NO_NL}\n"),
+                Some((2, 2)),
+            ),
+            (
+                format!("@@ -2,2 +4,3 @@\n-W\n-X\n{NO_NL}\n+A\n+X\n+B\n"),
+                Some((5, 3)),
+            ),
+            (format!("@@ -2 +2,2 @@\n-X\n{NO_NL}\n+X2\n+Y\n"), None),
+            (format!("@@ -2 +2 @@\n-X\n{NO_NL}\n+Z\n{NO_NL}\n"), None),
+            ("@@ -2 +2,2 @@\n-X\n+Z\n+X\n".to_string(), None),
+        ] {
+            let diff = format!("diff --git a/f b/f\n--- a/f\n+++ b/f\n{body}");
+            let parsed = parse_diff_added_lines_internal(&diff);
+            let found = parsed.newline_only_lines.get("f").map(|lines| lines[0]);
+            assert_eq!(found, expected, "{body}");
+        }
+        let lines = |body: String| {
+            parse_diff_added_lines_internal(&format!("--- a/f\n+++ b/f\n{body}")).newline_only_lines
+        };
+        // `}` inserted before the final `}`: both are candidates for old line 2.
+        let duplicate = lines(format!("@@ -2 +2,3 @@\n-}}\n{NO_NL}\n+x\n+}}\n+}}\n"));
+        assert_eq!(duplicate["f"], [(3, 2), (4, 2)]);
+        // Two equal removed lines: the old line is ambiguous.
+        assert!(lines(format!("@@ -1,3 +1 @@\n-}}\n-y\n-}}\n+}}\n{NO_NL}\n")).is_empty());
     }
 }

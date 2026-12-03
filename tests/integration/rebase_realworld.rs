@@ -20,7 +20,7 @@
 #![allow(dead_code)]
 use std::fs;
 
-use crate::repos::test_file::ExpectedLineExt;
+use crate::repos::test_file::{ExpectedLineExt, TestFile};
 use crate::repos::test_repo::TestRepo;
 use git_ai::authorship::authorship_log_serialization::AuthorshipLog;
 use git_ai::commands::blame::GitAiBlameOptions;
@@ -284,22 +284,19 @@ fn assert_accepted_lines_monotonic(repo: &TestRepo, ctx: &str, chain: &[String])
     }
 }
 
+/// Matches the author *name* only: the email must not count (`test@example.com`
+/// contains "amp").
 fn is_ai_author(author: &str) -> bool {
-    const AI_NAMES: &[&str] = &[
-        "mock_ai",
-        "claude",
-        "continue-cli",
-        "gpt",
-        "copilot",
-        "cursor",
-        "codex",
-        "gemini",
-        "amp",
-        "windsurf",
-        "devin",
-    ];
-    let lower = author.to_lowercase();
-    AI_NAMES.iter().any(|name| lower.contains(name))
+    TestFile::is_ai_author_helper(author)
+}
+
+#[test]
+fn test_is_ai_author_ignores_email() {
+    assert!(!is_ai_author("Test User <test@example.com>"));
+    assert!(!is_ai_author("Test User"));
+    assert!(is_ai_author("amp"));
+    assert!(is_ai_author("mock_ai"));
+    assert!(is_ai_author("Claude <noreply@anthropic.com>"));
 }
 
 /// Assert line-level blame at a specific commit SHA.

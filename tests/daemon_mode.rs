@@ -3492,7 +3492,7 @@ fn daemon_late_cherry_pick_trace_uses_actual_destination_not_stale_commit_entry(
         "stale historical commit must not receive the cherry-pick note"
     );
     let mut file = repo.filename("picked.txt");
-    file.assert_lines_and_blame(lines!["base".ai(), "AI picked line".ai(),]);
+    file.assert_lines_and_blame(lines!["base".human(), "AI picked line".ai(),]);
 }
 
 #[test]

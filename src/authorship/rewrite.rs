@@ -7,7 +7,8 @@ use crate::error::GitAiError;
 use crate::git::notes_api;
 use crate::git::repo_state::is_valid_git_oid;
 use crate::git::repository::{
-    Repository, exec_git, exec_git_allow_nonzero, exec_git_stdin_streaming,
+    FinalNewlineMatcher, NewlineOnlyLines, Repository, exec_git, exec_git_allow_nonzero,
+    exec_git_stdin_streaming,
 };
 
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -34,6 +35,7 @@ pub enum RewriteEvent {
 pub(crate) struct DiffTreeResult {
     pub hunks_by_file: HashMap<String, Vec<DiffHunk>>,
     pub added_lines_by_file: HashMap<String, Vec<u32>>,
+    pub newline_only_lines_by_file: NewlineOnlyLines,
     pub renames: Vec<(String, String)>,
 }
 
@@ -1439,6 +1441,8 @@ struct DiffTreeChunkParser {
     current_file: Option<String>,
     current_rename_from: Option<String>,
     active_hunk_new_line: Option<u32>,
+    final_newline: FinalNewlineMatcher,
+    newline_only_lines_by_file: NewlineOnlyLines,
 }
 
 impl DiffTreeChunkParser {
@@ -1460,11 +1464,20 @@ impl DiffTreeChunkParser {
             && let Some(hunk) = parse_hunk_header(line)
         {
             self.active_hunk_new_line = Some(hunk.new_start);
+            self.final_newline = FinalNewlineMatcher::new(hunk.old_start);
             self.hunks_by_file
                 .entry(file.clone())
                 .or_default()
                 .push(hunk);
         } else if let Some(new_line) = self.active_hunk_new_line.as_mut() {
+            if let Some(lines) = self.final_newline.feed(line, *new_line)
+                && let Some(ref file) = self.current_file
+            {
+                self.newline_only_lines_by_file
+                    .entry(file.clone())
+                    .or_default()
+                    .push(lines);
+            }
             if line.starts_with('+') {
                 if let Some(ref file) = self.current_file {
                     self.added_lines_by_file
@@ -1491,6 +1504,7 @@ impl DiffTreeChunkParser {
         DiffTreeResult {
             hunks_by_file: self.hunks_by_file,
             added_lines_by_file: self.added_lines_by_file,
+            newline_only_lines_by_file: self.newline_only_lines_by_file,
             renames: self.renames,
         }
     }

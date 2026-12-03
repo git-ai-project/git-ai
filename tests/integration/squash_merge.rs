@@ -99,13 +99,12 @@ fn test_prepare_working_log_squash_with_main_changes() {
         .unwrap();
 
     // Verify both changes are present with correct attribution.
-    // "section 3" gets AI attribution because git's diff includes it in the hunk
-    // (its trailing newline changed when the AI line was appended after it).
+    // "section 3" stays human: the AI append only added its final newline.
     file.assert_lines_and_blame(crate::lines![
         "// Master update at top".human(),
         "section 1".human(),
         "section 2".human(),
-        "section 3".ai(),
+        "section 3".human(),
         "// AI feature addition at end".ai()
     ]);
 
@@ -115,8 +114,8 @@ fn test_prepare_working_log_squash_with_main_changes() {
         stats.git_diff_added_lines, 2,
         "Squash commit adds 2 lines from feature (includes newline)"
     );
-    assert_eq!(stats.ai_additions, 2, "2 AI lines from feature branch");
-    assert_eq!(stats.ai_accepted, 2, "2 AI lines accepted without edits");
+    assert_eq!(stats.ai_additions, 1, "1 AI line from feature branch");
+    assert_eq!(stats.ai_accepted, 1, "1 AI line accepted without edits");
     assert_eq!(
         stats.human_additions, 0,
         "0 human lines from feature branch"

@@ -41,7 +41,7 @@ fn test_blame_after_merge_with_ai_contributions() {
         "MAIN LINE 2".human(),
         "Base line 1".human(),
         "Base line 2".human(),
-        "Base line 3".ai(),
+        "Base line 3".human(),
         "FEATURE LINE 1".ai(),
         "FEATURE LINE 2".ai(),
     ]);
@@ -326,13 +326,14 @@ fn test_merge_conflict_ai_resolution_outside_session() {
     let _merge_commit = repo.stage_all_and_commit("merge resolved by AI").unwrap();
 
     // "class App:" was never in the conflict — it was identical on both branches → human.
-    // "    def feature(): pass" and "    def main(): pass" — the mock_ai checkpoint
-    // attributed the entire resolution to AI. The post-commit hook's working-log-based
+    // "    def feature(): pass" — added by the mock_ai checkpoint.
+    // "    def main(): pass" — human on main; the resolution only added its final newline.
+    // The post-commit hook's working-log-based
     // note (ground truth from checkpoint) takes precedence over any rewrite handler.
     file.assert_lines_and_blame(crate::lines![
         "class App:".human(),
         "    def feature(): pass".ai(),
-        "    def main(): pass".ai(),
+        "    def main(): pass".human(),
     ]);
 }
 

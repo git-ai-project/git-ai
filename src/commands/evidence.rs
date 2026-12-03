@@ -112,6 +112,30 @@ fn sync_opencode_with_runtime(
     })
 }
 
+/// The evidence mapping reads only OpenCode 1.x rows. A 2.x session would map to zero events
+/// and look like a successful sync, so refuse it. The message carries counts only.
+fn refuse_v2_session(arguments: &SyncArguments) -> Result<(), GitAiError> {
+    use crate::streams::agents::opencode::{is_v2_session, open_sqlite_readonly};
+
+    // An unreadable database is reported by the reader itself.
+    let Ok(connection) = open_sqlite_readonly(&arguments.database) else {
+        return Ok(());
+    };
+    if !is_v2_session(&connection, &arguments.external_session_id) {
+        return Ok(());
+    }
+    let messages: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM session_message WHERE session_id = ?1",
+            [&arguments.external_session_id],
+            |row| row.get(0),
+        )
+        .unwrap_or(0);
+    Err(GitAiError::Generic(format!(
+        "OpenCode 2.x sessions are not supported yet; {messages} messages were not read and nothing was uploaded"
+    )))
+}
+
 fn sync_opencode_with_runtime_and_upload<Upload>(
     arguments: SyncArguments,
     runtime: &MetricDeliveryRuntime,
@@ -120,6 +144,7 @@ fn sync_opencode_with_runtime_and_upload<Upload>(
 where
     Upload: FnMut(&ApiContext, &OpenCodeEvidenceBatch) -> Result<u16, GitAiError>,
 {
+    refuse_v2_session(&arguments)?;
     let binding = runtime
         .bind_evidence_repository(&arguments.repository_url)
         .map_err(|error| {
@@ -336,5 +361,45 @@ mod tests {
         )
         .unwrap();
         assert_eq!(replay, result);
+
+        // An upgraded database holds both formats. The 2.x session is refused before any
+        // upload; the 1.x session next to it still syncs.
+        let database = temp.path().join("opencode.db");
+        crate::sqlite::open_with_memory_limits(&database)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, model TEXT);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT,
+                     seq INTEGER, time_created INTEGER, time_updated INTEGER, data TEXT);
+                 INSERT INTO session_v2 VALUES ('session-v2-secret', NULL, NULL);
+                 INSERT INTO session_message VALUES
+                     ('m1', 'session-v2-secret', 'user', 1, 1, 1, '{\"text\":\"private\"}'),
+                     ('m2', 'session-v2-secret', 'assistant', 2, 2, 2, '{}');",
+            )
+            .unwrap();
+        let sync = |session: &str, uploads: &mut usize| {
+            sync_opencode_with_runtime_and_upload(
+                SyncArguments {
+                    database: database.clone(),
+                    external_session_id: session.to_string(),
+                    repository_url: "https://github.com/example/repo".to_string(),
+                },
+                &runtime,
+                |_, _| {
+                    *uploads += 1;
+                    Ok(202)
+                },
+            )
+        };
+        let mut uploads = 0;
+        let error = sync("session-v2-secret", &mut uploads)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(uploads, 0);
+        assert!(error.contains("OpenCode 2.x"), "{error}");
+        assert!(error.contains("2 messages"), "{error}");
+        assert!(!error.contains("secret") && !error.contains("private"));
+        assert!(!error.contains(database.to_str().unwrap()));
+        assert_eq!(sync("session-one", &mut uploads).unwrap(), result);
     }
 }

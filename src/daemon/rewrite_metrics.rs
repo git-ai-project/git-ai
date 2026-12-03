@@ -605,6 +605,7 @@ mod tests {
                 }],
             )]),
             added_lines_by_file: HashMap::new(),
+            newline_only_lines_by_file: HashMap::new(),
             renames: Vec::new(),
         };
         let commit = metric_commit("revert", &["source"], RewriteMetricOperation::Revert)
@@ -703,6 +704,7 @@ mod tests {
         let parent_diff = DiffTreeResult {
             hunks_by_file,
             added_lines_by_file: HashMap::new(),
+            newline_only_lines_by_file: HashMap::new(),
             renames: Vec::new(),
         };
         let commit = metric_commit("new", &["old"], RewriteMetricOperation::Rebase)

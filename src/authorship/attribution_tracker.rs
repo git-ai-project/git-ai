@@ -7,6 +7,7 @@ use crate::authorship::imara_diff_utils::{ByteDiff, ByteDiffOp, DiffOp, capture_
 use crate::authorship::move_detection::{DeletedLine, InsertedLine, detect_moves};
 use crate::authorship::working_log::CheckpointKind;
 use crate::error::GitAiError;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -570,6 +571,20 @@ impl AttributionTracker {
             .then(|| sort_attributions_for_transform(old_attributions));
         let old_attributions = sorted_old_storage.as_deref().unwrap_or(old_attributions);
 
+        // A change that only adds or removes the final newline never transfers ownership
+        // of that line. Diff both versions as if their last line were terminated, so `X`
+        // and `X\n` compare equal and the newline belongs to whoever owns the line.
+        let eol = final_line_terminator(old_content, new_content);
+        let terminated_old = terminate_final_line(old_content, eol);
+        let terminated_new = terminate_final_line(new_content, eol);
+        let new_content_len = new_content.len();
+        let extended_old_attributions = (terminated_old.len() > old_content.len())
+            .then(|| extend_final_attributions(old_attributions, old_content, eol));
+        let old_attributions = extended_old_attributions
+            .as_deref()
+            .unwrap_or(old_attributions);
+        let (old_content, new_content) = (terminated_old.as_ref(), terminated_new.as_ref());
+
         // AI and durable KnownHuman checkpoints both positively identify the author of
         // rewritten hunks. Force those hunks to Delete+Insert so token alignment cannot
         // preserve fragments of the previous attribution inside a replacement line.
@@ -596,7 +611,7 @@ impl AttributionTracker {
         };
 
         // Phase 4: Transform attributions through the diff
-        let new_attributions = self.transform_attributions(
+        let mut new_attributions = self.transform_attributions(
             &diff_result.diffs,
             old_attributions,
             current_author,
@@ -606,6 +621,9 @@ impl AttributionTracker {
             &diff_result.substantive_new_ranges,
             is_ai_checkpoint,
         );
+        if new_content.len() > new_content_len {
+            clamp_attributions(&mut new_attributions, new_content_len);
+        }
 
         // Phase 5: Merge and clean up
         Ok(self.merge_attributions(new_attributions))
@@ -1177,6 +1195,66 @@ impl AttributionTracker {
 
         merged
     }
+}
+
+/// The unterminated last line of `content`, if it has one.
+fn unterminated_final_line(content: &str) -> Option<&str> {
+    if content.is_empty() || content.ends_with('\n') {
+        return None;
+    }
+    content.rsplit('\n').next()
+}
+
+/// Pick the terminator that makes an unterminated last line comparable with the same
+/// line in the other version: CRLF when that version has it as a CRLF line, else LF.
+fn final_line_terminator(old_content: &str, new_content: &str) -> &'static str {
+    let has_crlf_line = |content: &str, line: &str| {
+        content
+            .split_inclusive('\n')
+            .any(|candidate| candidate.strip_suffix("\r\n") == Some(line))
+    };
+    let old_is_crlf =
+        unterminated_final_line(old_content).is_some_and(|line| has_crlf_line(new_content, line));
+    let new_is_crlf =
+        unterminated_final_line(new_content).is_some_and(|line| has_crlf_line(old_content, line));
+    if old_is_crlf || new_is_crlf {
+        "\r\n"
+    } else {
+        "\n"
+    }
+}
+
+fn terminate_final_line<'a>(content: &'a str, eol: &str) -> Cow<'a, str> {
+    if unterminated_final_line(content).is_some() {
+        Cow::Owned(format!("{content}{eol}"))
+    } else {
+        Cow::Borrowed(content)
+    }
+}
+
+/// Give the terminator appended to `content` to whoever owns the byte before it.
+/// An unowned last line keeps an unowned terminator.
+fn extend_final_attributions(
+    attributions: &[Attribution],
+    content: &str,
+    eol: &str,
+) -> Vec<Attribution> {
+    let mut extended = attributions.to_vec();
+    for attr in &mut extended {
+        if attr.start < attr.end && attr.end == content.len() {
+            attr.end += eol.len();
+        }
+    }
+    extended
+}
+
+/// Drop everything past `content_len`, keeping zero-length deletion markers inside it.
+fn clamp_attributions(attributions: &mut Vec<Attribution>, content_len: usize) {
+    attributions.retain_mut(|attr| {
+        let is_marker = attr.start == attr.end;
+        attr.end = attr.end.min(content_len);
+        attr.start < attr.end || (is_marker && attr.start <= content_len)
+    });
 }
 
 fn line_span_for_op(op: &DiffOp, for_old: bool) -> (usize, usize) {
@@ -2730,5 +2808,126 @@ mod tests {
         assert_eq!(metadata.len(), 2);
         assert_eq!(metadata[0].text, "hello");
         assert_eq!(metadata[1].text, "world");
+    }
+
+    /// Run one checkpoint and return the author of every line.
+    fn line_authors_after(
+        old: &str,
+        old_attributions: &[Attribution],
+        new: &str,
+        author: &str,
+        is_ai: bool,
+    ) -> Vec<String> {
+        let attributions = AttributionTracker::new()
+            .update_attributions_for_checkpoint(
+                old,
+                new,
+                old_attributions,
+                author,
+                TEST_TS + 1,
+                is_ai,
+            )
+            .unwrap();
+        for attr in &attributions {
+            assert!(attr.start <= attr.end && attr.end <= new.len(), "{attr:?}");
+        }
+        let lines = attributions_to_line_attributions_for_checkpoint(&attributions, new, is_ai);
+        (1..=new.lines().count() as u32)
+            .map(|n| {
+                lines
+                    .iter()
+                    .find(|l| l.start_line <= n && n <= l.end_line)
+                    .map(|l| l.author_id.clone())
+                    .unwrap_or_else(|| "human".to_string())
+            })
+            .collect()
+    }
+
+    /// (author of the checkpoint, is it an AI checkpoint)
+    const CHECKPOINT_AUTHORS: [(&str, bool); 3] =
+        [("s_new::t_new", true), ("h_new", false), ("human", false)];
+
+    #[test]
+    fn append_after_missing_final_newline_keeps_last_line_owner() {
+        for (author, is_ai) in CHECKPOINT_AUTHORS {
+            for owner in ["s_old::t_old", "h_old", "human"] {
+                for (old, new) in [
+                    ("one\nlast", "one\nlast\nadded"),
+                    ("one\nlast", "one\nlast\nadded\n"),
+                    ("one\r\nlast", "one\r\nlast\r\nadded"),
+                    ("one\né", "one\né\nadded\n"),
+                    // Whitespace-only last line: only the terminator is new.
+                    ("one\n  ", "one\n  \nadded\n"),
+                ] {
+                    let before = [Attribution::new(0, old.len(), owner.to_string(), TEST_TS)];
+                    assert_eq!(
+                        line_authors_after(old, &before, new, author, is_ai),
+                        [owner, owner, author],
+                        "{old:?} -> {new:?}, {owner} then {author}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn final_newline_only_change_never_changes_owner() {
+        for (author, is_ai) in CHECKPOINT_AUTHORS {
+            for owner in ["s_old::t_old", "h_old", "human"] {
+                for (old, new) in [
+                    ("one\nlast\n", "one\nlast"),
+                    ("one\nlast", "one\nlast\n"),
+                    ("one\r\nlast\r\n", "one\r\nlast"),
+                    ("one\r\nlast", "one\r\nlast\r\n"),
+                    // Deleting the last line also drops the previous line's newline.
+                    ("one\nlast\ngone", "one\nlast"),
+                    ("one\nlast\ngone\n", "one\nlast"),
+                ] {
+                    let before = [Attribution::new(0, old.len(), owner.to_string(), TEST_TS)];
+                    assert_eq!(
+                        line_authors_after(old, &before, new, author, is_ai),
+                        [owner, owner],
+                        "{old:?} -> {new:?}, {owner} then {author}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unattributed_last_line_stays_unattributed_when_terminated() {
+        let old = "known\nunknown";
+        let before = [Attribution::new(0, 6, "h_old".to_string(), TEST_TS)];
+        let after = AttributionTracker::new()
+            .update_attributions_for_checkpoint(
+                old,
+                "known\nunknown\nadded",
+                &before,
+                "s_new::t_new",
+                TEST_TS + 1,
+                true,
+            )
+            .unwrap();
+        assert!(
+            after.iter().all(|a| a.end <= 6 || a.start >= 14),
+            "nothing may own the unattributed line: {after:?}"
+        );
+    }
+
+    #[test]
+    fn edited_last_line_still_changes_owner_without_final_newline() {
+        for (author, is_ai) in [("s_new::t_new", true), ("h_new", false)] {
+            let old = "one\nlast";
+            let before = [Attribution::new(
+                0,
+                old.len(),
+                "s_old::t_old".to_string(),
+                TEST_TS,
+            )];
+            assert_eq!(
+                line_authors_after(old, &before, "one\nchanged\nadded", author, is_ai),
+                ["s_old::t_old", author, author]
+            );
+        }
     }
 }

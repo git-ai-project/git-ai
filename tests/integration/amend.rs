@@ -105,7 +105,7 @@ fn test_amend_add_lines_at_bottom() {
         "line 2".human(),
         "line 3".human(),
         "line 4".human(),
-        "line 5".ai(),
+        "line 5".human(),
         "// AI appended line 1".ai(),
         "// AI appended line 2".ai()
     ]);
@@ -296,9 +296,8 @@ fn test_amend_with_multiple_files_mixed_staging() {
 fn test_amend_with_partially_staged_ai_file() {
     let repo = TestRepo::new();
 
-    // Create initial commit with two lines: the first will stay human throughout,
-    // the second (last line) will be pulled into the AI hunk due to the trailing-newline
-    // boundary effect and correctly attributed to AI.
+    // Create initial commit with two lines. Both stay human: the AI append only adds a
+    // final newline to the second one.
     let mut file = repo.filename("code.txt");
     file.set_contents(crate::lines!["// Initial line", "// Human end"]);
     repo.stage_all_and_commit("Initial commit").unwrap();
@@ -342,12 +341,9 @@ fn test_amend_with_partially_staged_ai_file() {
     // Now commit the remaining unstaged lines
     repo.stage_all_and_commit("Add remaining AI lines").unwrap();
 
-    // "// Initial line" stays human — it's not in the same hunk as any AI insertion.
-    // "// Human end" becomes AI — it was the last line in the original file, so the
-    // diff places it in the same 1→N hunk as the AI additions (force_split applies).
     file.assert_lines_and_blame(crate::lines![
         "// Initial line".human(),
-        "// Human end".ai(),
+        "// Human end".human(),
         "// AI line 1".ai(),
         "// AI line 2".ai(),
         "// AI line 3".ai(),
@@ -399,7 +395,7 @@ fn test_amend_with_partially_staged_mixed_content() {
         "human line 2".human(),
         "// AI addition 1".ai(),
         "// AI addition 2".ai(),
-        "human end".ai(),
+        "human end".human(),
     ]);
 }
 
@@ -408,8 +404,8 @@ fn test_amend_with_partially_staged_mixed_content() {
 fn test_amend_with_unstaged_middle_section() {
     let repo = TestRepo::new();
 
-    // Initial commit with two lines: "// File header" stays human throughout;
-    // "// File footer" (last line) gets pulled into the AI hunk and becomes AI.
+    // Initial commit with two lines. Both stay human: the AI append only adds a final
+    // newline to "// File footer".
     let mut file = repo.filename("function.txt");
     file.set_contents(crate::lines!["// File header", "// File footer"]);
     repo.stage_all_and_commit("Initial commit").unwrap();
@@ -449,12 +445,9 @@ fn test_amend_with_unstaged_middle_section() {
     // Commit remaining (middle section)
     repo.stage_all_and_commit("Add middle section").unwrap();
 
-    // "// File header" stays human — not adjacent to any AI hunk boundary.
-    // "// File footer" becomes AI — it was the last line, so the diff places it in
-    // the same 1→N hunk as the AI additions (force_split applies).
     file.assert_lines_and_blame(crate::lines![
         "// File header".human(),
-        "// File footer".ai(),
+        "// File footer".human(),
         "// AI section 1 line 1".ai(),
         "// AI section 1 line 2".ai(),
         "// AI section 2 line 1".ai(),
