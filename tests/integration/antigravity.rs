@@ -1,7 +1,6 @@
 //! Task13e A2/A3: Antigravity's own hooks. Payloads and transcript records have
 //! the shape captured from `agy` 1.5.22 (step 0), with made-up values.
 
-use crate::lines;
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{NewCommit, TestRepo};
 use crate::transcript_catch_up::{append, assert_fully_read_for, drain, repo_without_sweep};
