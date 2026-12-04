@@ -18,7 +18,7 @@ use crate::git::repo_state::{
 use crate::git::repository::{
     Repository, discover_repository_in_path_no_git_exec, exec_git, exec_git_stdin,
 };
-use crate::git::sync_authorship::{fetch_authorship_notes, fetch_remote_from_args};
+use crate::git::sync_authorship::{fetch_background_notes, fetch_remote_from_args};
 use crate::utils::LockFile;
 use crate::{
     authorship::working_log::CheckpointKind,
@@ -1391,7 +1391,7 @@ fn apply_pull_notes_sync_side_effect(
         return crate::git::notes_api::warm_cache_for_remote(&repo, &remote);
     }
 
-    fetch_authorship_notes(&repo, &remote)?;
+    fetch_background_notes(&repo, &remote)?;
     Ok(())
 }
 
@@ -1414,7 +1414,7 @@ fn apply_clone_notes_sync_side_effect(worktree: &str) -> Result<(), GitAiError> 
         return crate::git::notes_api::warm_cache_for_remote(&repo, remote);
     }
 
-    fetch_authorship_notes(&repo, remote)?;
+    fetch_background_notes(&repo, remote)?;
     Ok(())
 }
 

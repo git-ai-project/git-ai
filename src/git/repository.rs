@@ -122,13 +122,15 @@ fn first_git_subcommand_index(args: &[String]) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalGitProfile {
     General,
+    /// Optional remote sync. Never use for source notes needed to finish a rewrite.
+    BackgroundNotes,
     PatchParse,
     NumstatParse,
     RawDiffParse,
 }
 
 fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Vec<String> {
-    if profile == InternalGitProfile::General {
+    if profile_options(profile).is_empty() {
         return args;
     }
 
@@ -138,7 +140,7 @@ fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Ve
 
     let should_drop = |arg: &str| -> bool {
         match profile {
-            InternalGitProfile::General => false,
+            InternalGitProfile::General | InternalGitProfile::BackgroundNotes => false,
             InternalGitProfile::PatchParse => {
                 arg == "--ext-diff"
                     || arg == "--textconv"
@@ -219,7 +221,7 @@ fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Ve
 
 fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
     match profile {
-        InternalGitProfile::General => &[],
+        InternalGitProfile::General | InternalGitProfile::BackgroundNotes => &[],
         InternalGitProfile::PatchParse => &[
             "--no-ext-diff",
             "--no-textconv",
@@ -249,7 +251,7 @@ fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
 
 #[doc(hidden)]
 pub fn args_with_internal_git_profile(args: &[String], profile: InternalGitProfile) -> Vec<String> {
-    if profile == InternalGitProfile::General {
+    if profile_options(profile).is_empty() {
         return args.to_vec();
     }
 
@@ -2734,7 +2736,8 @@ fn exec_git_allow_nonzero_with_profile_and_env(
         }
     }
 
-    let notes_transfer = is_notes_transfer(args) && crate::daemon::daemon_process_active();
+    let notes_transfer =
+        profile == InternalGitProfile::BackgroundNotes && crate::daemon::daemon_process_active();
     if notes_transfer {
         super::askpass::configure(&mut cmd);
     }
@@ -2819,20 +2822,6 @@ pub(crate) const INTERNAL_GIT_ENV_SET: &[(&str, &str)] = &[
     ("GIT_TRACE2_EVENT", "0"),
     ("GIT_TRACE2_PERF", "0"),
 ];
-
-fn is_notes_transfer(args: &[String]) -> bool {
-    let Some(spec) = args.last() else {
-        return false;
-    };
-    let op = if spec == super::refs::AI_AUTHORSHIP_PUSH_REFSPEC {
-        "push"
-    } else if spec.starts_with("+refs/notes/ai:refs/notes/ai-remote/") {
-        "fetch"
-    } else {
-        return false;
-    };
-    first_git_subcommand_index(args).is_some_and(|i| args[i] == op)
-}
 
 pub(crate) fn apply_internal_git_env(cmd: &mut Command) {
     for key in INTERNAL_GIT_ENV_REMOVE {
@@ -3379,21 +3368,6 @@ mod tests {
                 Some(Some((*value).to_string()))
             );
         }
-    }
-
-    #[test]
-    fn notes_transfer_only_matches_authorship_refspecs() {
-        let fetch = "+refs/notes/ai:refs/notes/ai-remote/origin";
-        let push = "refs/notes/ai:refs/notes/ai";
-        let matches = |op: &str, spec: &str| {
-            is_notes_transfer(&["-C", ".", op, "origin", spec].map(String::from))
-        };
-        assert!(matches("fetch", fetch));
-        assert!(matches("push", push));
-        assert!(!matches("push", fetch));
-        assert!(!matches("fetch", push));
-        assert!(!matches("fetch", "+refs/notes/ai:refs/heads/main"));
-        assert!(!matches("cat-file", push));
     }
 
     #[test]

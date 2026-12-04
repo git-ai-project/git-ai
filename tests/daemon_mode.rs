@@ -56,6 +56,55 @@ enum DaemonReadyOutcome {
 }
 
 #[test]
+fn cherry_pick_recovers_remote_only_credit_with_slow_silent_login() {
+    let upstream = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let temp = tempfile::tempdir().unwrap();
+    let helper = temp.path().join("askpass.sh");
+    fs::write(&helper, "#!/bin/sh\nsleep 0.45\necho fixture\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_ALLOW_PROTOCOL", "file:ext"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_ASKPASS", helper.to_str().unwrap()),
+        ("FIXTURE_REMOTE", upstream.path().to_str().unwrap()),
+    ]);
+    repo.git(&["commit", "--allow-empty", "-m", "base"])
+        .unwrap();
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    repo.stage_all_and_commit("source").unwrap();
+    let source = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["push", upstream.path().to_str().unwrap(), "refs/notes/ai"])
+        .unwrap();
+    repo.git(&["checkout", "-b", "target", "HEAD~1"]).unwrap();
+    repo.git(&["commit", "--allow-empty", "-m", "target parent"])
+        .unwrap();
+    repo.git_og(&["update-ref", "-d", "refs/notes/ai"]).unwrap();
+
+    // Exercise Git's real credential prompt and transfer over local pipes only.
+    fs::write(
+        repo.path().join("serve.sh"),
+        r#"printf 'protocol=https\nhost=localhost\nusername=fixture\n\n' |
+git -c credential.helper= credential fill >/dev/null || exit 1
+exec git upload-pack "$FIXTURE_REMOTE"
+"#,
+    )
+    .unwrap();
+    repo.git_og(&["remote", "add", "origin", "ext::sh serve.sh"])
+        .unwrap();
+    repo.git(&["cherry-pick", source.trim()]).unwrap();
+    repo.sync_daemon();
+    assert_ne!(source, repo.git_og(&["rev-parse", "HEAD"]).unwrap());
+    repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).unwrap();
+    file.assert_committed_lines(lines!["AI line".ai()]);
+}
+
+#[test]
 fn push_instead_of_literal_url_survives_unavailable_fetch_credentials() {
     let repo = TestRepo::new_with_daemon_env(&[
         ("GIT_ALLOW_PROTOCOL", "file:http"),

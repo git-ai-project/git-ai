@@ -7,7 +7,7 @@ use crate::{
     git::{cli_parser::ParsedGitInvocation, repository::exec_git},
 };
 
-use super::repository::Repository;
+use super::repository::{InternalGitProfile, Repository, exec_git_with_profile};
 
 #[cfg(windows)]
 fn disabled_hooks_config() -> &'static str {
@@ -221,6 +221,23 @@ pub fn fetch_authorship_notes(
     repository: &Repository,
     remote_name: &str,
 ) -> Result<NotesExistence, GitAiError> {
+    // A rewrite needs its source note now; a later sync cannot repair credit
+    // on the rewritten destination. Keep ordinary Git authentication here.
+    fetch_notes(repository, remote_name, InternalGitProfile::General)
+}
+
+pub(crate) fn fetch_background_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<NotesExistence, GitAiError> {
+    fetch_notes(repository, remote_name, InternalGitProfile::BackgroundNotes)
+}
+
+fn fetch_notes(
+    repository: &Repository,
+    remote_name: &str,
+    profile: InternalGitProfile,
+) -> Result<NotesExistence, GitAiError> {
     // Generate tracking ref for this remote
     let tracking_ref = tracking_ref_for_remote(remote_name);
 
@@ -237,7 +254,7 @@ pub fn fetch_authorship_notes(
         &fetch_refspec,
     );
 
-    if let Err(error) = exec_git(&fetch_authorship) {
+    if let Err(error) = exec_git_with_profile(&fetch_authorship, profile) {
         if is_missing_remote_notes_ref_error(&error) {
             return Ok(NotesExistence::NotFound);
         }
@@ -284,6 +301,8 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         return Ok(());
     }
 
+    let exec_git =
+        |args: &[String]| exec_git_with_profile(args, InternalGitProfile::BackgroundNotes);
     let mut last_error = None;
 
     for attempt in 0..PUSH_NOTES_MAX_ATTEMPTS {
@@ -298,7 +317,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         // The pre-push fetch remains best-effort, except when credentials are
         // unavailable: don't immediately prompt again. The next push retries
         // with current refs and credentials, not a detached stale operation.
-        if let Err(error) = fetch_authorship_notes(repository, remote_name)
+        if let Err(error) = fetch_background_notes(repository, remote_name)
             && matches!(&error, GitAiError::Generic(s)
                 if s == super::askpass::TIMEOUT_MARKER || s == super::askpass::UNAVAILABLE)
             && !has_distinct_push_url(repository, remote_name)
