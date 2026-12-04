@@ -3,8 +3,10 @@
 use crate::error::GitAiError;
 use crate::metrics::delivery::MetricDeliveryHealthBinding;
 use crate::security::activation::SecurityLeaseContext;
-use crate::security::delivery_queue::{SecurityRecordQueue, TailHealthObservation};
-use crate::security::records::{PermissionJoinTracker, project_numbat_record};
+use crate::security::claude_decisions::{CLAUDE_CODE, poll_noted_transcripts};
+use crate::security::codex_decisions::poll_noted_requests;
+use crate::security::delivery_queue::{SecurityRecordQueue, TailHealthObservation, ToolCall};
+use crate::security::records::{PermissionJoinTracker, ProjectedRecord, project_numbat_record};
 use crate::security::tail::{
     DEFAULT_MAX_ENTRIES_PER_POLL, TailEntryKind, delete_expired_rotations_except, read_available,
     rotate_if_due,
@@ -27,6 +29,7 @@ pub fn configured_records_path() -> Result<PathBuf, GitAiError> {
         })
 }
 
+/// Returns whether it read everything Numbat has written.
 pub fn poll_security_records(
     path: &Path,
     queue: &mut SecurityRecordQueue,
@@ -35,14 +38,15 @@ pub fn poll_security_records(
     repositories: &HashMap<String, String>,
     joins: &mut PermissionJoinTracker,
     now: u64,
-) -> Result<(), GitAiError> {
+) -> Result<bool, GitAiError> {
     if !path.try_exists()? {
-        return Ok(());
+        return Ok(true);
     }
     let checkpoint = queue.checkpoint()?;
     let read = read_available(path, &checkpoint, DEFAULT_MAX_ENTRIES_PER_POLL)?;
     let current_lease = leases.current();
     let mut projected = Vec::new();
+    let mut tool_calls = Vec::new();
     let mut counters = BTreeMap::<String, u64>::new();
     let mut last_valid_record_at: Option<i64> = None;
     let mut rejected_record = false;
@@ -110,8 +114,21 @@ pub fn poll_security_records(
                     ),
                     _ => false,
                 };
+                if current_lease.is_some() {
+                    tool_calls.extend(recorded_tool_call(&parsed, timestamp));
+                }
                 if !security_kind {
                     increment(&mut counters, "not_security_v2");
+                    continue;
+                }
+                // Claude Code's hooks report only decisions made without a person.
+                if parsed.get("source_agent").and_then(Value::as_str) == Some(CLAUDE_CODE)
+                    && matches!(
+                        parsed.get("event_type").and_then(Value::as_str),
+                        Some("permission.approved" | "permission.denied")
+                    )
+                {
+                    increment(&mut counters, "claude-code_decision_automatic");
                     continue;
                 }
                 let Some(current_lease) = current_lease.as_ref() else {
@@ -144,6 +161,10 @@ pub fn poll_security_records(
                 }
             }
         }
+    }
+    queue.record_tool_calls(&tool_calls)?;
+    for (record, _) in &mut projected {
+        join_recorded_tool_call(record, queue)?;
     }
     let local_date = Local::now().date_naive();
     let refs = projected
@@ -178,10 +199,40 @@ pub fn poll_security_records(
         Utc::now().date_naive(),
         queue.checkpoint()?.identity,
     )?;
+    Ok(read.entries.len() < DEFAULT_MAX_ENTRIES_PER_POLL)
+}
+
+fn recorded_tool_call(record: &Value, called_at: Option<DateTime<Utc>>) -> Option<ToolCall> {
+    let text = |key| record.get(key).and_then(Value::as_str);
+    if text("event_type").is_some_and(|event| event.starts_with("permission.")) {
+        return None;
+    }
+    Some(ToolCall {
+        session_id: text("session_id")?.to_string(),
+        tool_call_id: text("tool_call_id")?.to_string(),
+        called_at: called_at?,
+    })
+}
+
+/// A permission event is an exact match once Numbat recorded the same tool call
+/// of the same session on this machine, however long the person took to answer.
+pub(crate) fn join_recorded_tool_call(
+    record: &mut ProjectedRecord,
+    queue: &SecurityRecordQueue,
+) -> Result<(), GitAiError> {
+    let text = |key| record.json.get(key).and_then(Value::as_str);
+    if record.kind == "permission_event"
+        && let (Some(session_id), Some(tool_call_id), Some(at)) =
+            (text("session_id"), text("tool_call_id"), text("timestamp"))
+        && let Ok(at) = at.parse()
+        && queue.has_tool_call(session_id, tool_call_id, at)?
+    {
+        record.json["join"] = Value::from("exact");
+    }
     Ok(())
 }
 
-fn increment(counters: &mut BTreeMap<String, u64>, name: &str) {
+pub(crate) fn increment(counters: &mut BTreeMap<String, u64>, name: &str) {
     *counters.entry(name.to_string()).or_default() += 1;
 }
 
@@ -202,7 +253,7 @@ pub fn poll_configured_security_records(
             "retired Task6 security rows dropped"
         );
     }
-    poll_security_records(
+    let caught_up = poll_security_records(
         &configured_records_path()?,
         &mut queue,
         leases,
@@ -210,7 +261,13 @@ pub fn poll_configured_security_records(
         repositories,
         joins,
         now,
-    )
+    )?;
+    // A decision can only be joined to a tool call that has been read.
+    if caught_up {
+        poll_noted_transcripts(&mut queue, leases, binding, joins, now)?;
+        poll_noted_requests(&mut queue, leases, binding, joins, now)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

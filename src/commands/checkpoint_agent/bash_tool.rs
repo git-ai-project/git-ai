@@ -8,7 +8,7 @@ use crate::authorship::ignore::{
     load_linguist_generated_patterns_from_path,
 };
 use crate::authorship::working_log::AgentId;
-use crate::commands::checkpoint_agent::presets::TranscriptCatchUp;
+use crate::commands::checkpoint_agent::presets::{PermissionAsked, TranscriptCatchUp};
 use crate::daemon::control_api::{BashSnapshotQueryResponse, ControlRequest};
 use crate::daemon::{DaemonConfig, send_control_request, send_control_request_with_timeout};
 use crate::error::GitAiError;
@@ -1026,10 +1026,29 @@ pub(crate) fn signal_daemon_transcript_catch_up(event: TranscriptCatchUp) {
         transcript_path: event.transcript_path.to_string_lossy().to_string(),
         session_id: event.session_id,
         turn_usage: event.turn_usage,
+        permission_decisions: event.permission_decisions,
     };
     if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
     {
         tracing::debug!("Failed to signal transcript catch-up: {}", e);
+    }
+}
+
+/// Tell the daemon what an agent is about to ask. Never answers the question.
+pub(crate) fn signal_daemon_permission_asked(event: PermissionAsked) {
+    let Some(socket) = effective_daemon_socket() else {
+        return;
+    };
+    let request = ControlRequest::PermissionAsked {
+        transcript_path: event.transcript_path.to_string_lossy().to_string(),
+        session_id: event.session_id,
+        turn_id: event.turn_id,
+        tool_name: event.tool_name,
+        command: event.command,
+    };
+    if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
+    {
+        tracing::debug!("Failed to signal permission request: {}", e);
     }
 }
 

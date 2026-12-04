@@ -32,6 +32,7 @@ impl AgentPreset for AntigravityPreset {
                         )?),
                         session_id: None,
                         turn_usage: None,
+                        permission_decisions: false,
                     },
                 )]);
             }

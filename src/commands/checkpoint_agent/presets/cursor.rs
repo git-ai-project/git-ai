@@ -74,6 +74,7 @@ impl AgentPreset for CursorPreset {
                         transcript_path,
                         session_id: Some(generate_session_id(&conversation_id, "cursor")),
                         turn_usage: turn_usage(&data),
+                        permission_decisions: false,
                     })
                 })
                 .into_iter()

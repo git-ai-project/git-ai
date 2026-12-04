@@ -73,6 +73,7 @@ impl AgentPreset for ClaudePreset {
                         transcript_path: PathBuf::from(path),
                         session_id,
                         turn_usage: None,
+                        permission_decisions: !Self::is_grok_transcript_path(path),
                     })]
                 })
                 .unwrap_or_default());
@@ -372,5 +373,25 @@ mod tests {
         })
         .to_string();
         assert!(ClaudePreset.parse(&input, "t_test123456789a").is_err());
+    }
+
+    #[test]
+    fn only_a_claude_transcript_holds_permission_decisions() {
+        for (transcript_path, expected) in [
+            ("/home/user/.claude/projects/abc123.jsonl", true),
+            ("/home/user/.grok/agent-host/projects/p/abc123.jsonl", false),
+        ] {
+            let input = json!({
+                "transcript_path": transcript_path, "session_id": "sess-1",
+                "hook_event_name": "Stop"
+            });
+            let events = ClaudePreset
+                .parse(&input.to_string(), "t_test123456789a")
+                .unwrap();
+            let [ParsedHookEvent::TranscriptCatchUp(event)] = events.as_slice() else {
+                panic!("expected one catch-up, got {events:?}");
+            };
+            assert_eq!(event.permission_decisions, expected);
+        }
     }
 }

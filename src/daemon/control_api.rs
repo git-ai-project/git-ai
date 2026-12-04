@@ -112,6 +112,18 @@ pub enum ControlRequest {
         session_id: Option<String>,
         #[serde(default)]
         turn_usage: Option<serde_json::Value>,
+        #[serde(default)]
+        permission_decisions: bool,
+    },
+    /// An agent is about to ask for permission to run a command.
+    #[serde(rename = "permission.asked")]
+    PermissionAsked {
+        transcript_path: String,
+        session_id: String,
+        turn_id: String,
+        tool_name: String,
+        #[serde(default)]
+        command: Option<String>,
     },
     /// Wait for the daemon to finish all in-flight work and flush telemetry.
     #[serde(rename = "await")]

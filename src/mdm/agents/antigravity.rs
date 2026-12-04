@@ -14,8 +14,8 @@ const CHECKPOINT_ARGS: &str = "checkpoint antigravity --hook-input stdin";
 /// missing, or answers `{}`. These guards make every outcome silent and
 /// successful, so Git AI never decides anything for the user.
 /// `scripts/check-antigravity-empty-reply.py` checks a real `agy` against this.
-const UNIX_GUARD: &str = ">/dev/null 2>&1 || true";
-const WINDOWS_GUARD: &str = ">NUL 2>&1 || exit 0";
+pub(super) const UNIX_GUARD: &str = ">/dev/null 2>&1 || true";
+pub(super) const WINDOWS_GUARD: &str = ">NUL 2>&1 || exit 0";
 
 /// Seconds. `checkpoint antigravity` gives up by itself well before this (see
 /// `HOOK_TIME_BUDGET` in `git_ai_handlers`), because an overrun also blocks the edit.

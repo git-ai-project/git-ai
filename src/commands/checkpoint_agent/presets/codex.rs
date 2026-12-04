@@ -1,8 +1,8 @@
 use super::opencode::OpenCodePreset;
 use super::parse;
 use super::{
-    AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, StreamFormat, StreamSource,
+    AgentPreset, ParsedHookEvent, PermissionAsked, PostBashCall, PostFileEdit, PreBashCall,
+    PreFileEdit, PresetContext, StreamFormat, StreamSource,
 };
 use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
@@ -30,6 +30,18 @@ impl CodexPreset {
                     "session_id or thread_id not found in hook_input".to_string(),
                 )
             })
+    }
+
+    fn permission_asked(data: &serde_json::Value, session_id: String) -> Option<PermissionAsked> {
+        let tool_name = parse::optional_str(data, "tool_name")?;
+        let is_bash = bash_tool::classify_tool(Agent::Codex, tool_name) == ToolClass::Bash;
+        Some(PermissionAsked {
+            transcript_path: PathBuf::from(parse::optional_str(data, "transcript_path")?),
+            session_id,
+            turn_id: parse::optional_str(data, "turn_id")?.to_string(),
+            tool_name: tool_name.to_string(),
+            command: parse::bash_command_from_hook_input(data).filter(|_| is_bash),
+        })
     }
 
     fn resolve_transcript_path(data: &serde_json::Value, session_id: &str) -> Option<String> {
@@ -102,6 +114,12 @@ impl AgentPreset for CodexPreset {
             return Ok(vec![]);
         }
         let tool_name = parse::optional_str_multi(&data, &["tool_name", "toolName"]);
+        if hook_event == Some("PermissionRequest") {
+            return Ok(Self::permission_asked(&data, session_id)
+                .map(ParsedHookEvent::PermissionAsked)
+                .into_iter()
+                .collect());
+        }
         let tool_use_id =
             parse::optional_str_multi(&data, &["tool_use_id", "toolUseId"]).unwrap_or("bash");
 
@@ -605,5 +623,33 @@ mod tests {
         let result = CodexPreset.parse(&input, "t_test123456789a");
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Unsupported"));
+    }
+
+    #[test]
+    fn a_permission_request_for_a_command_keeps_its_session_and_turn() {
+        let ask = |tool_name: &str, turn_id: serde_json::Value| {
+            let input = json!({
+                "hook_event_name": "PermissionRequest", "cwd": "/project",
+                "session_id": "sess-1", "turn_id": turn_id, "tool_name": tool_name,
+                "tool_input": {"command": "mkdir a", "description": "why"},
+                "transcript_path": "/home/user/.codex/sessions/rollout.jsonl"
+            });
+            CodexPreset
+                .parse(&input.to_string(), "t_test123456789a")
+                .unwrap()
+        };
+        let events = ask("Bash", json!("turn-1"));
+        let [ParsedHookEvent::PermissionAsked(event)] = events.as_slice() else {
+            panic!("expected one permission request, got {events:?}");
+        };
+        assert_eq!(event.session_id, "sess-1");
+        assert_eq!(event.turn_id, "turn-1");
+        assert_eq!(event.command.as_deref(), Some("mkdir a"));
+        assert!(ask("Bash", json!(null)).is_empty());
+        let events = ask("mcp__server__tool", json!("turn-1"));
+        let [ParsedHookEvent::PermissionAsked(event)] = events.as_slice() else {
+            panic!("expected one permission request, got {events:?}");
+        };
+        assert_eq!(event.command, None);
     }
 }

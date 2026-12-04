@@ -8064,7 +8064,13 @@ impl ActorDaemonCoordinator {
                 transcript_path,
                 session_id,
                 turn_usage,
+                permission_decisions,
             } => {
+                if permission_decisions {
+                    crate::security::claude_decisions::note_transcript(PathBuf::from(
+                        &transcript_path,
+                    ));
+                }
                 if let Some(worker) = &self.stream_worker {
                     worker.catch_up(crate::daemon::stream_worker::CatchUpScope::Transcript {
                         path: PathBuf::from(transcript_path),
@@ -8072,6 +8078,37 @@ impl ActorDaemonCoordinator {
                         turn_usage,
                     });
                 }
+                Ok(ControlResponse::ok(None, None))
+            }
+            ControlRequest::PermissionAsked {
+                transcript_path,
+                session_id,
+                turn_id,
+                tool_name,
+                command,
+            } => {
+                let tool_call_id = crate::daemon::bash_history_db::BashHistoryDatabase::global()
+                    .ok()
+                    .and_then(|db| {
+                        db.lock()
+                            .ok()?
+                            .open_call_id("codex", &session_id, command.as_deref()?)
+                    });
+                crate::security::codex_decisions::note_request(
+                    crate::security::delivery_queue::PermissionRequest {
+                        row_id: 0,
+                        rollout_path: PathBuf::from(transcript_path),
+                        session_id,
+                        turn_id,
+                        tool_name,
+                        command_hash: command
+                            .as_deref()
+                            .map(crate::security::codex_decisions::command_hash),
+                        tool_call_id,
+                        requested_at: chrono::Utc::now(),
+                        outcome: None,
+                    },
+                );
                 Ok(ControlResponse::ok(None, None))
             }
             ControlRequest::BashHookAttemptEnd {

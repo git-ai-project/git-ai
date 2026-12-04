@@ -1,3 +1,4 @@
+use super::antigravity::{UNIX_GUARD, WINDOWS_GUARD};
 use crate::config::{CodexHooksFormat, Config};
 use crate::error::GitAiError;
 use crate::mdm::hook_installer::{HookCheckResult, HookInstaller, HookInstallerParams};
@@ -12,7 +13,9 @@ use toml::Value as TomlValue;
 use toml::map::Map;
 
 const CODEX_CHECKPOINT_CMD: &str = "checkpoint codex --hook-input stdin";
-const CODEX_HOOK_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "Stop"];
+const CODEX_DEFAULT_TIMEOUT_SECS: i64 = 600;
+const PERMISSION_HOOK_TIMEOUT_SECS: i64 = 5;
+const CODEX_HOOK_EVENTS: [&str; 4] = ["PreToolUse", "PermissionRequest", "PostToolUse", "Stop"];
 
 pub struct CodexInstaller;
 
@@ -27,6 +30,25 @@ impl CodexInstaller {
 
     fn desired_command(binary_path: &Path) -> String {
         format!("{} {}", binary_path.display(), CODEX_CHECKPOINT_CMD)
+    }
+
+    /// The command and timeout (seconds) of one event's hook. Codex reads the output
+    /// and exit code of `PermissionRequest` as an answer to its question, so that
+    /// hook is always silent and successful, and gives up quickly.
+    fn hook_command(event_name: &str, binary_path: &Path) -> (String, Option<i64>) {
+        let command = Self::desired_command(binary_path);
+        if event_name != "PermissionRequest" {
+            return (command, None);
+        }
+        let guard = if cfg!(windows) {
+            WINDOWS_GUARD
+        } else {
+            UNIX_GUARD
+        };
+        (
+            format!("{command} {guard}"),
+            Some(PERMISSION_HOOK_TIMEOUT_SECS),
+        )
     }
 
     fn parse_config_toml(content: &str) -> Result<TomlValue, GitAiError> {
@@ -101,6 +123,7 @@ impl CodexInstaller {
         match event {
             "PreToolUse" => "pre_tool_use",
             "PostToolUse" => "post_tool_use",
+            "PermissionRequest" => "permission_request",
             "Stop" => "stop",
             _ => unreachable!("unknown Codex hook event: {event}"),
         }
@@ -124,7 +147,11 @@ impl CodexInstaller {
         }
     }
 
-    fn compute_trust_hash(event_name_snake: &str, command: &str) -> Result<String, GitAiError> {
+    fn compute_trust_hash(
+        event_name_snake: &str,
+        command: &str,
+        timeout: Option<i64>,
+    ) -> Result<String, GitAiError> {
         let mut handler = Map::new();
         handler.insert("type".to_string(), TomlValue::String("command".to_string()));
         handler.insert("async".to_string(), TomlValue::Boolean(false));
@@ -132,7 +159,10 @@ impl CodexInstaller {
             "command".to_string(),
             TomlValue::String(command.to_string()),
         );
-        handler.insert("timeout".to_string(), TomlValue::Integer(600));
+        handler.insert(
+            "timeout".to_string(),
+            TomlValue::Integer(timeout.unwrap_or(CODEX_DEFAULT_TIMEOUT_SECS)),
+        );
 
         let mut identity = Map::new();
         identity.insert(
@@ -241,7 +271,6 @@ impl CodexInstaller {
             .ok_or_else(|| GitAiError::Generic("Codex config root must be a table".to_string()))?;
 
         // Add inline hooks to config.toml under [hooks] table
-        let desired_command = Self::desired_command(binary_path);
         let hooks_table = root
             .entry("hooks")
             .or_insert_with(|| TomlValue::Table(Map::new()));
@@ -314,12 +343,13 @@ impl CodexInstaller {
                 .and_then(|value| value.as_array_mut())
             {
                 let handler_idx = hooks_array.len();
+                let (command, timeout) = Self::hook_command(event_name, binary_path);
                 let mut hook_entry = Map::new();
                 hook_entry.insert("type".to_string(), TomlValue::String("command".to_string()));
-                hook_entry.insert(
-                    "command".to_string(),
-                    TomlValue::String(desired_command.clone()),
-                );
+                hook_entry.insert("command".to_string(), TomlValue::String(command));
+                if let Some(timeout) = timeout {
+                    hook_entry.insert("timeout".to_string(), TomlValue::Integer(timeout));
+                }
                 hooks_array.push(TomlValue::Table(hook_entry));
                 installed_positions.push((event_name, target_idx, handler_idx));
             }
@@ -345,7 +375,8 @@ impl CodexInstaller {
                 "{}:{}:{}:{}",
                 config_path_str, snake_name, group_idx, handler_idx
             );
-            let trust_hash = Self::compute_trust_hash(snake_name, &desired_command)?;
+            let (command, timeout) = Self::hook_command(event_name, binary_path);
+            let trust_hash = Self::compute_trust_hash(snake_name, &command, timeout)?;
 
             let mut entry = Map::new();
             entry.insert("enabled".to_string(), TomlValue::Boolean(true));
@@ -582,7 +613,6 @@ impl CodexInstaller {
             GitAiError::Generic("Codex hooks field must be a JSON object".to_string())
         })?;
 
-        let desired_command = Self::desired_command(binary_path);
         for event_name in CODEX_HOOK_EVENTS {
             let mut blocks = hooks_obj
                 .get(event_name)
@@ -611,10 +641,12 @@ impl CodexInstaller {
             let hooks_array = hooks.as_array_mut().ok_or_else(|| {
                 GitAiError::Generic("Codex hooks.json hooks entry must be an array".to_string())
             })?;
-            hooks_array.push(json!({
-                "type": "command",
-                "command": desired_command.clone(),
-            }));
+            let (command, timeout) = Self::hook_command(event_name, binary_path);
+            let mut hook = json!({"type": "command", "command": command});
+            if let Some(timeout) = timeout {
+                hook["timeout"] = json!(timeout);
+            }
+            hooks_array.push(hook);
 
             hooks_obj.insert(event_name.to_string(), JsonValue::Array(blocks));
         }
@@ -1169,14 +1201,46 @@ codex_hooks = true
     }
 
     #[test]
+    fn the_permission_hook_can_never_answer_codexs_question() {
+        let config = CodexInstaller::parse_config_toml("").unwrap();
+        let merged =
+            CodexInstaller::config_with_installed_hooks(&config, Path::new("/no/such/git-ai"))
+                .unwrap();
+        let hook = &merged["hooks"]["PermissionRequest"][0]["hooks"][0];
+        assert_eq!(hook["timeout"].as_integer(), Some(5));
+        let command = hook["command"].as_str().unwrap();
+        assert!(CodexInstaller::is_git_ai_codex_command(command));
+
+        // Even with a missing binary.
+        #[cfg(unix)]
+        {
+            let output = std::process::Command::new("/bin/sh")
+                .args(["-c", command])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        }
+
+        // Installing again changes nothing.
+        let again =
+            CodexInstaller::config_with_installed_hooks(&merged, Path::new("/no/such/git-ai"))
+                .unwrap();
+        assert_eq!(
+            again["hooks"]["PermissionRequest"],
+            merged["hooks"]["PermissionRequest"]
+        );
+    }
+
+    #[test]
     fn test_config_with_installed_hooks_adds_inline_hooks_for_all_events() {
         let existing = CodexInstaller::parse_config_toml("model = \"gpt-5\"\n").unwrap();
 
         let merged =
             CodexInstaller::config_with_installed_hooks(&existing, &test_binary_path()).unwrap();
 
-        let desired_cmd = CodexInstaller::desired_command(&test_binary_path());
         for event_name in CODEX_HOOK_EVENTS {
+            let (desired_cmd, _) = CodexInstaller::hook_command(event_name, &test_binary_path());
             let blocks = merged
                 .get("hooks")
                 .and_then(|h| h.get(event_name))
@@ -2237,11 +2301,13 @@ codex_hooks = true
         let hash1 = CodexInstaller::compute_trust_hash(
             "pre_tool_use",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         let hash2 = CodexInstaller::compute_trust_hash(
             "pre_tool_use",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         assert_eq!(hash1, hash2);
@@ -2254,16 +2320,19 @@ codex_hooks = true
         let hash_pre = CodexInstaller::compute_trust_hash(
             "pre_tool_use",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         let hash_post = CodexInstaller::compute_trust_hash(
             "post_tool_use",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         let hash_stop = CodexInstaller::compute_trust_hash(
             "stop",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         assert_ne!(hash_pre, hash_post);
@@ -2276,11 +2345,13 @@ codex_hooks = true
         let hash1 = CodexInstaller::compute_trust_hash(
             "pre_tool_use",
             "/usr/local/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         let hash2 = CodexInstaller::compute_trust_hash(
             "pre_tool_use",
             "/opt/bin/git-ai checkpoint codex --hook-input stdin",
+            None,
         )
         .unwrap();
         assert_ne!(hash1, hash2);
