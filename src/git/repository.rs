@@ -2734,7 +2734,20 @@ fn exec_git_allow_nonzero_with_profile_and_env(
         }
     }
 
-    cmd.output().map_err(GitAiError::IoError)
+    let notes_transfer = is_notes_transfer(args) && crate::daemon::daemon_process_active();
+    if notes_transfer {
+        super::askpass::configure(&mut cmd);
+    }
+    let output = cmd.output().map_err(GitAiError::IoError)?;
+    if notes_transfer && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for marker in [super::askpass::TIMEOUT_MARKER, super::askpass::UNAVAILABLE] {
+            if stderr.lines().any(|line| line == marker) {
+                return Err(GitAiError::Generic(marker.into()));
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Spawn a git command with stdout piped and stderr inherited.
@@ -2807,15 +2820,21 @@ pub(crate) const INTERNAL_GIT_ENV_SET: &[(&str, &str)] = &[
     ("GIT_TRACE2_PERF", "0"),
 ];
 
+fn is_notes_transfer(args: &[String]) -> bool {
+    let Some(spec) = args.last() else {
+        return false;
+    };
+    let op = if spec == super::refs::AI_AUTHORSHIP_PUSH_REFSPEC {
+        "push"
+    } else if spec.starts_with("+refs/notes/ai:refs/notes/ai-remote/") {
+        "fetch"
+    } else {
+        return false;
+    };
+    first_git_subcommand_index(args).is_some_and(|i| args[i] == op)
+}
+
 pub(crate) fn apply_internal_git_env(cmd: &mut Command) {
-    if crate::daemon::daemon_process_active() {
-        // A background fetch waiting for input holds a shared side-effect
-        // permit. Keep credential helpers, but disable interactive fallback.
-        // Empty (not unset) masks both core.askPass and SSH_ASKPASS in Git.
-        cmd.env("GIT_ASKPASS", "")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never");
-    }
     for key in INTERNAL_GIT_ENV_REMOVE {
         cmd.env_remove(key);
     }
@@ -3363,7 +3382,22 @@ mod tests {
     }
 
     #[test]
-    fn foreground_internal_git_preserves_credential_prompt_settings() {
+    fn notes_transfer_only_matches_authorship_refspecs() {
+        let fetch = "+refs/notes/ai:refs/notes/ai-remote/origin";
+        let push = "refs/notes/ai:refs/notes/ai";
+        let matches = |op: &str, spec: &str| {
+            is_notes_transfer(&["-C", ".", op, "origin", spec].map(String::from))
+        };
+        assert!(matches("fetch", fetch));
+        assert!(matches("push", push));
+        assert!(!matches("push", fetch));
+        assert!(!matches("fetch", push));
+        assert!(!matches("fetch", "+refs/notes/ai:refs/heads/main"));
+        assert!(!matches("cat-file", push));
+    }
+
+    #[test]
+    fn ordinary_internal_git_preserves_credential_prompt_settings() {
         let mut cmd = Command::new("git");
         apply_internal_git_machine_env(&mut cmd);
         for key in ["GIT_ASKPASS", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE"] {

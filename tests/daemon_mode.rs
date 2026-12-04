@@ -55,6 +55,104 @@ enum DaemonReadyOutcome {
     Fatal(String),
 }
 
+#[test]
+fn failed_notes_fetch_moves_pending_working_log_after_fast_forward_pull() {
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_NOTES_BACKEND_KIND", "git_notes")]);
+    repo.git(&["commit", "--allow-empty", "-m", "base"])
+        .unwrap();
+    let tip = repo
+        .git_og(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "next"])
+        .unwrap();
+    repo.git_og(&["branch", "next", tip.trim()]).unwrap();
+    let missing = repo.path().join("missing.git");
+    repo.git_og(&["remote", "add", "origin", missing.to_str().unwrap()])
+        .unwrap();
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    let redirect = format!(
+        "url.{}.insteadOf={}",
+        repo.path().display(),
+        missing.display()
+    );
+    repo.git_without_test_sync_for_test(
+        &["-c", &redirect, "pull", "--ff-only", "origin", "next"],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        repo.git_og(&["rev-parse", "HEAD"]).unwrap().trim(),
+        tip.trim()
+    );
+    // TestRepo's automatic sync treats the expected side-effect error as fatal.
+    let start = std::time::Instant::now();
+    while !repo
+        .daemon_stderr_contents()
+        .contains("command side effect failed")
+    {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(25));
+    }
+    let storage = git_ai::git::repository::find_repository_in_path(repo.path().to_str().unwrap())
+        .unwrap()
+        .storage;
+    assert!(storage.has_working_log(tip.trim()));
+}
+
+#[test]
+fn stalled_notes_transfers_leave_local_attribution_workers_available() {
+    let healthy = TestRepo::new_with_daemon_env(&[
+        ("GIT_ALLOW_PROTOCOL", "file:http"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+    ]);
+    let harness = WorkdirRaceHarness::new(&healthy, healthy.daemon_trace_socket_path());
+    let mut file = healthy.filename("tracked.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let repos = [0, 1, 2].map(|i| {
+        let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+        repo.git_og(&["commit", "--allow-empty", "-m", "base"])
+            .unwrap();
+        let remote = format!("http://{}/repo{i}", listener.local_addr().unwrap());
+        repo.git_og(&["remote", "add", "origin", &remote]).unwrap();
+        // Redirect only the user's pull; hold the daemon's real HTTP fetches open.
+        let redirect = format!("url.{}.insteadOf={remote}", repo.path().display());
+        harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        repo
+    });
+
+    let accept = || {
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok((stream, _)) = listener.accept() {
+                break stream;
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let stalled = [accept(), accept()];
+    harness.run_traced_git(healthy.path(), &["add", "-A"]);
+    harness.run_traced_git(healthy.path(), &["commit", "-m", "local"]);
+    let start = std::time::Instant::now();
+    while healthy
+        .git_og(&["notes", "--ref=ai", "show", "HEAD"])
+        .is_err()
+    {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "stalled transfers blocked local attribution"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(listener.accept().is_err(), "notes worker count exceeded");
+    drop(stalled);
+    drop(accept()); // The third family was queued, not dropped.
+    drop(listener);
+    file.assert_committed_lines(lines!["AI line".ai()]);
+    drop(repos);
+}
+
 fn daemon_control_socket_path(repo: &TestRepo) -> PathBuf {
     repo.daemon_control_socket_path()
 }
@@ -8833,11 +8931,30 @@ fn await_rejects_zero_timeout() {
 }
 
 #[test]
-fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
+fn daemon_notes_fetch_accepts_immediate_credentials() {
+    check_daemon_notes_askpass(false);
+}
+
+#[test]
+fn daemon_notes_fetch_bounds_slow_askpass_without_stalling_other_repos() {
+    check_daemon_notes_askpass(true);
+}
+
+fn check_daemon_notes_askpass(stall: bool) {
     let temp = tempfile::tempdir().unwrap();
     let askpass = temp.path().join("askpass.sh");
     let called = temp.path().join("askpass.sh.called");
-    let script = "#!/bin/sh\necho called >> \"$0.called\"\necho fixture\n";
+    let stall_file = temp.path().join("askpass.sh.stall");
+    if stall {
+        fs::write(&stall_file, "").unwrap();
+    }
+    let script = r#"#!/bin/sh
+echo called >> "$0.called"
+if [ -f "$0.stall" ]; then
+    sleep 10
+fi
+echo fixture
+"#;
     fs::write(&askpass, script).unwrap();
     #[cfg(unix)]
     {
@@ -8862,6 +8979,12 @@ fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
         .with_header("www-authenticate", "Basic realm=\"test\"")
         .expect_at_least(2)
         .create();
+    let authenticated = server
+        .mock("GET", mockito::Matcher::Any)
+        .match_header("authorization", mockito::Matcher::Regex("^Basic ".into()))
+        .with_status(200)
+        .expect_at_least(1)
+        .create();
     let repos = [0, 1].map(|index| {
         let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
         let remote = format!("{}/repo{index}", server.url());
@@ -8878,7 +9001,16 @@ fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
         // Only the foreground pull uses a local remote. The daemon's
         // follow-up notes fetch hits the loopback authentication challenge.
         let redirect = format!("url.{}.insteadOf={remote}", repo.path().display());
-        harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        if stall && index == 1 {
+            repo.git_og(&["notes", "--ref=ai", "add", "-m", "fixture"])
+                .unwrap();
+            harness.run_traced_git(
+                repo.path(),
+                &["-c", &redirect, "push", "origin", "HEAD:refs/heads/mirror"],
+            );
+        } else {
+            harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        }
         repo
     });
 
@@ -8892,7 +9024,7 @@ fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
     file.set_contents(lines!["AI line".ai()]);
     healthy.stage_all_and_commit("healthy").unwrap();
     file.assert_committed_lines(lines!["AI line".ai()]);
-    for repo in &repos {
+    let sync_repo = |repo: &TestRepo| {
         let sync = ControlRequest::SyncFamily {
             repo_working_dir: repo_workdir_string(repo),
         };
@@ -8901,14 +9033,164 @@ fn daemon_notes_fetch_never_prompts_or_stalls_other_repos() {
         assert!(response.ok);
         let mode = fs::read_to_string(repo.path().join("helper.called")).unwrap();
         assert!(mode.trim() == "never:0", "helper must run noninteractively");
+    };
+    for repo in &repos {
+        sync_repo(repo);
     }
-    assert!(!called.exists(), "daemon invoked askpass");
-    let authenticated = server
-        .mock("GET", mockito::Matcher::Any)
-        .match_header("authorization", mockito::Matcher::Regex("^Basic ".into()))
-        .with_status(200)
-        .expect_at_least(1)
-        .create();
-    let login = repos[0].git_og_with_env(&["ls-remote", "origin"], &env);
+    assert!(called.exists(), "daemon should try the inherited helper");
+    assert_eq!(authenticated.matched(), !stall);
+    if stall {
+        let calls = fs::read_to_string(&called).unwrap().lines().count();
+        assert_eq!(calls, 2, "pre-push timeout must not prompt again");
+        assert!(
+            healthy
+                .daemon_stderr_contents()
+                .contains("git-ai: background credential timeout")
+        );
+        // A different push URL may still accept writes without those credentials.
+        let dest = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+        let writer = &repos[1];
+        writer
+            .git_og(&[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                dest.path().to_str().unwrap(),
+            ])
+            .unwrap();
+        harness.run_traced_git(
+            writer.path(),
+            &["push", "origin", "HEAD:refs/heads/published"],
+        );
+        sync_repo(writer);
+        let note = dest.git_og(&["notes", "--ref=ai", "show", "refs/heads/published"]);
+        assert!(
+            note.is_ok_and(|s| s.trim() == "fixture"),
+            "independent push URL lost its note"
+        );
+
+        fs::remove_file(&stall_file).unwrap();
+        let repo = &repos[0];
+        let redirect = format!(
+            "url.{}.insteadOf={}/repo0",
+            repo.path().display(),
+            server.url()
+        );
+        harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        sync_repo(repo);
+        assert!(authenticated.matched(), "the next transfer can recover");
+    }
+    fs::remove_file(&called).unwrap();
+    let foreground = [
+        ("GIT_ASKPASS", askpass),
+        ("GIT_ALLOW_PROTOCOL", "file:http"),
+    ];
+    let login = repos[0].git_og_with_env(&["ls-remote", "origin"], &foreground);
     assert!(login.is_ok() && authenticated.matched() && called.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn daemon_askpass_bridge_preserves_precedence_and_discards_failed_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let helper = |name: &str, script: &str| {
+        let path = repo.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let mut other = Command::new(get_binary_path());
+    configure_test_home_env(&mut other, repo.test_home_path());
+    let output = other
+        .env("GIT_AI_BACKGROUND_ASKPASS_GIT", real_git_executable())
+        .arg("Unknown prompt for username fixture at https://example.invalid?")
+        .output()
+        .unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(output.stderr == b"git-ai: background credentials unavailable\n");
+
+    let ssh = helper("ssh helper", "echo ssh");
+    let core = helper("core helper", "echo core");
+    let mut cmd = Command::new(get_binary_path());
+    configure_test_home_env(&mut cmd, repo.test_home_path());
+    cmd.current_dir(repo.path())
+        .env("GIT_AI_BACKGROUND_ASKPASS_GIT", real_git_executable())
+        .env_remove("GIT_AI_BACKGROUND_ASKPASS_ORIGINAL")
+        .env("SSH_ASKPASS", ssh)
+        .arg("Username for 'http://fixture': ");
+    assert!(cmd.output().unwrap().stdout == b"ssh\n");
+    repo.git_og(&["config", "core.askPass", core.to_str().unwrap()])
+        .unwrap();
+    assert!(cmd.output().unwrap().stdout == b"core\n");
+    let key = "GIT_AI_BACKGROUND_ASKPASS_ORIGINAL";
+    let output = cmd.env(key, "").output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let broken = helper("failed helper", "echo fixture; echo fixture >&2; exit 1");
+    let output = cmd.env(key, broken).output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(output.stderr == b"git-ai: background credentials unavailable\n");
+
+    // EOF alone isn't success, nor is an exited parent with an open pipe.
+    for script in ["echo fixture; exec >&-; sleep 5", "sleep 5 & echo fixture"] {
+        let stuck = helper("stuck helper", script);
+        let start = std::time::Instant::now();
+        let output = cmd.env(key, stuck).output().unwrap();
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(output.stderr == b"git-ai: background credential timeout\n");
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+}
+
+#[test]
+fn daemon_askpass_bridge_cleans_helper_files_on_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("scratch");
+    fs::create_dir(&root).unwrap();
+    let ipc = root.join("ipc");
+    fs::write(&ipc, "fixture\n").unwrap();
+    let script = temp.path().join("bridge.sh");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+set -e
+file=$(mktemp)
+if [ "$CHECK_LINK" = 1 ]; then
+    ln -s "$(dirname "$VSCODE_GIT_IPC_HANDLE")" "$TMPDIR/outside"
+fi
+read -r value < "$VSCODE_GIT_IPC_HANDLE"
+printf '%s' "$value" > "$file"
+if [ "$STALL" = 1 ]; then
+    : > "$0.called"
+    sleep 5 < "$file"
+fi
+cat "$file"
+rm "$file"
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let mut cmd = Command::new(get_binary_path());
+    cmd.env("TMPDIR", &root)
+        .env("TEMP", &root)
+        .env("TMP", &root)
+        .env("CHECK_LINK", if cfg!(unix) { "1" } else { "0" })
+        .env("VSCODE_GIT_IPC_HANDLE", &ipc)
+        .env("GIT_AI_BACKGROUND_ASKPASS_GIT", real_git_executable())
+        .env("GIT_AI_BACKGROUND_ASKPASS_ORIGINAL", &script)
+        .arg("Password for 'http://fixture': ");
+    let output = cmd.env("STALL", "1").output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
+    assert!(output.stderr == b"git-ai: background credential timeout\n");
+    assert!(temp.path().join("bridge.sh.called").exists());
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+    let output = cmd.env("STALL", "0").output().unwrap();
+    assert!(output.status.success() && output.stdout == b"fixture");
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
 }
