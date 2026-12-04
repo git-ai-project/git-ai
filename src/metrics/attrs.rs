@@ -21,6 +21,8 @@ pub mod attr_pos {
     pub const PARENT_SESSION_ID: usize = 26;
     pub const EXTERNAL_PARENT_SESSION_ID: usize = 27;
     pub const CUSTOM_ATTRIBUTES: usize = 30;
+    // 31-39 are left to upstream.
+    pub const HOST_SURFACE: usize = 40;
 }
 
 /// Common attributes for all events.
@@ -42,6 +44,7 @@ pub mod attr_pos {
 /// | 26 | parent_session_id | String | No (nullable) |
 /// | 27 | external_parent_session_id | String | No (nullable) |
 /// | 30 | custom_attributes | String (JSON) | No (nullable) |
+/// | 40 | host_surface | String (`terminal`, `antigravity-ide`, `antigravity-desktop`) | No |
 #[derive(Debug, Clone, Default)]
 pub struct EventAttributes {
     pub git_ai_version: PosField<String>,
@@ -59,6 +62,7 @@ pub struct EventAttributes {
     pub external_session_id: PosField<String>,
     pub external_parent_session_id: PosField<String>,
     pub custom_attributes: PosField<String>,
+    pub host_surface: PosField<String>,
 }
 
 impl EventAttributes {
@@ -249,6 +253,11 @@ impl EventAttributes {
         }
     }
 
+    pub fn host_surface(mut self, value: impl Into<String>) -> Self {
+        self.host_surface = Some(Some(value.into()));
+        self
+    }
+
     // Builder methods for custom_attributes
     pub fn custom_attributes(mut self, value: impl Into<String>) -> Self {
         self.custom_attributes = Some(Some(value.into()));
@@ -323,6 +332,11 @@ impl PosEncoded for EventAttributes {
             attr_pos::CUSTOM_ATTRIBUTES,
             string_to_json(&self.custom_attributes),
         );
+        sparse_set(
+            &mut map,
+            attr_pos::HOST_SURFACE,
+            string_to_json(&self.host_surface),
+        );
         map
     }
 
@@ -346,6 +360,7 @@ impl PosEncoded for EventAttributes {
                 attr_pos::EXTERNAL_PARENT_SESSION_ID,
             ),
             custom_attributes: sparse_get_string(arr, attr_pos::CUSTOM_ATTRIBUTES),
+            host_surface: sparse_get_string(arr, attr_pos::HOST_SURFACE),
         }
     }
 }

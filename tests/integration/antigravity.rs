@@ -3,10 +3,17 @@
 
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{NewCommit, TestRepo};
+use crate::test_utils::isolated_metrics_db_path;
 use crate::transcript_catch_up::{append, assert_fully_read_for, drain, repo_without_sweep};
+use git_ai::metrics::MetricEvent;
+use git_ai::metrics::attrs::attr_pos;
+use git_ai::metrics::db::MetricsDatabase;
+use git_ai::metrics::events::checkpoint_pos;
+use git_ai::metrics::types::MetricEventId;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const CONVERSATION: &str = "task13e-conversation";
 const MODEL: &str = "gemini-4-hydrogen-high";
@@ -384,4 +391,82 @@ fn test_commit_reads_the_rest_when_stop_never_fires() {
         .assert_committed_lines(lines!["alpha".ai()]);
     drain(&repo);
     assert_fully_read_for(&repo, "antigravity", &transcript, 2);
+}
+
+/// Fire one before/after hook pair with `envs` set on the hook process, and return
+/// the AI checkpoint events it recorded.
+fn recorded_checkpoints(tool: &str, overrides: Value, envs: &[(&str, &str)]) -> Vec<MetricEvent> {
+    let (_db_dir, db_path) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", &db_path)]);
+    let file = repo.canonical_path().join("a.txt");
+    let args = json!({"Path": file, "CommandLine": "echo alpha > a.txt"});
+    for event in ["PreToolUse", "PostToolUse"] {
+        if event == "PostToolUse" {
+            fs::write(&file, "alpha\n").unwrap();
+        }
+        let input = payload(&repo, event, tool, args.clone(), overrides.clone()).to_string();
+        repo.git_ai_with_env(&["checkpoint", "antigravity", "--hook-input", &input], envs)
+            .unwrap();
+    }
+    repo.stage_all_and_commit("Agent edit").unwrap();
+    repo.filename("a.txt")
+        .assert_committed_lines(lines!["alpha".ai()]);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let events: Vec<MetricEvent> = MetricsDatabase::open_at_path(Path::new(&db_path))
+            .unwrap()
+            .get_metric_history(0, None, &[MetricEventId::Checkpoint as u16])
+            .unwrap()
+            .into_iter()
+            .map(|record| record.event)
+            .filter(|event| event.values[&checkpoint_pos::KIND.to_string()] == "ai_agent")
+            .collect();
+        if !events.is_empty() {
+            return events;
+        }
+        assert!(Instant::now() < deadline, "no checkpoint event recorded");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn test_checkpoints_carry_the_hooks_step_next_to_the_call_id() {
+    for tool in ["write_file", "run_command"] {
+        for event in recorded_checkpoints(tool, json!({"stepIdx": 12}), &[]) {
+            assert_eq!(event.values[&checkpoint_pos::STEP.to_string()], "step:12");
+            assert_eq!(
+                event.values[&checkpoint_pos::TOOL_USE_ID.to_string()],
+                format!("{tool}-call")
+            );
+        }
+    }
+}
+
+#[test]
+fn test_no_usable_step_sends_no_step() {
+    for step in [Value::Null, json!("12"), json!(-1)] {
+        for event in recorded_checkpoints("write_file", json!({"stepIdx": step}), &[]) {
+            assert!(!event.values.contains_key(&checkpoint_pos::STEP.to_string()));
+        }
+    }
+}
+
+#[test]
+fn test_checkpoints_name_the_surface_only_when_it_is_known() {
+    let ide = [("ANTIGRAVITY_VSCODE_HOST", "any value")];
+    let cases = [
+        ("antigravity-cli", false, Some("terminal")),
+        ("antigravity", false, Some("antigravity-desktop")),
+        ("antigravity", true, Some("antigravity-ide")),
+        ("antigravity-next", true, None),
+    ];
+    for (folder, in_ide, expected) in cases {
+        let envs = if in_ide { &ide[..] } else { &[] };
+        let path = format!("/home/u/.gemini/{folder}/brain/conv/transcript.jsonl");
+        for event in recorded_checkpoints("write_file", json!({"transcriptPath": path}), envs) {
+            let surface = event.attrs.get(&attr_pos::HOST_SURFACE.to_string());
+            assert_eq!(surface.and_then(Value::as_str), expected, "{folder}");
+        }
+    }
 }

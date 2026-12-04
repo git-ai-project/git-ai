@@ -362,6 +362,10 @@ fn execute_resolved_checkpoint(
             attrs = attrs.trace_id(tid);
         }
 
+        if let Some(surface) = checkpoint_request.metadata.get("host_surface") {
+            attrs = attrs.host_surface(surface);
+        }
+
         // Extract tool_use_id from metadata if available
         // tool_use_id tracks specific tool invocations (e.g., bash tool calls from AI agents)
         // Allows linking checkpoint events to the exact tool use that triggered them
@@ -395,6 +399,9 @@ fn execute_resolved_checkpoint(
             }
             if let Some(ek) = edit_kind {
                 values = values.edit_kind(ek);
+            }
+            if let Some(step) = checkpoint_request.metadata.get("step") {
+                values = values.step(step);
             }
 
             let file_attrs = attrs.clone().author(&checkpoint.author);

@@ -794,6 +794,7 @@ pub mod checkpoint_pos {
     pub const AI_AUTHORED_LINES_DELETED: usize = 11; // u32 - deleted lines previously attributed to AI
     pub const HUMAN_AUTHORED_LINES_DELETED: usize = 12; // u32 - deleted lines previously attributed to human
     pub const UNKNOWN_AUTHORED_LINES_DELETED: usize = 13; // u32 - deleted lines without prior attribution
+    pub const STEP: usize = 14; // String - "step:<n>", the agent's own step number for this call
 }
 
 /// Values for Event ID 4: checkpoint
@@ -815,6 +816,7 @@ pub mod checkpoint_pos {
 /// | 8 | edit_kind | String (nullable) |
 /// | 9 | checkpoint_type | String (nullable) |
 /// | 10 | attribution_recovery_metadata | String (nullable JSON) |
+/// | 14 | step | String, only for agents that number their steps |
 #[derive(Debug, Clone, Default)]
 pub struct CheckpointValues {
     pub checkpoint_ts: PosField<u64>,
@@ -831,6 +833,7 @@ pub struct CheckpointValues {
     pub ai_authored_lines_deleted: PosField<u32>,
     pub human_authored_lines_deleted: PosField<u32>,
     pub unknown_authored_lines_deleted: PosField<u32>,
+    pub step: PosField<String>,
 }
 
 impl CheckpointValues {
@@ -965,6 +968,11 @@ impl CheckpointValues {
         self.unknown_authored_lines_deleted = Some(Some(unknown));
         self
     }
+
+    pub fn step(mut self, value: impl Into<String>) -> Self {
+        self.step = Some(Some(value.into()));
+        self
+    }
 }
 
 impl PosEncoded for CheckpointValues {
@@ -1037,6 +1045,7 @@ impl PosEncoded for CheckpointValues {
             checkpoint_pos::UNKNOWN_AUTHORED_LINES_DELETED,
             u32_to_json(&self.unknown_authored_lines_deleted),
         );
+        sparse_set(&mut map, checkpoint_pos::STEP, string_to_json(&self.step));
 
         map
     }
@@ -1069,6 +1078,7 @@ impl PosEncoded for CheckpointValues {
                 arr,
                 checkpoint_pos::UNKNOWN_AUTHORED_LINES_DELETED,
             ),
+            step: sparse_get_string(arr, checkpoint_pos::STEP),
         }
     }
 }
