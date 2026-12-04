@@ -187,6 +187,7 @@ const ALL_AGENT_TYPES: &[&str] = &[
     "windsurf",
     "codex",
     "amp",
+    "antigravity",
     "opencode",
     "pi",
 ];
@@ -208,6 +209,7 @@ pub fn get_agent(agent_type: &str) -> Option<Box<dyn Agent>> {
         "windsurf" => Some(Box::new(super::agents::WindsurfAgent::new())),
         "codex" => Some(Box::new(super::agents::CodexAgent::new())),
         "amp" => Some(Box::new(super::agents::AmpAgent::new())),
+        "antigravity" => Some(Box::new(super::agents::AntigravityAgent)),
         "opencode" => Some(Box::new(super::agents::OpenCodeAgent::new())),
         "pi" => Some(Box::new(super::agents::PiAgent::new())),
         _ => None,

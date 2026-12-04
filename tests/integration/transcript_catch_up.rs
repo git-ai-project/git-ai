@@ -27,7 +27,7 @@ fn transcript_line(kind: &str, n: usize) -> String {
     )
 }
 
-fn append(path: &Path, lines: &[String]) {
+pub(crate) fn append(path: &Path, lines: &[String]) {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -90,7 +90,7 @@ fn grow_after_last_hook(transcript: &Path) {
     );
 }
 
-fn drain(repo: &TestRepo) {
+pub(crate) fn drain(repo: &TestRepo) {
     repo.sync_daemon();
     repo.git_ai(&["await", "--timeout", "60"])
         .expect("await should drain the transcript worker");
@@ -130,7 +130,12 @@ fn assert_fully_read(repo: &TestRepo, transcript: &Path, expected_events: i64) {
     assert_fully_read_for(repo, "claude", transcript, expected_events);
 }
 
-fn assert_fully_read_for(repo: &TestRepo, tool: &str, transcript: &Path, expected_events: i64) {
+pub(crate) fn assert_fully_read_for(
+    repo: &TestRepo,
+    tool: &str,
+    transcript: &Path,
+    expected_events: i64,
+) {
     assert_eq!(
         tracked_stream(repo, tool).watermark_value,
         fs::metadata(transcript).unwrap().len().to_string(),
@@ -139,7 +144,7 @@ fn assert_fully_read_for(repo: &TestRepo, tool: &str, transcript: &Path, expecte
     assert_eq!(transcript_event_count(repo), expected_events);
 }
 
-fn repo_without_sweep() -> TestRepo {
+pub(crate) fn repo_without_sweep() -> TestRepo {
     TestRepo::new_with_daemon_env(&[("GIT_AI_TRANSCRIPT_SWEEP", "false"), TEST_HOME_METRICS_DB])
 }
 

@@ -106,7 +106,11 @@ pub enum ControlRequest {
     },
     /// Re-read the rest of an already tracked transcript (agent turn ended).
     #[serde(rename = "transcript.catch_up")]
-    TranscriptCatchUp { transcript_path: String },
+    TranscriptCatchUp {
+        transcript_path: String,
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     /// Wait for the daemon to finish all in-flight work and flush telemetry.
     #[serde(rename = "await")]
     Await { timeout_secs: u64 },

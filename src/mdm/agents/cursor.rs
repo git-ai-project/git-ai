@@ -13,8 +13,10 @@ use std::fs;
 use std::path::PathBuf;
 
 // Command patterns for hooks
-const CURSOR_PRE_TOOL_USE_CMD: &str = "checkpoint cursor --hook-input stdin";
-const CURSOR_POST_TOOL_USE_CMD: &str = "checkpoint cursor --hook-input stdin";
+const CURSOR_CHECKPOINT_CMD: &str = "checkpoint cursor --hook-input stdin";
+
+/// `stop` (the end of a turn) attributes nothing; it makes the transcript readable.
+const CURSOR_HOOK_EVENTS: [&str; 3] = ["preToolUse", "postToolUse", "stop"];
 
 pub struct CursorInstaller;
 
@@ -83,24 +85,26 @@ impl HookInstaller for CursorInstaller {
         let content = fs::read_to_string(&hooks_path)?;
         let existing: Value = serde_json::from_str(&content).unwrap_or_else(|_| json!({}));
 
-        let has_hooks = existing
-            .get("hooks")
-            .and_then(|h| h.get("preToolUse"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter().any(|hook| {
-                    hook.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(Self::is_cursor_checkpoint_command)
-                        .unwrap_or(false)
-                })
+        let installed_events = CURSOR_HOOK_EVENTS
+            .iter()
+            .filter(|event| {
+                existing
+                    .get("hooks")
+                    .and_then(|hooks| hooks.get(**event)?.as_array())
+                    .is_some_and(|hooks| {
+                        hooks.iter().any(|hook| {
+                            hook.get("command")
+                                .and_then(|command| command.as_str())
+                                .is_some_and(Self::is_cursor_checkpoint_command)
+                        })
+                    })
             })
-            .unwrap_or(false);
+            .count();
 
         Ok(HookCheckResult {
             tool_installed: true,
-            hooks_installed: has_hooks,
-            hooks_up_to_date: has_hooks,
+            hooks_installed: installed_events > 0,
+            hooks_up_to_date: installed_events == CURSOR_HOOK_EVENTS.len(),
         })
     }
 
@@ -135,33 +139,8 @@ impl HookInstaller for CursorInstaller {
         };
 
         // Build commands with absolute path
-        let pre_tool_use_cmd = format!(
-            "{} {}",
-            params.binary_path.display(),
-            CURSOR_PRE_TOOL_USE_CMD
-        );
-        let post_tool_use_cmd = format!(
-            "{} {}",
-            params.binary_path.display(),
-            CURSOR_POST_TOOL_USE_CMD
-        );
-
-        // Desired hooks payload for Cursor
-        let desired: Value = json!({
-            "version": 1,
-            "hooks": {
-                "preToolUse": [
-                    {
-                        "command": pre_tool_use_cmd
-                    }
-                ],
-                "postToolUse": [
-                    {
-                        "command": post_tool_use_cmd
-                    }
-                ]
-            }
-        });
+        let command = format!("{} {}", params.binary_path.display(), CURSOR_CHECKPOINT_CMD);
+        let desired_hooks = [json!({ "command": command })];
 
         // Merge desired into existing
         let mut merged = existing.clone();
@@ -176,15 +155,7 @@ impl HookInstaller for CursorInstaller {
         // Merge hooks object
         let mut hooks_obj = merged.get("hooks").cloned().unwrap_or_else(|| json!({}));
 
-        // Process both hook types
-        for hook_name in &["preToolUse", "postToolUse"] {
-            let desired_hooks = desired
-                .get("hooks")
-                .and_then(|h| h.get(*hook_name))
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-
+        for hook_name in &CURSOR_HOOK_EVENTS {
             // Get existing hooks array for this hook type
             let mut existing_hooks = hooks_obj
                 .get(*hook_name)
@@ -193,7 +164,7 @@ impl HookInstaller for CursorInstaller {
                 .unwrap_or_default();
 
             // Update outdated git-ai checkpoint commands (or add if missing)
-            for desired_hook in desired_hooks {
+            for desired_hook in &desired_hooks {
                 let desired_cmd = desired_hook.get("command").and_then(|c| c.as_str());
                 if desired_cmd.is_none() {
                     continue;
@@ -282,8 +253,7 @@ impl HookInstaller for CursorInstaller {
 
         let mut changed = false;
 
-        // Remove git-ai checkpoint cursor commands from both hook types
-        for hook_name in &["preToolUse", "postToolUse"] {
+        for hook_name in &CURSOR_HOOK_EVENTS {
             if let Some(hooks_array) = hooks_obj.get_mut(*hook_name).and_then(|v| v.as_array_mut())
             {
                 let original_len = hooks_array.len();
@@ -437,7 +407,7 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
 
-        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_PRE_TOOL_USE_CMD);
+        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_CHECKPOINT_CMD);
 
         let result = json!({
             "version": 1,
@@ -510,7 +480,7 @@ mod tests {
         )
         .unwrap();
 
-        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_PRE_TOOL_USE_CMD);
+        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_CHECKPOINT_CMD);
 
         let mut content: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
@@ -582,7 +552,7 @@ mod tests {
         )
         .unwrap();
 
-        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_PRE_TOOL_USE_CMD);
+        let git_ai_cmd = format!("{} {}", binary_path.display(), CURSOR_CHECKPOINT_CMD);
 
         let mut content: Value =
             serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
@@ -637,8 +607,8 @@ mod tests {
         let raw_path = PathBuf::from(r"\\?\C:\Users\USERNAME\.git-ai\bin\git-ai.exe");
         let binary_path = clean_path(raw_path);
 
-        let pre_tool_use_cmd = format!("{} {}", binary_path.display(), CURSOR_PRE_TOOL_USE_CMD);
-        let post_tool_use_cmd = format!("{} {}", binary_path.display(), CURSOR_POST_TOOL_USE_CMD);
+        let pre_tool_use_cmd = format!("{} {}", binary_path.display(), CURSOR_CHECKPOINT_CMD);
+        let post_tool_use_cmd = format!("{} {}", binary_path.display(), CURSOR_CHECKPOINT_CMD);
 
         assert!(
             !pre_tool_use_cmd.contains(r"\\?\"),

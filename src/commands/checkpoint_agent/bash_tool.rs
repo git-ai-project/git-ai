@@ -378,6 +378,11 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
             "run_command" => ToolClass::Bash,
             _ => ToolClass::Skip,
         },
+        Agent::Antigravity => match tool_name {
+            "write_file" | "edit_file" => ToolClass::FileEdit,
+            "run_command" => ToolClass::Bash,
+            _ => ToolClass::Skip,
+        },
         Agent::Cursor => match tool_name {
             "Write" | "Delete" | "StrReplace" | "ApplyPatch" => ToolClass::FileEdit,
             "Shell" => ToolClass::Bash,
@@ -410,6 +415,7 @@ pub enum Agent {
     Codex,
     Pi,
     Windsurf,
+    Antigravity,
     Cursor,
     Cline,
 }
@@ -1011,12 +1017,16 @@ pub fn signal_daemon_bash_hook_attempt(
 }
 
 /// Ask the daemon to re-read the rest of an already tracked transcript.
-pub(crate) fn signal_daemon_transcript_catch_up(transcript_path: &Path) {
+pub(crate) fn signal_daemon_transcript_catch_up(
+    transcript_path: &Path,
+    session_id: Option<String>,
+) {
     let Some(socket) = effective_daemon_socket() else {
         return;
     };
     let request = ControlRequest::TranscriptCatchUp {
         transcript_path: transcript_path.to_string_lossy().to_string(),
+        session_id,
     };
     if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
     {

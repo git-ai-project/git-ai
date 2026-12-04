@@ -2,12 +2,151 @@
 
 use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::streams::agent::{Agent, PathResolverKind, StreamDescriptor};
+use crate::streams::model_extraction::observed_model;
 use crate::streams::sweep::{DiscoveredSession, StreamFormat, SweepStrategy};
 use crate::streams::types::{StreamBatch, StreamError};
 use crate::streams::watermark::{ByteOffsetWatermark, WatermarkStrategy};
+use rusqlite::OpenFlags;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Where Cursor keeps the transcript of one reported conversation and workspace.
+///
+/// The ID becomes a file name, so an ID that isn't a plain name gives `None`.
+pub fn transcript_path(home: &Path, workspace: &str, conversation_id: &str) -> Option<PathBuf> {
+    let is_plain_name = !conversation_id.is_empty()
+        && conversation_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    let project = workspace
+        .split(|character: char| !character.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
+    (is_plain_name && !project.is_empty()).then(|| {
+        home.join(".cursor/projects")
+            .join(project)
+            .join("agent-transcripts")
+            .join(conversation_id)
+            .join(format!("{conversation_id}.jsonl"))
+    })
+}
+
+/// `path` if it exists, else the same file under the root of Cursor's newer agent
+/// host. Only these two fixed places are checked; no folder is scanned.
+pub fn existing_transcript(path: &Path) -> Option<PathBuf> {
+    if path.is_file() {
+        return Some(path.to_path_buf());
+    }
+    let cursor_root = path
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|name| name == ".cursor"))?;
+    let hosted = cursor_root
+        .parent()?
+        .join(".grok/agent-host-daemon")
+        .join(path.strip_prefix(cursor_root).ok()?);
+    hosted.is_file().then_some(hosted)
+}
+
+/// Rows older than this are not read: the table has no index on the conversation.
+const TRACKED_MODEL_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Cursor writes an edit's row about 0.1 s after the file, often while the
+/// `postToolUse` hook is already running.
+const TRACKED_ROW_WAIT: Duration = Duration::from_secs(1);
+const TRACKED_ROW_POLL: Duration = Duration::from_millis(25);
+
+/// The model that Cursor's own tracking database names for an edit of `files` in
+/// this conversation, or `None` when it names no real model for the conversation.
+///
+/// Best evidence first (founder decision, 2026-12-03: a value over `unknown`):
+/// 1. the row for this edit: one of `files`, written since that file last changed.
+///    Cursor writes it late, so this waits for it briefly;
+/// 2. otherwise the newest real model in the same conversation. After a model switch
+///    that can be the previous model, if this edit's own row never arrives.
+///
+/// Reads no file content, read-only. `immutable` means no lock, so Cursor is never
+/// held up; a rollback journal next to the file means Cursor is writing, and then the
+/// file isn't trusted. The database is private to Cursor: a schema that doesn't match
+/// is an error, and every error is `None`.
+pub fn tracked_model(home: &Path, conversation_id: &str, files: &[PathBuf]) -> Option<String> {
+    let db_path = home.join(".cursor/ai-tracking/ai-code-tracking.db");
+    let journal = db_path.with_extension("db-journal");
+    if !db_path.is_file() {
+        return None;
+    }
+    let deadline = Instant::now() + TRACKED_ROW_WAIT;
+    let mut newest_in_conversation = None;
+    loop {
+        if !journal.exists() {
+            let rows = query_tracked_rows(&db_path, conversation_id);
+            if !journal.exists() {
+                let rows = rows.ok()?;
+                let is_this_edit = |row: &&TrackedRow| {
+                    files.iter().any(|file| {
+                        row.file.as_deref() == Some(&*file.to_string_lossy())
+                            && changed_at_millis(file).is_some_and(|at| row.created_at >= at)
+                    })
+                };
+                let this_edit = rows.iter().filter(is_this_edit).collect::<Vec<_>>();
+                newest_in_conversation = rows.iter().find_map(TrackedRow::real_model);
+                if !this_edit.is_empty() {
+                    return this_edit
+                        .into_iter()
+                        .find_map(TrackedRow::real_model)
+                        .or(newest_in_conversation);
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return newest_in_conversation;
+        }
+        std::thread::sleep(TRACKED_ROW_POLL);
+    }
+}
+
+struct TrackedRow {
+    file: Option<String>,
+    model: Option<String>,
+    created_at: i64,
+}
+
+impl TrackedRow {
+    fn real_model(&self) -> Option<String> {
+        observed_model(self.model.as_deref()?).map(str::to_string)
+    }
+}
+
+fn changed_at_millis(file: &Path) -> Option<i64> {
+    let changed_at = fs::metadata(file).ok()?.modified().ok()?;
+    Some(chrono::DateTime::<chrono::Utc>::from(changed_at).timestamp_millis())
+}
+
+/// The conversation's files and models, newest first.
+fn query_tracked_rows(db_path: &Path, conversation_id: &str) -> rusqlite::Result<Vec<TrackedRow>> {
+    let mut uri = url::Url::from_file_path(db_path)
+        .map_err(|_| rusqlite::Error::InvalidPath(db_path.to_path_buf()))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let db = crate::sqlite::open_with_flags_and_memory_limits(
+        uri.as_str(),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let since = (chrono::Utc::now() - TRACKED_MODEL_WINDOW).timestamp_millis();
+    db.prepare(
+        "SELECT fileName, model, MAX(createdAt) FROM ai_code_hashes \
+         WHERE createdAt >= ?1 AND conversationId = ?2 GROUP BY fileName, model \
+         ORDER BY MAX(createdAt) DESC, MAX(rowid) DESC",
+    )?
+    .query_map((since, conversation_id), |row| {
+        Ok(TrackedRow {
+            file: row.get(0)?,
+            model: row.get(1)?,
+            created_at: row.get(2)?,
+        })
+    })?
+    .collect()
+}
 
 /// Cursor agent that discovers conversations from Cursor storage.
 pub struct CursorAgent {
@@ -223,7 +362,7 @@ impl Agent for CursorAgent {
             stream_kind: "transcript",
             format,
             watermark_type: format.watermark_type(),
-            path_resolver: PathResolverKind::Identity,
+            path_resolver: PathResolverKind::Custom(Box::new(existing_transcript)),
             shared: false,
             watermark_type_resolver: None,
             format_resolver: None,

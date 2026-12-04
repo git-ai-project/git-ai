@@ -1,12 +1,15 @@
 use super::parse;
 use super::{
     AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, StreamFormat, StreamSource,
+    PresetContext, StreamFormat, StreamSource, TranscriptCatchUp,
 };
 use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::{self, Agent, ToolClass};
 use crate::error::GitAiError;
+use crate::mdm::utils::home_dir;
+use crate::streams::agents::cursor::{existing_transcript, tracked_model, transcript_path};
+use crate::streams::model_extraction::observed_model;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -46,11 +49,6 @@ impl AgentPreset for CursorPreset {
 
         let hook_event_name = parse::required_str(&data, "hook_event_name")?;
 
-        // Extract model from hook input (Cursor provides this directly)
-        let model = parse::optional_str(&data, "model")
-            .unwrap_or("unknown")
-            .to_string();
-
         // Legacy hooks no longer installed; return error so orchestrator skips.
         if hook_event_name == "beforeSubmitPrompt" || hook_event_name == "afterFileEdit" {
             return Err(GitAiError::PresetError(
@@ -59,10 +57,31 @@ impl AgentPreset for CursorPreset {
             ));
         }
 
+        // The path Cursor reports, else the one where it keeps this conversation:
+        // its newer agent host sends `null` on every hook, even when the file exists.
+        let reported_transcript = parse::optional_str(&data, "transcript_path").map(str::to_string);
+        let transcript = reported_transcript.as_ref().map(PathBuf::from).or_else(|| {
+            let path = transcript_path(&home_dir(), workspace_roots.first()?, &conversation_id)?;
+            Some(existing_transcript(&path).unwrap_or(path))
+        });
+
+        // Turn end: no edit to attribute, but the transcript is now complete.
+        if hook_event_name == "stop" {
+            return Ok(transcript
+                .map(|transcript_path| {
+                    ParsedHookEvent::TranscriptCatchUp(TranscriptCatchUp {
+                        transcript_path,
+                        session_id: Some(generate_session_id(&conversation_id, "cursor")),
+                    })
+                })
+                .into_iter()
+                .collect());
+        }
+
         // Validate hook_event_name
         if hook_event_name != "preToolUse" && hook_event_name != "postToolUse" {
             return Err(GitAiError::PresetError(format!(
-                "Invalid hook_event_name: {}. Expected 'preToolUse' or 'postToolUse'",
+                "Invalid hook_event_name: {}. Expected 'preToolUse', 'postToolUse' or 'stop'",
                 hook_event_name
             )));
         }
@@ -109,18 +128,27 @@ impl AgentPreset for CursorPreset {
             vec![]
         };
 
-        let transcript_path = parse::optional_str(&data, "transcript_path").map(|s| s.to_string());
+        // Cursor's newer agent host sends a placeholder for the model. Its tracking
+        // database has the row for an edit by `postToolUse`, not at `preToolUse`.
+        let model = parse::optional_str(&data, "model")
+            .and_then(observed_model)
+            .map(str::to_string)
+            .or_else(|| {
+                (hook_event_name == "postToolUse")
+                    .then(|| tracked_model(&home_dir(), &conversation_id, &file_paths))?
+            })
+            .unwrap_or_else(|| "unknown".to_string());
 
         let mut metadata = HashMap::new();
-        if let Some(ref tp) = transcript_path {
-            metadata.insert("transcript_path".to_string(), tp.clone());
+        if let Some(path) = reported_transcript {
+            metadata.insert("transcript_path".to_string(), path);
         }
 
         let context = PresetContext {
             agent_id: AgentId {
                 tool: "cursor".to_string(),
                 id: conversation_id.clone(),
-                model: model.clone(),
+                model,
             },
             external_session_id: conversation_id.clone(),
             trace_id: trace_id.to_string(),
@@ -128,8 +156,8 @@ impl AgentPreset for CursorPreset {
             metadata,
         };
 
-        let stream_source = transcript_path.map(|tp| StreamSource {
-            path: PathBuf::from(tp),
+        let stream_source = transcript.map(|path| StreamSource {
+            path,
             format: StreamFormat::CursorJsonl,
             session_id: generate_session_id(&conversation_id, "cursor"),
             external_session_id: conversation_id.clone(),
@@ -436,7 +464,13 @@ mod tests {
         let events = CursorPreset.parse(&input, "t_test123456789a").unwrap();
         match &events[0] {
             ParsedHookEvent::PostFileEdit(e) => {
-                assert!(e.stream_source.is_none());
+                // Was `None`. Cursor's IDE never reports the path (W24), so the source
+                // names where this conversation's own file will be.
+                let source = e.stream_source.as_ref().unwrap();
+                assert!(source.path.ends_with(
+                    ".cursor/projects/home-user-project/agent-transcripts/conv-123/conv-123.jsonl"
+                ));
+                assert!(!e.context.metadata.contains_key("transcript_path"));
             }
             _ => panic!("Expected PostFileEdit"),
         }

@@ -23,7 +23,7 @@ pub fn extract_model(
     format: StreamFormat,
     session_id: Option<&str>,
 ) -> Result<Option<String>, StreamError> {
-    match format {
+    let model = match format {
         StreamFormat::ClaudeJsonl | StreamFormat::GeminiJsonl => {
             extract_model_from_jsonl_tail(path)
         }
@@ -35,6 +35,49 @@ pub fn extract_model(
         StreamFormat::CopilotOtelSqlite => extract_model_from_copilot_otel_sqlite(path, session_id),
         // Droid uses extract_model_from_droid_settings() with the settings path instead
         _ => Ok(None),
+    }?;
+    Ok(model.filter(|model| observed_model(model).is_some()))
+}
+
+/// Lead rule R-M1: agents send these words when they don't name a model. A closed
+/// list of exact words, so a real model name can never be dropped by accident.
+const MODE_WORDS: &[&str] = &["", "auto", "copilot/auto", "default", "headless"];
+
+/// `name` if it is a real model name, `None` if it is a mode word.
+pub fn observed_model(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!MODE_WORDS.contains(&name)).then_some(name)
+}
+
+/// The model on the Antigravity transcript record that made the call at `step`.
+///
+/// Records have no call ID, but steps are numbered: a response at `step_index` N
+/// that makes k calls runs them as steps N+1 to N+k, in order. Only that record
+/// can answer; a neighbouring record's model is never used.
+pub fn antigravity_model_for_step(path: &Path, step: u64, tool_name: &str) -> Option<String> {
+    let model_of_call = |line: &[u8]| {
+        let record: serde_json::Value = serde_json::from_slice(line).ok()?;
+        let position = step.checked_sub(record.get("step_index")?.as_u64()? + 1)?;
+        let call = record
+            .get("tool_calls")?
+            .get(usize::try_from(position).ok()?)?;
+        if call.get("name")?.as_str()? != tool_name {
+            return None;
+        }
+        let model = record.get("model").and_then(|model| model.as_str());
+        Some(model.unwrap_or_default().to_string())
+    };
+    let mut file = File::open(path).ok()?;
+    let file_size = file.metadata().ok()?.len();
+    match scan_jsonl_backward_for_model(
+        &mut file,
+        file_size,
+        JSONL_SCAN_CHUNK_BYTES,
+        JSONL_SCAN_MAX_BYTES,
+        model_of_call,
+    ) {
+        BackwardScan::Found(model) => observed_model(&model).map(str::to_string),
+        _ => None,
     }
 }
 
@@ -112,7 +155,7 @@ fn scan_jsonl_backward_for_model(
     file_size: u64,
     chunk: u64,
     cap: u64,
-    parse: fn(&[u8]) -> Option<String>,
+    parse: impl Fn(&[u8]) -> Option<String>,
 ) -> BackwardScan {
     let mut pos = file_size;
     let mut read_total = 0u64;
@@ -152,7 +195,7 @@ fn scan_jsonl_backward_for_model(
             && let Some(model) = buf[first_nl + 1..last_nl]
                 .split(|b| *b == b'\n')
                 .rev()
-                .find_map(parse)
+                .find_map(&parse)
         {
             return BackwardScan::Found(model);
         }
@@ -228,7 +271,7 @@ fn extract_model_from_jsonl_line(line: &str) -> Option<String> {
 
 /// Copilot CLI opens a session with `session.model_change` = `auto` and names
 /// the model it resolved to in later events. Those resolved models win (newest
-/// first); `auto` is returned only when none exists in the scanned window.
+/// first). `auto` itself is never a model (rule R-M1).
 fn extract_copilot_cli_model(path: &Path) -> Result<Option<String>, StreamError> {
     let Ok(mut file) = File::open(path) else {
         return Ok(None);
@@ -268,12 +311,8 @@ fn copilot_cli_resolved_model_from_bytes(line: &[u8]) -> Option<String> {
         "session.shutdown" | "session.usage_checkpoint" => field(&["currentModel"]),
         "session.model_change" => field(&["newModel"]),
         _ => None,
-    }?
-    .trim();
-    if model.is_empty() || model.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    Some(model.to_string())
+    }?;
+    observed_model(model).map(str::to_string)
 }
 
 fn extract_copilot_model_change_from_jsonl_head(path: &Path) -> Option<String> {
@@ -934,8 +973,9 @@ pub(crate) fn enrich_copilot_agent_model(
     };
     if let Ok(Some(model)) =
         extract_cached_copilot_vscode_model(Path::new(stream_path), &agent_id.id)
+        && let Some(model) = observed_model(&model)
     {
-        agent_id.model = model;
+        agent_id.model = model.to_string();
     }
 }
 
@@ -1692,12 +1732,30 @@ mod tests {
     }
 
     #[test]
-    fn copilot_cli_only_auto_stays_auto() {
+    fn observed_model_drops_only_the_exact_mode_words() {
+        for word in ["", "  ", "auto", "copilot/auto", "default", "headless"] {
+            assert_eq!(observed_model(word), None, "{word:?}");
+        }
+        for model in [
+            "copilot/auto-1",
+            "gpt-auto",
+            "Auto-Pilot-1",
+            "default-model",
+            "headless2",
+        ] {
+            assert_eq!(observed_model(model), Some(model));
+        }
+    }
+
+    #[test]
+    fn copilot_cli_only_auto_is_unknown() {
+        // Was `auto` (W26). Lead rule R-M1: a mode word is not a model, so a
+        // session that never resolves one has no model.
         let file = copilot_jsonl(&[
             serde_json::json!({"type": "session.model_change", "data": {"newModel": "auto"}}),
             serde_json::json!({"type": "user.message", "data": {"content": "hi"}}),
         ]);
-        assert_eq!(copilot_cli_model(&file).as_deref(), Some("auto"));
+        assert_eq!(copilot_cli_model(&file), None);
     }
 
     #[test]

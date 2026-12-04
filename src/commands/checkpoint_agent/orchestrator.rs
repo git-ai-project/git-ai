@@ -203,11 +203,12 @@ pub fn execute_preset_checkpoint(
 
     let trace_id = generate_trace_id();
     let preset = super::presets::resolve_preset(preset_name)?;
-    let events = preset.parse(hook_input, &trace_id).inspect_err(|_| {
+    let mut events = preset.parse(hook_input, &trace_id).inspect_err(|_| {
         if checkpoint_debug_log_enabled() {
             write_rejected_hook_debug_log(preset_name, hook_input, &trace_id);
         }
     })?;
+    record_only_real_models(&mut events);
     let events_len = events.len();
 
     if perf {
@@ -239,6 +240,25 @@ pub fn execute_preset_checkpoint(
     }
 
     Ok(requests)
+}
+
+/// Lead rule R-M1, for every preset: a mode word is never recorded as a model.
+fn record_only_real_models(events: &mut [ParsedHookEvent]) {
+    for event in events {
+        let context = match event {
+            ParsedHookEvent::PreFileEdit(e) => &mut e.context,
+            ParsedHookEvent::PostFileEdit(e) => &mut e.context,
+            ParsedHookEvent::PreBashCall(e) => &mut e.context,
+            ParsedHookEvent::PostBashCall(e) => &mut e.context,
+            ParsedHookEvent::KnownHumanEdit(_)
+            | ParsedHookEvent::UntrackedEdit(_)
+            | ParsedHookEvent::TranscriptCatchUp(_) => continue,
+        };
+        let model = &mut context.agent_id.model;
+        if crate::streams::model_extraction::observed_model(model).is_none() {
+            *model = "unknown".to_string();
+        }
+    }
 }
 
 fn checkpoint_debug_log_enabled() -> bool {
@@ -356,7 +376,7 @@ fn execute_event(
         ParsedHookEvent::KnownHumanEdit(e) => execute_known_human_edit(e),
         ParsedHookEvent::UntrackedEdit(e) => execute_untracked_edit(e),
         ParsedHookEvent::TranscriptCatchUp(e) => {
-            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path);
+            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path, e.session_id);
             Ok(vec![])
         }
     }

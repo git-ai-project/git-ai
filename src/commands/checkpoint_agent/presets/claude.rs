@@ -67,6 +67,7 @@ impl AgentPreset for ClaudePreset {
                 .map(|path| {
                     vec![ParsedHookEvent::TranscriptCatchUp(TranscriptCatchUp {
                         transcript_path: PathBuf::from(path),
+                        session_id: None,
                     })]
                 })
                 .unwrap_or_default());

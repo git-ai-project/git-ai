@@ -16,7 +16,7 @@ use crate::streams::db::{StreamRecord, StreamsDatabase};
 use crate::streams::types::StreamError;
 use crate::streams::watermark::{WatermarkStrategy, WatermarkType};
 use chrono::{TimeZone, Utc};
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -318,7 +318,11 @@ impl StreamWorkerHandle {
 #[derive(Debug, Clone)]
 pub enum CatchUpScope {
     /// The transcript at this path (the agent reported its turn ended).
-    Transcript(PathBuf),
+    Transcript {
+        path: PathBuf,
+        /// Set when this session's transcript may not be tracked yet.
+        session_id: Option<String>,
+    },
     /// Transcripts last read for this repo's checkpoints (it committed).
     Repo(PathBuf),
 }
@@ -334,6 +338,11 @@ enum WorkerNotification {
 const CATCH_UP_WINDOW_SECS: i64 = 24 * 60 * 60;
 const CATCH_UP_MAX_STREAMS: usize = 32;
 const CATCH_UP_SCAN_LIMIT: usize = 256;
+const MAX_AWAITING_TRANSCRIPTS: usize = 256;
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or(path.to_path_buf())
+}
 
 #[derive(Debug, Clone)]
 struct CheckpointNotification {
@@ -354,6 +363,8 @@ struct StreamWorker {
     priority_queue: BinaryHeap<ProcessingTask>,
     delayed_tasks: Vec<ProcessingTask>,
     in_flight: HashSet<(PathBuf, String)>,
+    /// By session ID. In memory only: a later edit hook adds the session again.
+    awaiting_transcript: HashMap<String, CheckpointNotification>,
     telemetry_handle: DaemonTelemetryWorkerHandle,
     shutdown_notify: Arc<Notify>,
     shutdown_flag: Arc<AtomicBool>,
@@ -385,6 +396,7 @@ impl StreamWorker {
             priority_queue: BinaryHeap::new(),
             delayed_tasks: Vec::new(),
             in_flight: HashSet::new(),
+            awaiting_transcript: HashMap::new(),
             telemetry_handle,
             shutdown_notify,
             shutdown_flag,
@@ -672,15 +684,46 @@ impl StreamWorker {
             WorkerNotification::Checkpoint(notification) => {
                 self.handle_checkpoint_notification(notification).await
             }
-            WorkerNotification::CatchUp(scope) => self.handle_catch_up(scope),
+            WorkerNotification::CatchUp(scope) => self.handle_catch_up(scope).await,
         }
     }
 
-    fn handle_catch_up(&mut self, scope: CatchUpScope) {
-        let canonical = |path: &Path| std::fs::canonicalize(path).unwrap_or(path.to_path_buf());
+    /// Sessions in `scope` whose edit hooks fired before their transcript existed.
+    fn take_awaiting_transcripts(&mut self, scope: &CatchUpScope) -> Vec<CheckpointNotification> {
+        match scope {
+            CatchUpScope::Transcript { path, session_id } => session_id
+                .as_ref()
+                .and_then(|session_id| self.awaiting_transcript.remove(session_id))
+                .map(|notification| CheckpointNotification {
+                    stream_path: path.clone(),
+                    ..notification
+                })
+                .into_iter()
+                .collect(),
+            CatchUpScope::Repo(repo) => {
+                let repo = canonical(repo);
+                self.awaiting_transcript
+                    .extract_if(|_, notification| {
+                        notification
+                            .repo_work_dir
+                            .as_deref()
+                            .is_some_and(|dir| canonical(dir) == repo)
+                    })
+                    .map(|(_, notification)| notification)
+                    .collect()
+            }
+        }
+    }
+
+    async fn handle_catch_up(&mut self, scope: CatchUpScope) {
+        for notification in self.take_awaiting_transcripts(&scope) {
+            self.handle_checkpoint_notification(notification).await;
+        }
         let since = chrono::Utc::now().timestamp() - CATCH_UP_WINDOW_SECS;
         let (stream_path, repo) = match &scope {
-            CatchUpScope::Transcript(path) => (Some(canonical(path).display().to_string()), None),
+            CatchUpScope::Transcript { path, .. } => {
+                (Some(canonical(path).display().to_string()), None)
+            }
             CatchUpScope::Repo(path) => (None, Some(canonical(path))),
         };
         let records =
@@ -740,6 +783,21 @@ impl StreamWorker {
     }
 
     async fn handle_checkpoint_notification(&mut self, notification: CheckpointNotification) {
+        // Cursor's first edit hooks fire before the transcript exists (W24). Nothing
+        // is registered for a missing file; the turn's `stop` or the next commit
+        // looks again.
+        if notification.tool == "cursor"
+            && crate::streams::agents::cursor::existing_transcript(&notification.stream_path)
+                .is_none()
+        {
+            if self.awaiting_transcript.len() < MAX_AWAITING_TRANSCRIPTS {
+                self.awaiting_transcript
+                    .insert(notification.session_id.clone(), notification);
+            }
+            return;
+        }
+        self.awaiting_transcript.remove(&notification.session_id);
+
         let canonical_path = std::fs::canonicalize(&notification.stream_path)
             .unwrap_or_else(|_| notification.stream_path.clone());
 

@@ -1035,6 +1035,7 @@ fn is_known_checkpoint_preset(arg: &str) -> bool {
             | "gemini"
             | "github-copilot"
             | "amp"
+            | "antigravity"
             | "windsurf"
             | "opencode"
             | "pi"

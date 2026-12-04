@@ -45,7 +45,7 @@ impl GitHubCopilotInstaller {
             .any(Self::is_github_copilot_checkpoint_command)
     }
 
-    fn shell_quote_path(path: &str) -> String {
+    pub(super) fn shell_quote_path(path: &str) -> String {
         if path
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "-_./:=@".contains(character))

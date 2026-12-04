@@ -80,6 +80,9 @@ pub struct KnownHumanEdit {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscriptCatchUp {
     pub transcript_path: PathBuf,
+    /// Set when the transcript may not be tracked yet: this session's edit hooks
+    /// fired before its transcript was known.
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +128,7 @@ pub enum StreamFormat {
     ContinueJson,
     GeminiJsonl,
     WindsurfJsonl,
+    AntigravityJsonl,
     CodexJsonl,
     CursorJsonl,
     DroidJsonl,
@@ -143,6 +147,7 @@ impl StreamFormat {
             | Self::CursorJsonl
             | Self::GeminiJsonl
             | Self::WindsurfJsonl
+            | Self::AntigravityJsonl
             | Self::CodexJsonl
             | Self::PiJsonl
             | Self::CopilotEventStreamJsonl => WatermarkType::ByteOffset,
