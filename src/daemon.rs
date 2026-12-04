@@ -1418,16 +1418,6 @@ fn apply_clone_notes_sync_side_effect(worktree: &str) -> Result<(), GitAiError> 
     Ok(())
 }
 
-fn apply_pull_fast_forward_working_log_side_effect(
-    worktree: &str,
-    old_head: &str,
-    new_head: &str,
-) -> Result<(), GitAiError> {
-    let repo = find_repository_in_path(worktree)?;
-    repo.storage.rename_working_log(old_head, new_head)?;
-    Ok(())
-}
-
 fn remove_working_log_attributions_for_pathspecs(
     repository: &Repository,
     head: &str,
@@ -8057,12 +8047,10 @@ impl ActorDaemonCoordinator {
             let (old_head, new_head) = Self::resolve_heads_for_command(cmd);
             if !old_head.is_empty() && !new_head.is_empty() && old_head != new_head {
                 let repo = find_repository_in_path(&worktree.to_string_lossy())?;
-                if repo_is_ancestor(&repo, &old_head, &new_head) {
-                    apply_pull_fast_forward_working_log_side_effect(
-                        &worktree.to_string_lossy(),
-                        &old_head,
-                        &new_head,
-                    )?;
+                if repo.storage.has_working_log(&old_head)
+                    && repo_is_ancestor(&repo, &old_head, &new_head)
+                {
+                    repo.storage.rename_working_log(&old_head, &new_head)?;
                 }
             }
         }

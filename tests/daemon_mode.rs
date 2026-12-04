@@ -56,6 +56,46 @@ enum DaemonReadyOutcome {
 }
 
 #[test]
+fn push_instead_of_literal_url_survives_unavailable_fetch_credentials() {
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_ALLOW_PROTOCOL", "file:http"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        ("GIT_ASKPASS", ""),
+    ]);
+    let dest = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let mut server = mockito::Server::new();
+    let challenge = server
+        .mock("GET", mockito::Matcher::Any)
+        .with_status(401)
+        .with_header("www-authenticate", "Basic realm=\"test\"")
+        .create();
+    repo.git_og(&["config", "credential.helper", ""]).unwrap();
+    let key = format!("url.{}.pushInsteadOf", dest.path().display());
+    repo.git_og(&["config", &key, &server.url()]).unwrap();
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    repo.stage_all_and_commit("tracked").unwrap();
+    let harness = WorkdirRaceHarness::new(&repo, repo.daemon_trace_socket_path());
+    harness.run_traced_git(
+        repo.path(),
+        &["push", &server.url(), "HEAD:refs/heads/published"],
+    );
+    let sync = ControlRequest::SyncFamily {
+        repo_working_dir: repo_workdir_string(&repo),
+    };
+    let socket = repo.daemon_control_socket_path();
+    let response =
+        send_control_request_with_timeout(&socket, &sync, Duration::from_secs(10)).unwrap();
+    assert!(response.ok);
+    challenge.assert();
+    let note = dest.git_og(&["notes", "--ref=ai", "show", "refs/heads/published"]);
+    assert!(
+        note.is_ok_and(|s| s.contains("tracked.txt")),
+        "literal push lost its note"
+    );
+}
+
+#[test]
 fn failed_notes_fetch_moves_pending_working_log_after_fast_forward_pull() {
     let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_NOTES_BACKEND_KIND", "git_notes")]);
     repo.git(&["commit", "--allow-empty", "-m", "base"])
@@ -96,6 +136,12 @@ fn failed_notes_fetch_moves_pending_working_log_after_fast_forward_pull() {
         .unwrap()
         .storage;
     assert!(storage.has_working_log(tip.trim()));
+    let log = storage.working_log_for_base_commit(tip.trim()).unwrap();
+    let checkpoints = log.read_all_checkpoints().unwrap();
+    assert!(checkpoints.iter().any(|checkpoint| {
+        checkpoint.kind == CheckpointKind::AiAgent
+            && checkpoint.entries.iter().any(|e| e.file == "tracked.txt")
+    }));
 }
 
 #[test]

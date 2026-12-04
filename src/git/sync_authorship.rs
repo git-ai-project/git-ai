@@ -331,7 +331,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
 // credential failure, let Git resolve pushurl and insteadOf/pushInsteadOf.
 fn has_distinct_push_url(repository: &Repository, remote: &str) -> bool {
     if remote.contains(':') || std::path::Path::new(remote).is_absolute() {
-        return false;
+        return has_distinct_literal_push_url(repository, remote);
     }
     let get_url = |flags: &[&str]| {
         let mut args = repository.global_args_for_exec();
@@ -341,12 +341,38 @@ fn has_distinct_push_url(repository: &Repository, remote: &str) -> bool {
         exec_git(&args).map(|output| output.stdout)
     };
     let Ok(fetch) = get_url(&[]) else {
-        return false;
+        return has_distinct_literal_push_url(repository, remote);
     };
     get_url(&["--push", "--all"]).is_ok_and(|push| {
         push.split(|&b| b == b'\n')
             .any(|url| !url.is_empty() && url.trim_ascii_end() != fetch.trim_ascii_end())
     })
+}
+
+// get-url accepts named remotes only. Ask Git for the effective rewrite
+// rules (including conditional includes), never passing a literal URL.
+fn has_distinct_literal_push_url(repository: &Repository, remote: &str) -> bool {
+    let mut args = repository.global_args_for_exec();
+    let pattern = r"^url\..*\.(pushinsteadof|insteadof)$";
+    args.extend(["config", "-z", "--get-regexp", pattern].map(str::to_owned));
+    exec_git(&args).is_ok_and(|out| push_rewrite_differs(remote, &out.stdout))
+}
+
+fn push_rewrite_differs(remote: &str, rules: &[u8]) -> bool {
+    let rewrite = |rule: &str| {
+        rules
+            .rsplit(|&byte| byte == 0)
+            .filter_map(|record| {
+                let (key, prefix) = std::str::from_utf8(record).ok()?.split_once('\n')?;
+                let base = key.strip_prefix("url.")?.strip_suffix(rule)?;
+                Some((prefix.len(), base, remote.strip_prefix(prefix)?))
+            })
+            // Longest prefix wins; preserve the first match on ties.
+            .max_by_key(|(len, _, _)| *len)
+            .map(|(_, base, rest)| format!("{base}{rest}"))
+    };
+    rewrite(".pushinsteadof")
+        .is_some_and(|push| push != rewrite(".insteadof").as_deref().unwrap_or(remote))
 }
 
 // Remote URLs, Git argv and even successful stderr may contain credentials.
@@ -458,6 +484,16 @@ fn build_authorship_push_args(global_args: Vec<String>, remote_name: &str) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_rewrite_does_not_repeat_auth_for_same_destination() {
+        let rules = b"url.write:.pushinsteadof\nrepo:\0\
+                      url.read:.insteadof\nrepo:\0\
+                      url.read:one.pushinsteadof\nrepo:one\0";
+        assert!(!push_rewrite_differs("repo:one/sub", rules));
+        assert!(push_rewrite_differs("repo:two", rules));
+        assert!(!push_rewrite_differs("unrelated", rules));
+    }
 
     fn set_http_backend_env(db_path: &str, server_url: &str) {
         // Safety: test-only env var manipulation, serialized on notes_db_env.
