@@ -169,9 +169,19 @@ fn test_installed_command_survives_a_missing_binary() {
     let repo = repo_with_antigravity(None);
     run_command(&repo, "install-hooks");
     let command = installed_command(&read_hooks(&repo), "PreToolUse");
-    let broken = command.replacen("git-ai", "git-ai-gone", 1);
-    assert_ne!(command, broken);
-    assert_silent_success(&run_as_antigravity(&repo, &broken, "{}"), "missing binary");
+    let (program, rest) = command.split_once(" checkpoint ").unwrap();
+    for (broken, context) in [
+        (
+            format!("{program}-gone checkpoint {rest}"),
+            "missing binary",
+        ),
+        (
+            command.replacen("git-ai", "git-ai-gone", 1),
+            "missing folder",
+        ),
+    ] {
+        assert_silent_success(&run_as_antigravity(&repo, &broken, "{}"), context);
+    }
 }
 
 /// The shell must find the program even when its folder needs quoting.
@@ -192,10 +202,11 @@ fn test_installed_command_finds_a_binary_in_a_folder_with_spaces() {
     assert!(command.contains("tools"), "{command}");
     let (program, _) = command.split_once(" checkpoint ").unwrap();
     let output = run_as_antigravity(&repo, &format!("{program} --version"), "");
-    assert!(
-        output.status.success() && !output.stdout.is_empty(),
-        "{output:?}"
-    );
+    // Not just any output: a binary that sees a cut-off name acts as plain `git`.
+    let direct = Command::new(&binary).arg("--version").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!output.stdout.is_empty());
+    assert_eq!(output.stdout, direct.stdout);
 }
 
 /// Antigravity blocks the edit when a hook overruns its 30 s timeout, and the

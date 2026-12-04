@@ -12,8 +12,7 @@ const CHECKPOINT_ARGS: &str = "checkpoint antigravity --hook-input stdin";
 
 /// Antigravity blocks the user's edit when a `PreToolUse` hook exits non-zero, is
 /// missing, or answers `{}`. These guards make every outcome silent and
-/// successful, so Git AI never decides anything for the user. The quote-free
-/// Windows form survives `cmd /c` however the caller quotes the whole command.
+/// successful, so Git AI never decides anything for the user.
 /// `scripts/check-antigravity-empty-reply.py` checks a real `agy` against this.
 const UNIX_GUARD: &str = ">/dev/null 2>&1 || true";
 const WINDOWS_GUARD: &str = ">NUL 2>&1 || exit 0";
@@ -42,15 +41,23 @@ impl AntigravityInstaller {
         format!("{binary} {CHECKPOINT_ARGS} {UNIX_GUARD}")
     }
 
+    /// No quotes, because `cmd /c` may strip or mangle them depending on how the caller
+    /// quotes the whole command. And no path in front of the arguments: an unquoted
+    /// path with a space reaches the binary cut off at the space, and the binary's
+    /// name decides whether it acts as `git-ai` or as `git`. So go to its folder first.
     fn windows_command(binary_path: &Path) -> String {
-        let mut binary = String::new();
-        for character in binary_path.to_string_lossy().chars() {
+        let binary_path = binary_path.to_string_lossy();
+        let (folder, binary) = binary_path
+            .rsplit_once('\\')
+            .unwrap_or((".", &*binary_path));
+        let mut escaped_folder = String::new();
+        for character in folder.chars() {
             if " &()^;,=".contains(character) {
-                binary.push('^');
+                escaped_folder.push('^');
             }
-            binary.push(character);
+            escaped_folder.push(character);
         }
-        format!("{binary} {CHECKPOINT_ARGS} {WINDOWS_GUARD}")
+        format!(r">NUL 2>&1 cd /d {escaped_folder}&& .\{binary} {CHECKPOINT_ARGS} {WINDOWS_GUARD}")
     }
 
     fn desired_entry(binary_path: &Path) -> Value {
@@ -165,7 +172,7 @@ mod tests {
             AntigravityInstaller::windows_command(Path::new(
                 r"C:\Users\a b\.git-ai\bin\git-ai.exe"
             )),
-            r"C:\Users\a^ b\.git-ai\bin\git-ai.exe checkpoint antigravity --hook-input stdin >NUL 2>&1 || exit 0"
+            r">NUL 2>&1 cd /d C:\Users\a^ b\.git-ai\bin&& .\git-ai.exe checkpoint antigravity --hook-input stdin >NUL 2>&1 || exit 0"
         );
     }
 
