@@ -376,7 +376,7 @@ fn execute_event(
         ParsedHookEvent::KnownHumanEdit(e) => execute_known_human_edit(e),
         ParsedHookEvent::UntrackedEdit(e) => execute_untracked_edit(e),
         ParsedHookEvent::TranscriptCatchUp(e) => {
-            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path, e.session_id);
+            super::bash_tool::signal_daemon_transcript_catch_up(e);
             Ok(vec![])
         }
     }

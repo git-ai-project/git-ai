@@ -110,6 +110,8 @@ pub enum ControlRequest {
         transcript_path: String,
         #[serde(default)]
         session_id: Option<String>,
+        #[serde(default)]
+        turn_usage: Option<serde_json::Value>,
     },
     /// Wait for the daemon to finish all in-flight work and flush telemetry.
     #[serde(rename = "await")]

@@ -1,8 +1,9 @@
 //! Core types for transcript processing.
 
+use super::model_extraction::observed_model;
 use super::watermark::{ByteOffsetWatermark, WatermarkStrategy};
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::Duration;
 
@@ -78,6 +79,33 @@ pub struct StreamBatch {
     pub new_watermark: Box<dyn crate::streams::WatermarkStrategy>,
 }
 
+/// The raw event for one turn's tokens, or `None` when none were observed.
+///
+/// A field the agent didn't report is left out, never sent as zero.
+pub fn turn_usage_event(
+    kind: &str,
+    turn_id: &str,
+    model: Option<&str>,
+    tokens: &[(&str, Option<u64>)],
+) -> Option<serde_json::Value> {
+    let used_any = tokens
+        .iter()
+        .any(|(_, count)| count.is_some_and(|count| count > 0));
+    if turn_id.is_empty() || !used_any {
+        return None;
+    }
+    let mut event = serde_json::json!({"type": kind, "turn_id": turn_id});
+    if let Some(model) = model.and_then(observed_model) {
+        event["model"] = model.into();
+    }
+    for (name, count) in tokens {
+        if let Some(count) = count {
+            event[*name] = (*count).into();
+        }
+    }
+    Some(event)
+}
+
 /// Read up to `batch_limit` complete JSONL records, starting at a byte offset.
 ///
 /// A line still being written is left for the next read. Errors and log lines
@@ -87,6 +115,26 @@ pub fn read_jsonl_from_offset(
     watermark: &dyn WatermarkStrategy,
     batch_limit: usize,
 ) -> Result<StreamBatch, StreamError> {
+    read_jsonl(path, watermark, batch_limit, false).map(|(batch, _)| batch)
+}
+
+/// `read_jsonl_from_offset`, with each event's line number in the file, from 1.
+pub fn read_numbered_jsonl_from_offset(
+    path: &Path,
+    watermark: &dyn WatermarkStrategy,
+    batch_limit: usize,
+) -> Result<(StreamBatch, Vec<usize>), StreamError> {
+    read_jsonl(path, watermark, batch_limit, true)
+}
+
+/// Line numbers count from the start of the file only if `number_from_start`,
+/// because that reads the lines before the offset again.
+fn read_jsonl(
+    path: &Path,
+    watermark: &dyn WatermarkStrategy,
+    batch_limit: usize,
+    number_from_start: bool,
+) -> Result<(StreamBatch, Vec<usize>), StreamError> {
     let byte_watermark = watermark
         .as_any()
         .downcast_ref::<ByteOffsetWatermark>()
@@ -115,6 +163,15 @@ pub fn read_jsonl_from_offset(
 
     let mut reader = BufReader::new(file);
 
+    let mut line_number = 0;
+    if number_from_start {
+        line_number =
+            count_lines((&mut reader).take(start_offset)).map_err(|e| StreamError::Transient {
+                message: format!("I/O error counting lines: {}", e),
+                retry_after: Duration::from_secs(5),
+            })?;
+    }
+
     reader
         .seek(SeekFrom::Start(start_offset))
         .map_err(|e| StreamError::Transient {
@@ -123,8 +180,8 @@ pub fn read_jsonl_from_offset(
         })?;
 
     let mut events = Vec::with_capacity(batch_limit);
+    let mut line_numbers = Vec::with_capacity(batch_limit);
     let mut current_offset = start_offset;
-    let mut line_number = 0;
 
     let mut line = String::new();
     loop {
@@ -157,6 +214,7 @@ pub fn read_jsonl_from_offset(
         };
 
         events.push(entry);
+        line_numbers.push(line_number);
         if events.len() >= batch_limit {
             break;
         }
@@ -164,10 +222,24 @@ pub fn read_jsonl_from_offset(
 
     let new_watermark = Box::new(ByteOffsetWatermark::new(current_offset));
 
-    Ok(StreamBatch {
+    let batch = StreamBatch {
         events,
         new_watermark,
-    })
+    };
+    Ok((batch, line_numbers))
+}
+
+fn count_lines(mut reader: impl BufRead) -> std::io::Result<usize> {
+    let mut count = 0;
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(count);
+        }
+        count += buffer.iter().filter(|byte| **byte == b'\n').count();
+        let length = buffer.len();
+        reader.consume(length);
+    }
 }
 
 #[cfg(test)]

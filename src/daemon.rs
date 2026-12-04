@@ -8063,11 +8063,13 @@ impl ActorDaemonCoordinator {
             ControlRequest::TranscriptCatchUp {
                 transcript_path,
                 session_id,
+                turn_usage,
             } => {
                 if let Some(worker) = &self.stream_worker {
                     worker.catch_up(crate::daemon::stream_worker::CatchUpScope::Transcript {
                         path: PathBuf::from(transcript_path),
                         session_id,
+                        turn_usage,
                     });
                 }
                 Ok(ControlResponse::ok(None, None))

@@ -112,6 +112,18 @@ pub trait Agent: Send + Sync {
         session_id: &str,
     ) -> Result<StreamBatch, StreamError>;
 
+    /// `read_incremental`, with each event's line number in the file, for agents
+    /// whose lines have no ID of their own. For the others the list is empty.
+    fn read_with_line_numbers(
+        &self,
+        path: &Path,
+        watermark: Box<dyn WatermarkStrategy>,
+        session_id: &str,
+    ) -> Result<(StreamBatch, Vec<usize>), StreamError> {
+        let batch = self.read_incremental(path, watermark, session_id)?;
+        Ok((batch, Vec::new()))
+    }
+
     /// Extract per-event external IDs from a raw transcript event.
     ///
     /// Returns (external_event_id, external_parent_event_id, external_tool_use_id).
@@ -188,6 +200,7 @@ const ALL_AGENT_TYPES: &[&str] = &[
     "codex",
     "amp",
     "antigravity",
+    "grok",
     "opencode",
     "pi",
 ];
@@ -210,6 +223,7 @@ pub fn get_agent(agent_type: &str) -> Option<Box<dyn Agent>> {
         "codex" => Some(Box::new(super::agents::CodexAgent::new())),
         "amp" => Some(Box::new(super::agents::AmpAgent::new())),
         "antigravity" => Some(Box::new(super::agents::AntigravityAgent)),
+        "grok" => Some(Box::new(super::agents::GrokAgent)),
         "opencode" => Some(Box::new(super::agents::OpenCodeAgent::new())),
         "pi" => Some(Box::new(super::agents::PiAgent::new())),
         _ => None,

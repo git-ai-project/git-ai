@@ -83,6 +83,8 @@ pub struct TranscriptCatchUp {
     /// Set when the transcript may not be tracked yet: this session's edit hooks
     /// fired before its transcript was known.
     pub session_id: Option<String>,
+    /// The ended turn's tokens, when the hook itself carries them.
+    pub turn_usage: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

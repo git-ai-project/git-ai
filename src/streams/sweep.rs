@@ -38,6 +38,7 @@ pub enum StreamFormat {
     ContinueJson,
     WindsurfJsonl,
     AntigravityJsonl,
+    GrokUsageJson,
     CodexJsonl,
     AmpThreadJson,
     OpenCodeSqlite,
@@ -57,6 +58,7 @@ impl std::fmt::Display for StreamFormat {
             Self::ContinueJson => write!(f, "ContinueJson"),
             Self::WindsurfJsonl => write!(f, "WindsurfJsonl"),
             Self::AntigravityJsonl => write!(f, "AntigravityJsonl"),
+            Self::GrokUsageJson => write!(f, "GrokUsageJson"),
             Self::CodexJsonl => write!(f, "CodexJsonl"),
             Self::AmpThreadJson => write!(f, "AmpThreadJson"),
             Self::OpenCodeSqlite => write!(f, "OpenCodeSqlite"),
@@ -79,9 +81,10 @@ impl StreamFormat {
             | Self::PiJsonl
             | Self::CopilotEventStreamJsonl => WatermarkType::ByteOffset,
             Self::DroidJsonl => WatermarkType::Hybrid,
-            Self::CopilotSessionJson | Self::ContinueJson | Self::AmpThreadJson => {
-                WatermarkType::RecordIndex
-            }
+            Self::CopilotSessionJson
+            | Self::ContinueJson
+            | Self::AmpThreadJson
+            | Self::GrokUsageJson => WatermarkType::RecordIndex,
             Self::OpenCodeSqlite | Self::CopilotOtelSqlite => WatermarkType::TimestampCursor,
         }
     }

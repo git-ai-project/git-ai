@@ -4,8 +4,10 @@
 //! as a backstop when the repo commits.
 
 use crate::repos::test_repo::{TEST_HOME_METRICS_DB, TestRepo};
+use git_ai::metrics::db::MetricsDatabase;
+use git_ai::metrics::types::MetricEventId;
 use git_ai::streams::{StreamRecord, StreamsDatabase};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -113,6 +115,21 @@ fn tracked_stream(repo: &TestRepo, tool: &str) -> StreamRecord {
         .collect();
     assert_eq!(rows.len(), 1, "one tracked {tool} transcript");
     rows.into_iter().next().unwrap()
+}
+
+/// Each recorded kind-5 event: its ID and its raw line, oldest first.
+pub(crate) fn session_events(repo: &TestRepo) -> Vec<(Option<String>, Value)> {
+    MetricsDatabase::open_at_path(&internal_db(repo, "metrics-db"))
+        .unwrap()
+        .get_metric_history(0, None, &[MetricEventId::SessionEvent as u16])
+        .unwrap()
+        .into_iter()
+        .map(|record| {
+            let values = record.event.values;
+            let id = values.get("1").and_then(Value::as_str).map(str::to_string);
+            (id, values["0"].clone())
+        })
+        .collect()
 }
 
 fn transcript_event_count(repo: &TestRepo) -> i64 {

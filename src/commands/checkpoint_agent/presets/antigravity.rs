@@ -31,6 +31,7 @@ impl AgentPreset for AntigravityPreset {
                             "transcriptPath",
                         )?),
                         session_id: None,
+                        turn_usage: None,
                     },
                 )]);
             }

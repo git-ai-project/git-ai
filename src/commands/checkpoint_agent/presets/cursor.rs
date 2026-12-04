@@ -10,6 +10,7 @@ use crate::error::GitAiError;
 use crate::mdm::utils::home_dir;
 use crate::streams::agents::cursor::{existing_transcript, tracked_model, transcript_path};
 use crate::streams::model_extraction::observed_model;
+use crate::streams::types::turn_usage_event;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -72,6 +73,7 @@ impl AgentPreset for CursorPreset {
                     ParsedHookEvent::TranscriptCatchUp(TranscriptCatchUp {
                         transcript_path,
                         session_id: Some(generate_session_id(&conversation_id, "cursor")),
+                        turn_usage: turn_usage(&data),
                     })
                 })
                 .into_iter()
@@ -200,6 +202,22 @@ impl AgentPreset for CursorPreset {
 
         Ok(vec![event])
     }
+}
+
+/// The turn's tokens. Some Cursor versions leave the fields out of `stop`.
+fn turn_usage(data: &serde_json::Value) -> Option<serde_json::Value> {
+    let count = |key| (key, data.get(key).and_then(serde_json::Value::as_u64));
+    turn_usage_event(
+        "cursor.turn_usage",
+        parse::optional_str(data, "generation_id")?,
+        parse::optional_str(data, "model"),
+        &[
+            count("input_tokens"),
+            count("output_tokens"),
+            count("cache_read_tokens"),
+            count("cache_write_tokens"),
+        ],
+    )
 }
 
 /// Normalize Windows paths that Cursor sends in Unix-style format.

@@ -8,6 +8,7 @@ use crate::authorship::ignore::{
     load_linguist_generated_patterns_from_path,
 };
 use crate::authorship::working_log::AgentId;
+use crate::commands::checkpoint_agent::presets::TranscriptCatchUp;
 use crate::daemon::control_api::{BashSnapshotQueryResponse, ControlRequest};
 use crate::daemon::{DaemonConfig, send_control_request, send_control_request_with_timeout};
 use crate::error::GitAiError;
@@ -1017,16 +1018,14 @@ pub fn signal_daemon_bash_hook_attempt(
 }
 
 /// Ask the daemon to re-read the rest of an already tracked transcript.
-pub(crate) fn signal_daemon_transcript_catch_up(
-    transcript_path: &Path,
-    session_id: Option<String>,
-) {
+pub(crate) fn signal_daemon_transcript_catch_up(event: TranscriptCatchUp) {
     let Some(socket) = effective_daemon_socket() else {
         return;
     };
     let request = ControlRequest::TranscriptCatchUp {
-        transcript_path: transcript_path.to_string_lossy().to_string(),
-        session_id,
+        transcript_path: event.transcript_path.to_string_lossy().to_string(),
+        session_id: event.session_id,
+        turn_usage: event.turn_usage,
     };
     if let Err(e) = send_control_request_with_timeout(&socket, &request, Duration::from_millis(500))
     {
