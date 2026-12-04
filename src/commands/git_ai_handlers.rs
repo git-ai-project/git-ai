@@ -53,7 +53,6 @@ pub fn handle_git_ai(args: &[String]) {
             | "install"
             | "uninstall-hooks"
             | "usage"
-            | "evidence"
             | "fleet"
     );
     if needs_daemon {
@@ -194,9 +193,6 @@ pub fn handle_git_ai(args: &[String]) {
         }
         "metrics-backfill" => {
             commands::metrics_backfill::handle_metrics_backfill(&args[1..]);
-        }
-        "evidence" => {
-            commands::evidence::handle_evidence(&args[1..]);
         }
         "fleet" => {
             commands::fleet::handle_fleet(&args[1..]);
@@ -356,8 +352,6 @@ fn print_help() {
     eprintln!("  usage              Show local AI usage statistics");
     eprintln!("    --period <1d|3d|7d|30d>  Time window (default: 30d)");
     eprintln!("    --json                 Output in JSON format");
-    eprintln!("  evidence           Consent-gated OpenCode evidence upload");
-    eprintln!("    sync-opencode --database <path> --session <id> --repository-url <url>");
     eprintln!("  fleet              Managed fleet bootstrap and machine credentials");
     eprintln!("    bootstrap install                 Read non-secret routing JSON from stdin");
     eprintln!("    credential install                Read one machine credential from stdin");

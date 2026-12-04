@@ -245,15 +245,6 @@ pub struct MetricDeliveryHealthBinding {
     pub credential_key_id: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EvidenceDeliveryBinding {
-    pub repository_id: String,
-    pub tenant_id: String,
-    pub repository_url: String,
-    pub api_base_url: String,
-    pub credential_key_id: String,
-}
-
 impl DeliveryPolicyCache {
     pub fn from_json(raw: &str) -> Result<Self, DeliveryPolicyError> {
         let document: DeliveryPolicyDocument = serde_json::from_str(raw)
@@ -380,34 +371,6 @@ impl DeliveryPolicyCache {
                 )
             })
             .collect()
-    }
-
-    pub fn resolve_evidence_repository(
-        &self,
-        raw_repository: &str,
-    ) -> Result<EvidenceDeliveryBinding, DeliveryPolicyError> {
-        let repository_url = crate::repo_url::normalize_repo_url(raw_repository).map_err(|_| {
-            DeliveryPolicyError::InvalidRepository {
-                repository_url: raw_repository.to_string(),
-            }
-        })?;
-        let entry = self.repositories.get(&repository_url).ok_or_else(|| {
-            DeliveryPolicyError::RepositoryNotEnrolled {
-                repository_url: repository_url.clone(),
-            }
-        })?;
-        let repository_id = entry.repository_id.clone().ok_or_else(|| {
-            DeliveryPolicyError::InvalidBinding(
-                "repository ID is required for evidence collection".to_string(),
-            )
-        })?;
-        Ok(EvidenceDeliveryBinding {
-            repository_id,
-            tenant_id: entry.tenant_id.clone(),
-            repository_url,
-            api_base_url: entry.api_base_url.clone(),
-            credential_key_id: entry.credential_key_id.clone(),
-        })
     }
 }
 
@@ -670,36 +633,6 @@ impl MetricDeliveryRuntime {
                     })
             })
             .collect()
-    }
-
-    pub fn bind_evidence_repository(
-        &self,
-        repository_url: &str,
-    ) -> Result<EvidenceDeliveryBinding, MetricDeliveryRuntimeError> {
-        let binding = self
-            .policy
-            .resolve_evidence_repository(repository_url)
-            .map_err(MetricDeliveryRuntimeError::from)?;
-        if let Some(managed) = &self.managed
-            && !managed
-                .envelope
-                .repository_policies()
-                .iter()
-                .any(|policy| policy.repository_id == binding.repository_id)
-        {
-            return Err(DeliveryPolicyError::RepositoryNotEnrolled {
-                repository_url: binding.repository_url,
-            }
-            .into());
-        }
-        Ok(binding)
-    }
-
-    pub fn credential_for_evidence_binding(
-        &self,
-        binding: &EvidenceDeliveryBinding,
-    ) -> Result<String, MetricDeliveryRuntimeError> {
-        self.resolve_credential(&binding.credential_key_id)
     }
 
     pub fn credential_for_health_binding(
@@ -1013,32 +946,6 @@ mod tests {
             )]
         );
         assert!(runtime.fleet_binding().is_err());
-    }
-
-    #[test]
-    fn test_evidence_binding_requires_and_returns_server_repository_id() {
-        let policy = DeliveryPolicyCache::from_json(policy_json()).unwrap();
-        let binding = policy
-            .resolve_evidence_repository("git@github.com:example/company-a.git")
-            .unwrap();
-        assert_eq!(
-            binding.repository_id,
-            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-        );
-        assert_eq!(
-            binding.repository_url,
-            "https://github.com/example/company-a"
-        );
-
-        let without_id = policy_json().replace(
-            "\"repository_id\": \"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa\",",
-            "",
-        );
-        let policy = DeliveryPolicyCache::from_json(&without_id).unwrap();
-        assert!(matches!(
-            policy.resolve_evidence_repository("https://github.com/example/company-a"),
-            Err(DeliveryPolicyError::InvalidBinding(_))
-        ));
     }
 
     #[test]
