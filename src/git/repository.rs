@@ -122,13 +122,15 @@ fn first_git_subcommand_index(args: &[String]) -> Option<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InternalGitProfile {
     General,
+    /// Optional remote sync. Never use for source notes needed to finish a rewrite.
+    BackgroundNotes,
     PatchParse,
     NumstatParse,
     RawDiffParse,
 }
 
 fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Vec<String> {
-    if profile == InternalGitProfile::General {
+    if profile_options(profile).is_empty() {
         return args;
     }
 
@@ -138,7 +140,7 @@ fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Ve
 
     let should_drop = |arg: &str| -> bool {
         match profile {
-            InternalGitProfile::General => false,
+            InternalGitProfile::General | InternalGitProfile::BackgroundNotes => false,
             InternalGitProfile::PatchParse => {
                 arg == "--ext-diff"
                     || arg == "--textconv"
@@ -219,7 +221,7 @@ fn strip_profile_conflicts(args: Vec<String>, profile: InternalGitProfile) -> Ve
 
 fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
     match profile {
-        InternalGitProfile::General => &[],
+        InternalGitProfile::General | InternalGitProfile::BackgroundNotes => &[],
         InternalGitProfile::PatchParse => &[
             "--no-ext-diff",
             "--no-textconv",
@@ -249,7 +251,7 @@ fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
 
 #[doc(hidden)]
 pub fn args_with_internal_git_profile(args: &[String], profile: InternalGitProfile) -> Vec<String> {
-    if profile == InternalGitProfile::General {
+    if profile_options(profile).is_empty() {
         return args.to_vec();
     }
 
@@ -2734,7 +2736,21 @@ fn exec_git_allow_nonzero_with_profile_and_env(
         }
     }
 
-    cmd.output().map_err(GitAiError::IoError)
+    let notes_transfer =
+        profile == InternalGitProfile::BackgroundNotes && crate::daemon::daemon_process_active();
+    if notes_transfer {
+        super::askpass::configure(&mut cmd);
+    }
+    let output = cmd.output().map_err(GitAiError::IoError)?;
+    if notes_transfer && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        for marker in [super::askpass::TIMEOUT_MARKER, super::askpass::UNAVAILABLE] {
+            if stderr.lines().any(|line| line == marker) {
+                return Err(GitAiError::Generic(marker.into()));
+            }
+        }
+    }
+    Ok(output)
 }
 
 /// Spawn a git command with stdout piped and stderr inherited.
@@ -3351,6 +3367,15 @@ mod tests {
                 explicit_command_env(&cmd, key),
                 Some(Some((*value).to_string()))
             );
+        }
+    }
+
+    #[test]
+    fn ordinary_internal_git_preserves_credential_prompt_settings() {
+        let mut cmd = Command::new("git");
+        apply_internal_git_machine_env(&mut cmd);
+        for key in ["GIT_ASKPASS", "GIT_TERMINAL_PROMPT", "GCM_INTERACTIVE"] {
+            assert!(explicit_command_env(&cmd, key).is_none());
         }
     }
 

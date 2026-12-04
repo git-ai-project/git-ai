@@ -7,7 +7,7 @@ use crate::{
     git::{cli_parser::ParsedGitInvocation, repository::exec_git},
 };
 
-use super::repository::Repository;
+use super::repository::{InternalGitProfile, Repository, exec_git_with_profile};
 
 #[cfg(windows)]
 fn disabled_hooks_config() -> &'static str {
@@ -221,21 +221,27 @@ pub fn fetch_authorship_notes(
     repository: &Repository,
     remote_name: &str,
 ) -> Result<NotesExistence, GitAiError> {
+    // A rewrite needs its source note now; a later sync cannot repair credit
+    // on the rewritten destination. Keep ordinary Git authentication here.
+    fetch_notes(repository, remote_name, InternalGitProfile::General)
+}
+
+pub(crate) fn fetch_background_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<NotesExistence, GitAiError> {
+    fetch_notes(repository, remote_name, InternalGitProfile::BackgroundNotes)
+}
+
+fn fetch_notes(
+    repository: &Repository,
+    remote_name: &str,
+    profile: InternalGitProfile,
+) -> Result<NotesExistence, GitAiError> {
     // Generate tracking ref for this remote
     let tracking_ref = tracking_ref_for_remote(remote_name);
 
-    tracing::info!(
-        remote = %remote_name,
-        backend = %"git_notes",
-        tracking_ref = %tracking_ref,
-        "fetching authorship notes"
-    );
-    tracing::debug!(
-        "fetching authorship notes for remote '{}' to tracking ref '{}'",
-        remote_name,
-        tracking_ref
-    );
-
+    tracing::info!(backend = "git_notes", "fetching authorship notes");
     // Fetch notes to tracking ref with explicit refspec.
     // If the remote does not have refs/notes/ai yet, treat that as NotFound.
     let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
@@ -248,67 +254,24 @@ pub fn fetch_authorship_notes(
         &fetch_refspec,
     );
 
-    tracing::debug!("fetch command: {:?}", fetch_authorship);
-
-    match exec_git(&fetch_authorship) {
-        Ok(output) => {
-            tracing::debug!(
-                "fetch stdout: '{}'",
-                String::from_utf8_lossy(&output.stdout)
-            );
-            tracing::debug!(
-                "fetch stderr: '{}'",
-                String::from_utf8_lossy(&output.stderr)
-            );
+    if let Err(error) = exec_git_with_profile(&fetch_authorship, profile) {
+        if is_missing_remote_notes_ref_error(&error) {
+            return Ok(NotesExistence::NotFound);
         }
-        Err(e) => {
-            if is_missing_remote_notes_ref_error(&e) {
-                tracing::debug!(
-                    "no authorship notes found on remote '{}', nothing to sync",
-                    remote_name
-                );
-                return Ok(NotesExistence::NotFound);
-            }
-            tracing::debug!("authorship fetch failed: {}", e);
-            return Err(e);
-        }
+        return Err(redact_notes_error(error));
     }
 
-    // After successful fetch, merge the tracking ref into refs/notes/ai
     let local_notes_ref = "refs/notes/ai";
-
-    if crate::git::refs::ref_exists(repository, &tracking_ref) {
-        if crate::git::refs::ref_exists(repository, local_notes_ref) {
-            // Both exist - merge them
-            tracing::debug!(
-                "merging authorship notes from {} into {}",
-                tracking_ref,
-                local_notes_ref
-            );
-            if let Err(e) = merge_notes_from_ref(repository, &tracking_ref) {
-                tracing::debug!("notes merge failed: {}", e);
-                // Fallback: manually merge notes when git notes merge crashes
-                if let Err(e2) = fallback_merge_notes_ours(repository, &tracking_ref) {
-                    tracing::debug!("fallback merge also failed: {}", e2);
-                    return Err(e2);
-                }
+    if ref_exists(repository, &tracking_ref) {
+        if ref_exists(repository, local_notes_ref) {
+            if merge_notes_from_ref(repository, &tracking_ref).is_err() {
+                // Git notes merge can fail on mixed-fanout notes trees.
+                fallback_merge_notes_ours(repository, &tracking_ref).map_err(redact_notes_error)?;
             }
         } else {
-            // Only tracking ref exists - copy it to local
-            tracing::debug!(
-                "initializing {} from tracking ref {}",
-                local_notes_ref,
-                tracking_ref
-            );
-            if let Err(e) = copy_ref(repository, &tracking_ref, local_notes_ref) {
-                tracing::debug!("notes copy failed: {}", e);
-                return Err(e);
-            }
+            copy_ref(repository, &tracking_ref, local_notes_ref).map_err(redact_notes_error)?;
         }
-    } else {
-        tracing::debug!("tracking ref {} was not created after fetch", tracking_ref);
     }
-
     Ok(NotesExistence::Found)
 }
 
@@ -338,6 +301,8 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         return Ok(());
     }
 
+    let exec_git =
+        |args: &[String]| exec_git_with_profile(args, InternalGitProfile::BackgroundNotes);
     let mut last_error = None;
 
     for attempt in 0..PUSH_NOTES_MAX_ATTEMPTS {
@@ -349,24 +314,30 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
             );
         }
 
-        fetch_and_merge_tracking_notes(repository, remote_name);
+        // The pre-push fetch remains best-effort, except when credentials are
+        // unavailable: don't immediately prompt again. The next push retries
+        // with current refs and credentials, not a detached stale operation.
+        if let Err(error) = fetch_background_notes(repository, remote_name)
+            && matches!(&error, GitAiError::Generic(s)
+                if s == super::askpass::TIMEOUT_MARKER || s == super::askpass::UNAVAILABLE)
+            && !has_distinct_push_url(repository, remote_name)
+        {
+            return Err(error);
+        }
 
         // Push notes without force (requires fast-forward)
         let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
 
-        tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
-
         match exec_git(&push_args) {
             Ok(_) => return Ok(()),
             Err(e) => {
-                tracing::debug!("authorship push failed: {}", e);
                 if is_non_fast_forward_error(&e) && attempt + 1 < PUSH_NOTES_MAX_ATTEMPTS {
                     // Another pusher updated remote notes between our merge and push.
                     // Retry the full fetch-merge-push cycle.
-                    last_error = Some(e);
+                    last_error = Some(redact_notes_error(e));
                     continue;
                 }
-                return Err(e);
+                return Err(redact_notes_error(e));
             }
         }
     }
@@ -375,57 +346,64 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         .unwrap_or_else(|| GitAiError::Generic("notes push exhausted retries".to_string())))
 }
 
-/// Fetch remote notes into a tracking ref and merge into local refs/notes/ai.
-fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
-    let tracking_ref = tracking_ref_for_remote(remote_name);
-    let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
-
-    let fetch_args = build_authorship_fetch_args(
-        repository.global_args_for_exec(),
-        remote_name,
-        &fetch_refspec,
-    );
-
-    tracing::debug!("pre-push authorship fetch: {:?}", &fetch_args);
-
-    // Fetch is best-effort; if it fails (e.g., no remote notes yet), continue
-    if exec_git(&fetch_args).is_err() {
-        return;
+// A named remote can fetch and push with independent credentials. Only on
+// credential failure, let Git resolve pushurl and insteadOf/pushInsteadOf.
+fn has_distinct_push_url(repository: &Repository, remote: &str) -> bool {
+    if remote.contains(':') || std::path::Path::new(remote).is_absolute() {
+        return has_distinct_literal_push_url(repository, remote);
     }
+    let get_url = |flags: &[&str]| {
+        let mut args = repository.global_args_for_exec();
+        args.extend(["remote".into(), "get-url".into()]);
+        args.extend(flags.iter().map(|s| s.to_string()));
+        args.extend(["--".into(), remote.to_owned()]);
+        exec_git(&args).map(|output| output.stdout)
+    };
+    let Ok(fetch) = get_url(&[]) else {
+        return has_distinct_literal_push_url(repository, remote);
+    };
+    get_url(&["--push", "--all"]).is_ok_and(|push| {
+        push.split(|&b| b == b'\n')
+            .any(|url| !url.is_empty() && url.trim_ascii_end() != fetch.trim_ascii_end())
+    })
+}
 
-    let local_notes_ref = "refs/notes/ai";
+// get-url accepts named remotes only. Ask Git for the effective rewrite
+// rules (including conditional includes), never passing a literal URL.
+fn has_distinct_literal_push_url(repository: &Repository, remote: &str) -> bool {
+    let mut args = repository.global_args_for_exec();
+    let pattern = r"^url\..*\.(pushinsteadof|insteadof)$";
+    args.extend(["config", "-z", "--get-regexp", pattern].map(str::to_owned));
+    exec_git(&args).is_ok_and(|out| push_rewrite_differs(remote, &out.stdout))
+}
 
-    if !ref_exists(repository, &tracking_ref) {
-        return;
-    }
+fn push_rewrite_differs(remote: &str, rules: &[u8]) -> bool {
+    let rewrite = |rule: &str| {
+        rules
+            .rsplit(|&byte| byte == 0)
+            .filter_map(|record| {
+                let (key, prefix) = std::str::from_utf8(record).ok()?.split_once('\n')?;
+                let base = key.strip_prefix("url.")?.strip_suffix(rule)?;
+                Some((prefix.len(), base, remote.strip_prefix(prefix)?))
+            })
+            // Longest prefix wins; preserve the first match on ties.
+            .max_by_key(|(len, _, _)| *len)
+            .map(|(_, base, rest)| format!("{base}{rest}"))
+    };
+    rewrite(".pushinsteadof")
+        .is_some_and(|push| push != rewrite(".insteadof").as_deref().unwrap_or(remote))
+}
 
-    if !ref_exists(repository, local_notes_ref) {
-        // Only tracking ref exists - copy it to local
-        tracing::debug!(
-            "pre-push: initializing {} from {}",
-            local_notes_ref,
-            tracking_ref
-        );
-        if let Err(e) = copy_ref(repository, &tracking_ref, local_notes_ref) {
-            tracing::debug!("pre-push notes copy failed: {}", e);
+// Remote URLs, Git argv and even successful stderr may contain credentials.
+fn redact_notes_error(error: GitAiError) -> GitAiError {
+    match error {
+        GitAiError::GitCliError { code, .. } if crate::daemon::daemon_process_active() => {
+            GitAiError::Generic(format!(
+                "Git notes sync failed (exit {})",
+                code.unwrap_or(-1)
+            ))
         }
-        return;
-    }
-
-    // Both exist - merge them
-    tracing::debug!(
-        "pre-push: merging {} into {}",
-        tracking_ref,
-        local_notes_ref
-    );
-    if let Err(e) = merge_notes_from_ref(repository, &tracking_ref) {
-        tracing::debug!("pre-push notes merge failed: {}", e);
-        // Fallback: manually merge notes when git notes merge crashes
-        // (e.g., due to corrupted/mixed-fanout notes trees, or git bugs
-        // with fanout-level mismatches on older git versions like macOS)
-        if let Err(e2) = fallback_merge_notes_ours(repository, &tracking_ref) {
-            tracing::debug!("pre-push fallback merge also failed: {}", e2);
-        }
+        other => other,
     }
 }
 
@@ -525,6 +503,16 @@ fn build_authorship_push_args(global_args: Vec<String>, remote_name: &str) -> Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_rewrite_does_not_repeat_auth_for_same_destination() {
+        let rules = b"url.write:.pushinsteadof\nrepo:\0\
+                      url.read:.insteadof\nrepo:\0\
+                      url.read:one.pushinsteadof\nrepo:one\0";
+        assert!(!push_rewrite_differs("repo:one/sub", rules));
+        assert!(push_rewrite_differs("repo:two", rules));
+        assert!(!push_rewrite_differs("unrelated", rules));
+    }
 
     fn set_http_backend_env(db_path: &str, server_url: &str) {
         // Safety: test-only env var manipulation, serialized on notes_db_env.
