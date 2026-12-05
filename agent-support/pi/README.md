@@ -53,6 +53,8 @@ Without an override file, the managed Pi extension only treats these as mutating
 - `edit` -> canonical `edit`, filepath field `path`
 - `write` -> canonical `write`, filepath field `path`
 
+Canonical `edit` tools also accept hashline patches passed as a raw string or as `{ "input": "<patch>" }`. File headers accept case-insensitive four-digit hexadecimal tags, filenames containing `#`, and trailing whitespace. Empty sections and patch body text are ignored, scanning stops at `*** End Patch` or `*** Abort`, and paths outside Git worktrees are skipped without dropping valid files in the same batch. Whole-file `MV` sections (and their destinations) are omitted fail-closed so moved human edits are not misattributed to Pi; register-based clipboard pastes (`CUT`/`PUT @r`) and partial writes from failed multi-file tool calls are not tracked as moves or partial attributions.
+
 ## Example: add Serena mutators
 
 ```json

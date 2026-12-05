@@ -8,6 +8,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - 'agent-support/pi/**'
       - 'src/**'
       - 'tests/**'
       - 'scripts/**'
@@ -20,6 +21,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'agent-support/pi/**'
       - 'src/**'
       - 'tests/**'
       - 'scripts/**'

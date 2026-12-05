@@ -22,6 +22,7 @@ const AI_AUTHOR_NAMES: &[&str] = &[
     "codex-cloud",
     "git-ai-cloud-agent",
     "agent-v1",
+    "pi",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,18 +198,31 @@ impl<'a> TestFile<'a> {
     }
 
     /// Helper function to check if an author string indicates AI authorship.
-    /// Strips email (angle-bracket portion) before matching to avoid false positives
-    /// like "amp" inside "example.com".
+    /// Strips email (angle-bracket portion) and matches on Unicode word boundaries
+    /// (including all combining marks `\p{M}`) so human names like "Spike", "Pia",
+    /// "Pi\u{FE0F}a", or "Campbell" do not match short tool IDs.
     fn is_ai_author_helper(author: &str) -> bool {
+        use std::sync::OnceLock;
+
+        static AI_AUTHOR_RE: OnceLock<regex::Regex> = OnceLock::new();
+        let re = AI_AUTHOR_RE.get_or_init(|| {
+            let alts = AI_AUTHOR_NAMES
+                .iter()
+                .map(|name| regex::escape(name))
+                .collect::<Vec<_>>()
+                .join("|");
+            regex::Regex::new(&format!(
+                r"(?i)(?:^|[^\p{{L}}\p{{N}}\p{{M}}_])(?:{alts})(?:$|[^\p{{L}}\p{{N}}\p{{M}}_])"
+            ))
+            .expect("valid AI author word-boundary regex")
+        });
+
         let name_only = if let Some(bracket) = author.find('<') {
             &author[..bracket]
         } else {
             author
         };
-        let name_lower = name_only.to_lowercase();
-        AI_AUTHOR_NAMES
-            .iter()
-            .any(|&ai_name| name_lower.contains(ai_name))
+        re.is_match(name_only)
     }
 
     /// Static version of parse_blame_line for use in from_existing_file

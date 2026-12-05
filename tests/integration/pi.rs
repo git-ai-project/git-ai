@@ -2,6 +2,7 @@ use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
 use crate::test_utils::fixture_path;
 use git_ai::authorship::working_log::{Checkpoint, CheckpointKind};
+use git_ai::git::test_utils::tempdir_outside_git;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -235,4 +236,286 @@ fn test_pi_post_commit_resyncs_latest_session_transcript() {
     assert_eq!(session_record.agent_id.tool, "pi");
     assert_eq!(session_record.agent_id.model, "gpt-5");
     // Note: Messages field has been removed from SessionRecord
+}
+
+#[test]
+fn test_pi_extension_hashline_parser_cases() {
+    let isolated = tempfile::tempdir().unwrap();
+    let override_dir = isolated.path().join(".pi").join("agent");
+    fs::create_dir_all(&override_dir).unwrap();
+    fs::write(
+        override_dir.join("git-ai.override.json"),
+        json!({
+            "version": 1,
+            "tools": {
+                "bash": { "kind": "ignore" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let extension_path = isolated.path().join("git-ai.mts");
+    fs::write(
+        &extension_path,
+        include_str!("../../agent-support/pi/git-ai.ts"),
+    )
+    .unwrap();
+
+    let (_session_dir, session_path) = copy_fixture_to_temp("pi-session-simple.jsonl");
+    let output = std::process::Command::new("node")
+        .arg("--experimental-strip-types")
+        .arg(fixture_path("pi-hashline-parser.test.mjs"))
+        .arg(&extension_path)
+        .arg(isolated.path())
+        .arg(&session_path)
+        .env("HOME", isolated.path())
+        .env("USERPROFILE", isolated.path())
+        .output()
+        .expect("Pi extension tests require Node.js 22.6 or newer");
+    assert!(
+        output.status.success(),
+        "Pi parser cases failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn test_pi_extension_tracks_hashline_edits_and_isolates_non_git_paths() {
+    let repo = TestRepo::new();
+    let root = repo.canonical_path();
+    let names = [
+        "legacy.txt",
+        "raw.txt",
+        "empty.txt",
+        "first.txt",
+        "config##hostname.home",
+        "nul.txt",
+        "unignored.txt",
+        "move source.txt",
+        "overwrite src.txt",
+        "overwrite dst.txt",
+        "unrelated.txt",
+        "ignored.txt",
+    ];
+    for name in names {
+        fs::write(root.join(name), "// baseline\n").unwrap();
+    }
+    fs::write(root.join(".git-ai-ignore"), "unignored.txt\n").unwrap();
+    repo.stage_all_and_commit("Initial Pi extension files")
+        .unwrap();
+    for name in names {
+        repo.filename(name)
+            .assert_committed_lines(crate::lines!["// baseline".unattributed_human()]);
+    }
+
+    let other_repo = TestRepo::new();
+    fs::write(other_repo.path().join("other.txt"), "// baseline\n").unwrap();
+    other_repo
+        .stage_all_and_commit("Other repository baseline")
+        .unwrap();
+    other_repo
+        .filename("other.txt")
+        .assert_committed_lines(crate::lines!["// baseline".unattributed_human()]);
+
+    let isolated = tempdir_outside_git();
+    let session_path = isolated.path().join("pi-session-simple.jsonl");
+    fs::copy(fixture_path("pi-session-simple.jsonl"), &session_path).unwrap();
+    let outside_path = isolated.path().join("outside.txt");
+    fs::write(&outside_path, "// baseline\n").unwrap();
+
+    // Uncommitted human additions before the multi-file hashline patch.
+    fs::write(root.join("first.txt"), "// baseline\n// manual first\n").unwrap();
+    fs::write(root.join("nul.txt"), "// baseline\n// human\0nul\n").unwrap();
+    fs::write(
+        root.join("unignored.txt"),
+        "// baseline\n// manual while ignored\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("move source.txt"),
+        "// baseline\n// manual moved\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("overwrite src.txt"),
+        "// baseline\n// manual overwrite\n",
+    )
+    .unwrap();
+    repo.git_ai(&[
+        "checkpoint",
+        "mock_known_human",
+        "first.txt",
+        "overwrite src.txt",
+    ])
+    .unwrap();
+
+    let command_env = repo.git_ai_command_without_pre_sync_for_test(&[], &[]);
+    let binary_path = command_env.get_program();
+    let extension_path = isolated.path().join("git-ai.mts");
+    fs::write(
+        &extension_path,
+        git_ai::mdm::agents::PiInstaller::generate_extension_content(Path::new(binary_path)),
+    )
+    .unwrap();
+
+    let mut command = std::process::Command::new("node");
+    for (key, value) in command_env.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command
+        .arg("--experimental-strip-types")
+        .arg(fixture_path("pi-extension-harness.mjs"))
+        .arg(&extension_path)
+        .arg(&root)
+        .arg(&session_path)
+        .arg(&outside_path)
+        .arg(other_repo.canonical_path())
+        .current_dir(isolated.path())
+        .output()
+        .expect("Pi extension tests require Node.js 22.6 or newer");
+    assert!(
+        output.status.success(),
+        "Pi extension harness failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    repo.sync_daemon_force();
+    // Deterministically drain other_repo's family on repo's daemon (which received
+    // the cross-repo batch) before committing in other_repo.
+    let other_root = other_repo.canonical_path();
+    let sync_response = git_ai::daemon::send_control_request(
+        &repo.daemon_control_socket_path(),
+        &git_ai::daemon::control_api::ControlRequest::SyncFamily {
+            repo_working_dir: other_root.to_string_lossy().to_string(),
+        },
+    )
+    .expect("SyncFamily for other_repo should succeed");
+    assert!(
+        sync_response.ok,
+        "SyncFamily for other_repo failed: {:?}",
+        sync_response.error
+    );
+    repo.git_ai(&["checkpoint", "mock_known_human", "first.txt"])
+        .unwrap();
+
+    repo.stage_all_and_commit("Hashline extension edits")
+        .unwrap();
+    repo.filename("legacy.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// legacy AI".ai(),
+        ]);
+    repo.filename("raw.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// raw AI".ai(),
+        ]);
+    repo.filename("first.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual first".human(),
+            "// AI first".ai(),
+            "[unrelated.txt#CAFE]".ai(),
+            "MV unrelated.txt".ai(),
+            "  *** End Patch".ai(),
+            "// manual after".human(),
+        ]);
+    repo.filename("config##hostname.home")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// AI config".ai(),
+        ]);
+    repo.filename("nul.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// human with nul removed".unattributed_human(),
+            "// edited after nul".unattributed_human(),
+        ]);
+    repo.filename("unignored.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual while ignored".unattributed_human(),
+            "// edited while unignoring".unattributed_human(),
+        ]);
+    repo.filename("renamed file.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual moved".unattributed_human(),
+        ]);
+    repo.filename("overwrite dst.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// manual overwrite".unattributed_human(),
+        ]);
+    for unchanged in ["empty.txt", "unrelated.txt", "ignored.txt"] {
+        let manual = format!("// manual {}", unchanged.strip_suffix(".txt").unwrap());
+        repo.filename(unchanged)
+            .assert_committed_lines(crate::lines![
+                "// baseline".unattributed_human(),
+                manual.unattributed_human(),
+            ]);
+    }
+    for removed in ["move source.txt", "overwrite src.txt"] {
+        assert!(
+            repo.git(&["ls-tree", "HEAD", "--", removed])
+                .unwrap()
+                .trim()
+                .is_empty(),
+            "{removed} should be absent from HEAD"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&outside_path).unwrap(),
+        "// baseline\n// outside edit\n"
+    );
+
+    other_repo
+        .stage_all_and_commit("Cross-repository batch edit")
+        .unwrap();
+    other_repo
+        .filename("other.txt")
+        .assert_committed_lines(crate::lines![
+            "// baseline".unattributed_human(),
+            "// AI other".ai(),
+        ]);
+}
+
+#[test]
+fn test_pi_human_author_name_fragments_are_not_ai() {
+    for name in [
+        "Spike",
+        "Pia",
+        "Pi\u{0301}a",
+        "Pi\u{FE0F}a",
+        "Piper",
+        "Campbell",
+    ] {
+        let mut repo = TestRepo::new();
+        repo.patch_git_ai_config(|patch| {
+            patch.author = Some(
+                serde_json::from_value(json!({
+                    "name": name,
+                    "email": "human@example.invalid",
+                }))
+                .unwrap(),
+            );
+        });
+        fs::write(repo.path().join("human.txt"), "Manual content\n").unwrap();
+        repo.stage_all_and_commit_with_env(
+            "Human author name",
+            &[("GIT_AUTHOR_NAME", name), ("GIT_COMMITTER_NAME", name)],
+        )
+        .unwrap();
+        let blame = repo.git_ai(&["blame", "human.txt"]).unwrap();
+        assert!(
+            blame.contains(name),
+            "expected blame output to contain human author {name:?}, got:\n{blame}"
+        );
+        repo.filename("human.txt")
+            .assert_committed_lines(crate::lines!["Manual content".human()]);
+    }
 }
