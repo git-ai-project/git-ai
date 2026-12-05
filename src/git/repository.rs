@@ -2860,10 +2860,17 @@ pub fn exec_git_stdin(args: &[String], stdin_data: &[u8]) -> Result<Output, GitA
 type StdinWriterHandle = std::thread::JoinHandle<std::io::Result<()>>;
 
 fn spawn_git_piped(effective_args: &[String]) -> Result<Child, GitAiError> {
+    spawn_git_with_input(effective_args, std::process::Stdio::piped())
+}
+
+fn spawn_git_with_input(
+    effective_args: &[String],
+    stdin: std::process::Stdio,
+) -> Result<Child, GitAiError> {
     spawn_probe_log(effective_args);
     let mut cmd = Command::new(config::Config::get().git_cmd());
     cmd.args(effective_args)
-        .stdin(std::process::Stdio::piped())
+        .stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     apply_internal_git_machine_env(&mut cmd);
@@ -3032,6 +3039,40 @@ pub fn exec_git_stdin_with_profile(
         args_with_internal_git_profile(&args_with_disabled_hooks_if_needed(args), profile);
     let (child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data)?;
 
+    wait_git_output(child, stdin_handle, effective_args)
+}
+
+/// Pipe Git's output directly to another Git process. Drain both children
+/// concurrently and check both statuses, even if the consumer fails to start.
+pub(crate) fn exec_git_pipeline(
+    producer: &[String],
+    consumer: &[String],
+    input: &[u8],
+) -> Result<Output, GitAiError> {
+    let prepare = |args: &[String]| {
+        args_with_internal_git_profile(
+            &args_with_disabled_hooks_if_needed(args),
+            InternalGitProfile::General,
+        )
+    };
+    let producer = prepare(producer);
+    let consumer = prepare(consumer);
+    let (mut first, writer) = spawn_git_stdin_piped(&producer, input)?;
+    let stdout = first.stdout.take().expect("piped stdout");
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(move || wait_git_output(first, writer, producer));
+        let second = spawn_git_with_input(&consumer, stdout.into())?;
+        let output = wait_git_output(second, None, consumer)?;
+        drain.join().expect("producer thread panicked")?;
+        Ok(output)
+    })
+}
+
+fn wait_git_output(
+    child: Child,
+    stdin_handle: Option<StdinWriterHandle>,
+    effective_args: Vec<String>,
+) -> Result<Output, GitAiError> {
     let output = child.wait_with_output().map_err(GitAiError::IoError)?;
 
     if let Some(handle) = stdin_handle

@@ -9,7 +9,12 @@ fn direct_test_repo() -> TestRepo {
 }
 
 fn run_ci_local_merge(repo: &TestRepo, merge_sha: &str, head_sha: &str, base_sha: &str) -> String {
-    repo.git_ai(&[
+    repo.git_ai(&merge_args(merge_sha, head_sha, base_sha))
+        .expect("ci local merge should succeed")
+}
+
+fn merge_args<'a>(merge_sha: &'a str, head_sha: &'a str, base_sha: &'a str) -> [&'a str; 15] {
+    [
         "ci",
         "local",
         "merge",
@@ -25,8 +30,15 @@ fn run_ci_local_merge(repo: &TestRepo, merge_sha: &str, head_sha: &str, base_sha
         base_sha,
         "--skip-fetch",
         "--skip-push",
-    ])
-    .expect("ci local merge should succeed")
+    ]
+}
+
+fn merge_with_spawn_log(repo: &TestRepo, args: &[&str]) -> (String, String) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let output = repo
+        .git_ai_with_env(args, &[("GIT_AI_SPAWN_LOG", log.path().to_str().unwrap())])
+        .unwrap();
+    (output, std::fs::read_to_string(log.path()).unwrap())
 }
 
 fn assert_ci_rewrite_succeeded(output: &str) {
@@ -84,7 +96,10 @@ fn test_ci_squash_merge_basic() {
         .commit_sha;
 
     let merge_sha = squash_feature_with_raw_git(&repo, "squash feature");
-    let output = run_ci_local_merge(&repo, &merge_sha, &head_sha, &base_sha);
+    let (output, spawns) =
+        merge_with_spawn_log(&repo, &merge_args(&merge_sha, &head_sha, &base_sha));
+    // The parent is already known when PR enumeration (rev-list) finishes.
+    assert!(!spawns.contains("rev-list\nrev-parse\nls-tree\n"));
     assert_ci_rewrite_succeeded(&output);
 
     feature.assert_lines_and_blame(crate::lines![
@@ -327,6 +342,131 @@ fn test_ci_rebase_merge_with_unchanged_prefix() {
 }
 
 #[test]
+fn test_ci_squash_after_matching_empty_commit() {
+    let repo = TestRepo::new();
+    let base = setup_main(&repo);
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "rerun CI"])
+        .unwrap();
+    let mut file = repo.filename("feature.txt");
+    file.set_contents(crate::lines!["feature".ai()]);
+    let head = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+    file.assert_lines_and_blame(crate::lines!["feature".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    // Identical author, date and message, different commit.
+    repo.git_og(&[
+        "-c",
+        "user.name=Other",
+        "commit",
+        "--allow-empty",
+        "-C",
+        "feature^",
+    ])
+    .unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["commit", "-C", "feature"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    let output = run_ci_local_merge(&repo, tip.trim(), &head, &base);
+    assert!(output.contains("Detected squash merge"), "{output}");
+    file.assert_lines_and_blame(crate::lines!["feature".ai()]);
+}
+
+#[test]
+fn test_ci_rebase_merge_with_empty_middle_and_tip() {
+    check_empty_rebase(false, false);
+    check_empty_rebase(false, true);
+}
+
+#[test]
+fn test_ci_rebase_merge_dropping_empty_commits() {
+    check_empty_rebase(true, true);
+    check_empty_rebase(true, false);
+}
+
+fn check_empty_rebase(drop_empty: bool, stale: bool) {
+    let repo = TestRepo::new();
+    let original_base = setup_main(&repo);
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    if drop_empty {
+        repo.git_og(&["commit", "--allow-empty", "-m", "start CI"])
+            .unwrap();
+    }
+    // The raw-diff fast path must work even when user config leaves
+    // non-UTF-8 bytes unquoted (filesystems permitting).
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        repo.git_og(&["config", "core.quotePath", "false"]).unwrap();
+        let path = std::ffi::OsStr::from_bytes(b"odd\xff\nname");
+        std::fs::write(repo.path().join(path), b"data").unwrap();
+    }
+    let files = ["first.txt", "second.txt"];
+    for name in files {
+        let mut file = repo.filename(name);
+        file.set_contents(crate::lines![name.ai()]);
+        repo.stage_all_and_commit(name).unwrap();
+        file.assert_lines_and_blame(crate::lines![name.ai()]);
+        repo.git_og(&["commit", "--allow-empty", "-m", "rerun CI"])
+            .unwrap();
+    }
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    for _ in 0..3 {
+        repo.git_og(&["commit", "--allow-empty", "-m", "advance main"])
+            .unwrap();
+    }
+    let upstream = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["notes", "--ref=ai", "add", "-m", "existing note"])
+        .unwrap();
+    let base = if stale { &original_base } else { &upstream };
+    let mode = if drop_empty {
+        "--no-keep-empty"
+    } else {
+        "--keep-empty"
+    };
+    repo.git_og(&["rebase", mode, "main", "feature"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    let origin = tempfile::tempdir().unwrap();
+    let path = origin.path().to_str().unwrap();
+    repo.git_og(&["init", "--bare", path]).unwrap();
+    repo.git_og(&["remote", "add", "origin", path]).unwrap();
+    let args = merge_args(tip.trim(), head.trim(), base.trim());
+    let (skip_push, args) = args.split_last().unwrap();
+    assert_eq!(*skip_push, "--skip-push");
+    let (output, spawns) = merge_with_spawn_log(&repo, args);
+    // Identical blob transitions should not open and diff the blobs.
+    assert!(!spawns.lines().any(|cmd| cmd == "patch-id"));
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    assert_eq!(
+        repo.git_og(&["notes", "--ref=ai", "show", upstream.trim()])
+            .unwrap(),
+        "existing note\n"
+    );
+    let revisions = if drop_empty {
+        ["HEAD", "HEAD~1"]
+    } else {
+        ["HEAD~1", "HEAD~3"]
+    };
+    for rev in revisions {
+        let sha = repo.git_og(&["rev-parse", rev]).unwrap();
+        let remote = repo
+            .git_og(&["--git-dir", path, "notes", "--ref=ai", "show", sha.trim()])
+            .unwrap();
+        assert_eq!(
+            remote.trim(),
+            repo.read_authorship_note(sha.trim()).unwrap().trim()
+        );
+    }
+    for name in files {
+        repo.filename(name)
+            .assert_lines_and_blame(crate::lines![name.ai()]);
+    }
+}
+
+#[test]
 fn test_ci_rebase_merge_after_upstream_rename() {
     check_rename_rebase(false, &["rebase", "main", "feature"]);
 }
@@ -370,7 +510,16 @@ fn check_rename_rebase(short_base: bool, rebase: &[&str]) {
     repo.git_og(rebase).unwrap();
     let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
 
-    let output = run_ci_local_merge(&repo, tip.trim(), &head, base.trim());
+    let (output, spawns) = merge_with_spawn_log(&repo, &merge_args(tip.trim(), &head, base.trim()));
+    // One PR enumeration and one bounded walk, not a second full base range.
+    let walks = spawns
+        .lines()
+        .take_while(|cmd| *cmd != "log")
+        .filter(|cmd| *cmd == "rev-list")
+        .count();
+    assert!(walks <= 2, "{walks} history walks before provenance check");
+    // One exact replay proves the rename without also diffing both versions.
+    assert!(!spawns.lines().any(|cmd| cmd == "patch-id"));
     assert!(output.contains("Detected rebase merge"), "{output}");
     feature.assert_lines_and_blame(crate::lines!["feature".ai()]);
     other.assert_lines_and_blame(crate::lines!["other".ai()]);
@@ -378,6 +527,25 @@ fn check_rename_rebase(short_base: bool, rebase: &[&str]) {
 
 #[test]
 fn test_ci_rebase_merge_commit_order_pairing() {
+    check_overlapping_rebase(None);
+}
+
+#[test]
+fn test_ci_rebase_proof_does_not_run_external_merge_driver() {
+    check_overlapping_rebase(Some(MergeProbe::Driver));
+}
+
+#[test]
+fn test_ci_rebase_proof_does_not_run_external_filters() {
+    check_overlapping_rebase(Some(MergeProbe::Filters));
+}
+
+enum MergeProbe {
+    Driver,
+    Filters,
+}
+
+fn check_overlapping_rebase(probe: Option<MergeProbe>) {
     let repo = TestRepo::new();
     setup_main(&repo);
     let mut file_a = repo.filename("file_a.txt");
@@ -419,7 +587,41 @@ fn test_ci_rebase_merge_commit_order_pairing() {
 
     repo.git_og(&["config", "log.abbrevCommit", "true"])
         .unwrap();
+    let base_sha = if let Some(probe) = probe {
+        let attribute = match probe {
+            MergeProbe::Driver => {
+                repo.git_og(&[
+                    "config",
+                    "merge.probe.driver",
+                    "echo ran > driver-ran && git merge-file %A %O %B",
+                ])
+                .unwrap();
+                "merge"
+            }
+            MergeProbe::Filters => {
+                repo.git_og(&["config", "merge.renormalize", "true"])
+                    .unwrap();
+                for key in ["filter.probe.clean", "filter.probe.smudge"] {
+                    repo.git_og(&["config", key, "echo ran > driver-ran && cat"])
+                        .unwrap();
+                }
+                "filter"
+            }
+        };
+        std::fs::write(
+            repo.path().join(".gitattributes"),
+            format!("file_a.txt {attribute}=probe\n"),
+        )
+        .unwrap();
+        repo.git_og(&["rev-parse", "HEAD~2"])
+            .unwrap()
+            .trim()
+            .to_owned()
+    } else {
+        base_sha
+    };
     let output = run_ci_local_merge(&repo, &new_sha2, &feature_sha2, &base_sha);
+    assert!(!repo.path().join("driver-ran").exists());
     assert!(output.contains("Detected rebase merge"), "{output}");
     assert_ci_rewrite_succeeded(&output);
 
@@ -821,15 +1023,20 @@ fn check_ci_local_open_pr_rebase(with_empty_commit: bool) {
 
 #[test]
 fn test_ci_local_merge_squash_on_linear_main_does_not_note_base_commits() {
-    check_ci_squash_on_linear_main(false);
+    check_ci_squash_on_linear_main(false, false);
 }
 
 #[test]
 fn test_ci_local_merge_squash_with_stale_base() {
-    check_ci_squash_on_linear_main(true);
+    check_ci_squash_on_linear_main(true, false);
 }
 
-fn check_ci_squash_on_linear_main(stale_base: bool) {
+#[test]
+fn test_ci_stale_squash_with_empty_pr_commit() {
+    check_ci_squash_on_linear_main(true, true);
+}
+
+fn check_ci_squash_on_linear_main(stale_base: bool, empty: bool) {
     let repo = direct_test_repo();
     repo.git_og(&["config", "user.name", "Test User"]).unwrap();
     repo.git_og(&["config", "user.email", "test@example.com"])
@@ -875,6 +1082,10 @@ fn check_ci_squash_on_linear_main(stale_base: bool) {
     // feature branch off B0 with 3 AI commits (each gets a note via the wrapper)
     repo.git_og(&["checkout", "-b", "feature", &b0_sha])
         .unwrap();
+    if empty {
+        repo.git_og(&["commit", "--allow-empty", "-m", "rerun CI"])
+            .unwrap();
+    }
     let files = ["a.txt", "b.txt", "c.txt"];
     for file in files {
         let mut feature = repo.filename(file);
