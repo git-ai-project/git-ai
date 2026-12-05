@@ -67,6 +67,15 @@ pub fn handle_git_ai(args: &[String]) {
                     err
                 );
                 if args[0].as_str() == "checkpoint" {
+                    if args.get(1).map(String::as_str) == Some("antigravity") {
+                        println!(
+                            "{}",
+                            crate::commands::checkpoint_agent::presets::antigravity_hook_stdout_response(
+                                extract_hook_event_hint(&args[1..]),
+                                None
+                            )
+                        );
+                    }
                     std::process::exit(0);
                 }
                 std::process::exit(1);
@@ -324,7 +333,7 @@ fn print_help() {
     eprintln!("Commands:");
     eprintln!("  checkpoint         Checkpoint working changes and attribute author");
     eprintln!(
-        "    Presets: claude, cline, codex, continue-cli, cursor, gemini, github-copilot, amp, windsurf, opencode, pi, ai_tab, firebender, human, mock_ai, mock_known_human, known_human"
+        "    Presets: claude, cline, codex, continue-cli, cursor, gemini, antigravity, github-copilot, amp, windsurf, opencode, pi, ai_tab, firebender, human, mock_ai, mock_known_human, known_human"
     );
     eprintln!(
         "    --hook-input <json|stdin>   JSON payload required by presets, or 'stdin' to read from stdin"
@@ -405,50 +414,102 @@ fn print_help() {
     std::process::exit(0);
 }
 
-fn handle_checkpoint(args: &[String]) {
-    let perf = std::env::var("GIT_AI_DEBUG_PERFORMANCE").is_ok_and(|v| !v.is_empty() && v != "0");
-    let t0 = std::time::Instant::now();
+fn extract_hook_event_hint(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .find(|pair| pair[0] == "--hook-event")
+        .map(|pair| pair[1].as_str())
+}
 
+fn read_hook_input_from_args(args: &[String]) -> Result<Option<String>, ()> {
     let mut hook_input = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--hook-input" => {
                 if i + 1 < args.len() {
-                    hook_input = Some(strip_utf8_bom(args[i + 1].clone()));
-                    if hook_input.as_ref().unwrap() == "stdin" {
+                    let raw = strip_utf8_bom(args[i + 1].clone());
+                    if raw == "stdin" {
                         let mut stdin = std::io::stdin();
                         let mut buffer = Vec::new();
                         if let Err(e) = stdin.read_to_end(&mut buffer) {
                             eprintln!("Failed to read stdin for hook input: {}", e);
-                            std::process::exit(0);
+                            return Err(());
                         }
                         let buffer = match decode_hook_input_bytes(buffer) {
                             Ok(buffer) => buffer,
                             Err(e) => {
                                 eprintln!("Failed to decode stdin for hook input: {}", e);
-                                std::process::exit(0);
+                                return Err(());
                             }
                         };
                         if buffer.trim().is_empty() {
                             eprintln!("No hook input provided (via --hook-input or stdin).");
-                            std::process::exit(0);
+                            return Err(());
                         }
                         hook_input = Some(strip_utf8_bom(buffer));
-                    } else if hook_input.as_ref().unwrap().trim().is_empty() {
+                    } else if raw.trim().is_empty() {
                         eprintln!("Error: --hook-input requires a value");
-                        std::process::exit(0);
+                        return Err(());
+                    } else {
+                        hook_input = Some(raw);
                     }
                     i += 2;
                 } else {
                     eprintln!("Error: --hook-input requires a value or 'stdin' to read from stdin");
-                    std::process::exit(0);
+                    return Err(());
                 }
+            }
+            "--hook-event" => {
+                i += 2;
             }
             _ => {
                 i += 1;
             }
         }
+    }
+    Ok(hook_input)
+}
+
+fn handle_checkpoint(args: &[String]) {
+    let is_antigravity = args.first().map(String::as_str) == Some("antigravity");
+    let event_hint = if is_antigravity {
+        extract_hook_event_hint(args)
+    } else {
+        None
+    };
+    let mut antigravity_response = is_antigravity.then(|| {
+        crate::commands::checkpoint_agent::presets::antigravity_hook_stdout_response(
+            event_hint, None,
+        )
+    });
+
+    handle_checkpoint_inner(args, is_antigravity, event_hint, &mut antigravity_response);
+
+    if let Some(response) = antigravity_response {
+        println!("{}", response);
+    }
+}
+
+fn handle_checkpoint_inner(
+    args: &[String],
+    is_antigravity: bool,
+    event_hint: Option<&str>,
+    antigravity_response: &mut Option<&'static str>,
+) {
+    let perf = std::env::var("GIT_AI_DEBUG_PERFORMANCE").is_ok_and(|v| !v.is_empty() && v != "0");
+    let t0 = std::time::Instant::now();
+
+    let Ok(hook_input) = read_hook_input_from_args(args) else {
+        return;
+    };
+
+    if is_antigravity && event_hint.is_none() {
+        *antigravity_response = Some(
+            crate::commands::checkpoint_agent::presets::antigravity_hook_stdout_response(
+                None,
+                hook_input.as_deref(),
+            ),
+        );
     }
 
     if perf {
@@ -465,13 +526,24 @@ fn handle_checkpoint(args: &[String]) {
     } else if crate::commands::checkpoint_agent::presets::resolve_preset(args[0].as_str()).is_err()
     {
         eprintln!("Usage: git-ai checkpoint <preset> [--hook-input <json|stdin>] [files...]");
-        std::process::exit(0);
+        return;
     } else {
         (args[0].as_str(), &args[1..])
     };
 
     let effective_hook_input =
         hook_input.unwrap_or_else(|| synthesize_hook_input_from_cli_args(preset_name, file_args));
+
+    // Older Antigravity versions (< 1.5.4) omit `hookEventName` in stdin JSON;
+    // backfill from `--hook-event` when supplied by our installed hook command.
+    let effective_hook_input = if is_antigravity {
+        crate::commands::checkpoint_agent::presets::antigravity_backfill_hook_event(
+            effective_hook_input,
+            event_hint,
+        )
+    } else {
+        effective_hook_input
+    };
 
     if perf {
         eprintln!(
@@ -488,7 +560,7 @@ fn handle_checkpoint(args: &[String]) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("{} preset error: {}", preset_name, e);
-            std::process::exit(0);
+            return;
         }
     };
 
@@ -502,14 +574,14 @@ fn handle_checkpoint(args: &[String]) {
     }
 
     if requests.is_empty() {
-        std::process::exit(0);
+        return;
     }
 
     for request in &requests {
         for file in &request.files {
             if !file.path.is_absolute() {
                 eprintln!("Error: file path must be absolute: {}", file.path.display());
-                std::process::exit(0);
+                return;
             }
         }
     }
@@ -534,7 +606,7 @@ fn handle_checkpoint(args: &[String]) {
                         eprintln!(
                             "Skipping checkpoint because repository is excluded or not in allow_repositories list"
                         );
-                        std::process::exit(0);
+                        return;
                     }
                 }
             }
@@ -556,7 +628,7 @@ fn handle_checkpoint(args: &[String]) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Background worker unavailable: {}", e);
-            std::process::exit(0);
+            return;
         }
     };
 
@@ -567,6 +639,7 @@ fn handle_checkpoint(args: &[String]) {
         );
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     let mut sent_count = 0u64;
     for request in requests {
         let t_send = std::time::Instant::now();
@@ -584,9 +657,12 @@ fn handle_checkpoint(args: &[String]) {
                     eprintln!(
                         "Failed to send checkpoint to background worker: daemon receipt acknowledgement omitted sequence"
                     );
-                    std::process::exit(0);
+                    return;
                 }
-                sent_count += 1;
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    sent_count += 1;
+                }
             }
             Ok(response) => {
                 eprintln!(
@@ -595,17 +671,22 @@ fn handle_checkpoint(args: &[String]) {
                         .error
                         .unwrap_or_else(|| "daemon rejected checkpoint".to_string())
                 );
-                std::process::exit(0);
+                return;
             }
             Err(error) => {
                 eprintln!("Failed to send checkpoint to background worker: {error}");
-                std::process::exit(0);
+                return;
             }
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     if std::env::var_os("GIT_AI_TEST_DB_PATH").is_some() {
-        println!("checkpoint_requests={}", sent_count);
+        if is_antigravity {
+            eprintln!("checkpoint_requests={}", sent_count);
+        } else {
+            println!("checkpoint_requests={}", sent_count);
+        }
     }
 
     if perf {

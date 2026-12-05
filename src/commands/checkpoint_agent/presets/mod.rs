@@ -3,6 +3,7 @@ pub mod parse;
 mod agent_v1;
 mod ai_tab;
 mod amp;
+mod antigravity;
 mod claude;
 mod cline;
 mod codex;
@@ -150,12 +151,16 @@ pub trait AgentPreset {
     fn parse(&self, hook_input: &str, trace_id: &str) -> Result<Vec<ParsedHookEvent>, GitAiError>;
 }
 
+pub use antigravity::backfill_hook_event as antigravity_backfill_hook_event;
+pub use antigravity::hook_stdout_response as antigravity_hook_stdout_response;
+
 pub fn resolve_preset(name: &str) -> Result<Box<dyn AgentPreset>, GitAiError> {
     match name {
         "claude" => Ok(Box::new(claude::ClaudePreset)),
         "cline" => Ok(Box::new(cline::ClinePreset)),
         "codex" => Ok(Box::new(codex::CodexPreset)),
         "gemini" => Ok(Box::new(gemini::GeminiPreset)),
+        "antigravity" => Ok(Box::new(antigravity::AntigravityPreset)),
         "windsurf" => Ok(Box::new(windsurf::WindsurfPreset)),
         "continue-cli" => Ok(Box::new(continue_cli::ContinueCliPreset)),
         "cursor" => Ok(Box::new(cursor::CursorPreset)),
