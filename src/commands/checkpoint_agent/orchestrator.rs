@@ -252,7 +252,8 @@ fn record_only_real_models(events: &mut [ParsedHookEvent]) {
             ParsedHookEvent::PostBashCall(e) => &mut e.context,
             ParsedHookEvent::KnownHumanEdit(_)
             | ParsedHookEvent::UntrackedEdit(_)
-            | ParsedHookEvent::TranscriptCatchUp(_) => continue,
+            | ParsedHookEvent::TranscriptCatchUp(_)
+            | ParsedHookEvent::PermissionAsked(_) => continue,
         };
         let model = &mut context.agent_id.model;
         if crate::streams::model_extraction::observed_model(model).is_none() {
@@ -376,7 +377,11 @@ fn execute_event(
         ParsedHookEvent::KnownHumanEdit(e) => execute_known_human_edit(e),
         ParsedHookEvent::UntrackedEdit(e) => execute_untracked_edit(e),
         ParsedHookEvent::TranscriptCatchUp(e) => {
-            super::bash_tool::signal_daemon_transcript_catch_up(&e.transcript_path, e.session_id);
+            super::bash_tool::signal_daemon_transcript_catch_up(e);
+            Ok(vec![])
+        }
+        ParsedHookEvent::PermissionAsked(e) => {
+            super::bash_tool::signal_daemon_permission_asked(e);
             Ok(vec![])
         }
     }

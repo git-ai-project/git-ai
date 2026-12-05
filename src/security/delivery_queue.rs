@@ -5,14 +5,17 @@
 
 use crate::error::GitAiError;
 use crate::metrics::delivery::MetricDeliveryHealthBinding;
+use crate::security::person_decisions::DecisionBatch;
 use crate::security::records::ProjectedRecord;
 use crate::security::tail::{FileIdentity, TailCheckpoint, TailRead};
-use chrono::NaiveDate;
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_ATTEMPTS: u32 = 6;
+/// How long a tool call or a permission request waits for its answer.
+const TOOL_CALL_DAYS: i64 = 7;
 const PROCESSING_LOCK_TIMEOUT_SECS: u64 = 10 * 60;
 pub(crate) const FIRST_RETRY_DELAY_SECS: u64 = 60;
 
@@ -25,6 +28,31 @@ pub struct QueuedSecurityRecord {
     pub lease_id: String,
     pub attempts: u32,
     pub delivery_binding: MetricDeliveryHealthBinding,
+}
+
+/// A tool call Numbat recorded on this machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub session_id: String,
+    pub tool_call_id: String,
+    pub called_at: DateTime<Utc>,
+}
+
+/// A question Codex put to its permission reviewer, from its hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    /// Set by the database.
+    pub row_id: i64,
+    pub rollout_path: PathBuf,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_name: String,
+    /// None if it isn't about a shell command: its answer can't be read.
+    pub command_hash: Option<String>,
+    pub tool_call_id: Option<String>,
+    pub requested_at: DateTime<Utc>,
+    /// None while it is open.
+    pub outcome: Option<String>,
 }
 
 pub struct SecurityRecordQueue {
@@ -84,6 +112,20 @@ impl SecurityRecordQueue {
                 last_valid_record_at INTEGER, last_rejected_record_at INTEGER,
                 last_acked_at INTEGER, last_refusal_at INTEGER,
                 last_refusal_code TEXT
+            );
+            CREATE TABLE IF NOT EXISTS security_tool_calls (
+                session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL,
+                called_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (session_id, tool_call_id)
+            );
+            CREATE TABLE IF NOT EXISTS security_permission_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rollout_path TEXT NOT NULL, session_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+                tool_name TEXT NOT NULL, command_hash TEXT, tool_call_id TEXT,
+                requested_at_ms INTEGER NOT NULL, outcome TEXT
+            );
+            CREATE TABLE IF NOT EXISTS security_transcript_offsets (
+                transcript TEXT PRIMARY KEY, byte_offset INTEGER NOT NULL
             );
             "#,
         )?;
@@ -177,23 +219,11 @@ impl SecurityRecordQueue {
         binding: &MetricDeliveryHealthBinding,
         queued_at: u64,
     ) -> Result<(), GitAiError> {
-        validate_binding(binding)?;
-        self.connection.execute(
-            "INSERT INTO security_record_queue(
-                kind,record_id,projection_json,lease_id,queued_at,next_retry_at,
-                delivery_tenant_id,delivery_api_base_url,delivery_credential_key_id)
-             VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)
-             ON CONFLICT(record_id) DO NOTHING",
-            params![
-                record.kind,
-                record.record_id,
-                serde_json::to_string(&record.json)?,
-                record.lease_id,
-                sql_i64(queued_at, "timestamp")?,
-                binding.tenant_id,
-                binding.api_base_url,
-                binding.credential_key_id,
-            ],
+        insert_record(
+            &self.connection,
+            record,
+            binding,
+            sql_i64(queued_at, "timestamp")?,
         )?;
         Ok(())
     }
@@ -239,25 +269,7 @@ impl SecurityRecordQueue {
         let queued_at = sql_i64(queued_at, "timestamp")?;
         let tx = self.connection.transaction()?;
         for (record, binding) in records {
-            validate_binding(binding)?;
-            let projection_json = serde_json::to_string(&record.json)?;
-            let inserted = tx.execute(
-                "INSERT INTO security_record_queue(
-                    kind,record_id,projection_json,lease_id,queued_at,next_retry_at,
-                    delivery_tenant_id,delivery_api_base_url,delivery_credential_key_id)
-                 VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)
-                 ON CONFLICT(record_id) DO NOTHING",
-                params![
-                    record.kind,
-                    record.record_id,
-                    projection_json,
-                    record.lease_id,
-                    queued_at,
-                    binding.tenant_id,
-                    binding.api_base_url,
-                    binding.credential_key_id,
-                ],
-            )?;
+            let inserted = insert_record(&tx, record, binding, queued_at)?;
             if inserted == 0 {
                 let existing = tx.query_row(
                     "SELECT kind,projection_json,lease_id,delivery_tenant_id,
@@ -278,7 +290,7 @@ impl SecurityRecordQueue {
                 if existing
                     != (
                         record.kind.clone(),
-                        projection_json,
+                        serde_json::to_string(&record.json)?,
                         record.lease_id.clone(),
                         binding.tenant_id.clone(),
                         binding.api_base_url.clone(),
@@ -305,13 +317,7 @@ impl SecurityRecordQueue {
                 rotation_local_date.format("%Y-%m-%d").to_string(),
             ],
         )?;
-        for (name, value) in counters {
-            tx.execute(
-                "INSERT INTO security_shipper_counters(name,value) VALUES(?1,?2)
-                 ON CONFLICT(name) DO UPDATE SET value=value+excluded.value",
-                params![name, sql_i64(*value, "counter")?],
-            )?;
-        }
+        add_counters(&tx, counters)?;
         if health.valid_at.is_some() || health.rejected {
             tx.execute(
                 "INSERT INTO security_health_metadata(singleton,last_valid_record_at,last_rejected_record_at)
@@ -321,6 +327,168 @@ impl SecurityRecordQueue {
                 params![health.valid_at, health.rejected.then_some(queued_at)],
             )?;
         }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Keeps the first time each call was seen, for `TOOL_CALL_DAYS`.
+    pub fn record_tool_calls(&mut self, calls: &[ToolCall]) -> Result<(), GitAiError> {
+        let Some(latest) = calls.iter().map(|call| call.called_at).max() else {
+            return Ok(());
+        };
+        let tx = self.connection.transaction()?;
+        for call in calls {
+            tx.execute(
+                "INSERT INTO security_tool_calls(session_id,tool_call_id,called_at_ms)
+                 VALUES(?1,?2,?3) ON CONFLICT DO NOTHING",
+                params![
+                    call.session_id,
+                    call.tool_call_id,
+                    call.called_at.timestamp_millis()
+                ],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM security_tool_calls WHERE called_at_ms<?1",
+            params![(latest - Duration::days(TOOL_CALL_DAYS)).timestamp_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether Numbat recorded this call here, at or within `TOOL_CALL_DAYS` before `at`.
+    pub fn has_tool_call(
+        &self,
+        session_id: &str,
+        tool_call_id: &str,
+        at: DateTime<Utc>,
+    ) -> Result<bool, GitAiError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT 1 FROM security_tool_calls
+                  WHERE session_id=?1 AND tool_call_id=?2 AND called_at_ms BETWEEN ?3 AND ?4",
+                params![
+                    session_id,
+                    tool_call_id,
+                    (at - Duration::days(TOOL_CALL_DAYS)).timestamp_millis(),
+                    at.timestamp_millis()
+                ],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn record_permission_requests(
+        &mut self,
+        requests: &[PermissionRequest],
+    ) -> Result<(), GitAiError> {
+        let tx = self.connection.transaction()?;
+        for request in requests {
+            tx.execute(
+                "INSERT INTO security_permission_requests(
+                    rollout_path,session_id,turn_id,tool_name,command_hash,tool_call_id,requested_at_ms)
+                 VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    request.rollout_path.to_string_lossy(),
+                    request.session_id,
+                    request.turn_id,
+                    request.tool_name,
+                    request.command_hash,
+                    request.tool_call_id,
+                    request.requested_at.timestamp_millis(),
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Also deletes requests older than `TOOL_CALL_DAYS`.
+    pub fn rollouts_with_open_requests(&self, now: u64) -> Result<Vec<PathBuf>, GitAiError> {
+        let oldest = sql_i64(now, "timestamp")?
+            .saturating_sub(Duration::days(TOOL_CALL_DAYS).num_seconds())
+            .saturating_mul(1_000);
+        self.connection.execute(
+            "DELETE FROM security_permission_requests WHERE requested_at_ms<?1",
+            params![oldest],
+        )?;
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT rollout_path FROM security_permission_requests WHERE outcome IS NULL",
+        )?;
+        let paths = statement
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
+    /// Every kept request of this rollout, in the order they were asked.
+    pub fn permission_requests(
+        &self,
+        rollout_path: &Path,
+    ) -> Result<Vec<PermissionRequest>, GitAiError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id,session_id,turn_id,tool_name,command_hash,tool_call_id,requested_at_ms,outcome
+               FROM security_permission_requests WHERE rollout_path=?1 ORDER BY id",
+        )?;
+        let requests = statement
+            .query_map(params![rollout_path.to_string_lossy()], |row| {
+                Ok(PermissionRequest {
+                    row_id: row.get(0)?,
+                    rollout_path: rollout_path.to_path_buf(),
+                    session_id: row.get(1)?,
+                    turn_id: row.get(2)?,
+                    tool_name: row.get(3)?,
+                    command_hash: row.get(4)?,
+                    tool_call_id: row.get(5)?,
+                    requested_at: DateTime::from_timestamp_millis(row.get(6)?).unwrap_or_default(),
+                    outcome: row.get(7)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(requests)
+    }
+
+    pub fn transcript_offset(&self, transcript: &str) -> Result<u64, GitAiError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT byte_offset FROM security_transcript_offsets WHERE transcript=?1",
+                params![transcript],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or_default()
+            .max(0) as u64)
+    }
+
+    /// Queues the decisions read up to `offset` and saves that offset together.
+    pub fn commit_transcript(
+        &mut self,
+        transcript: &str,
+        offset: u64,
+        batch: &DecisionBatch,
+        binding: &MetricDeliveryHealthBinding,
+        queued_at: u64,
+    ) -> Result<(), GitAiError> {
+        let queued_at = sql_i64(queued_at, "timestamp")?;
+        let tx = self.connection.transaction()?;
+        for record in &batch.records {
+            insert_record(&tx, record, binding, queued_at)?;
+        }
+        add_counters(&tx, &batch.counters)?;
+        for (id, outcome) in &batch.settled_requests {
+            tx.execute(
+                "UPDATE security_permission_requests SET outcome=?1 WHERE id=?2",
+                params![outcome, id],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO security_transcript_offsets(transcript,byte_offset) VALUES(?1,?2)
+             ON CONFLICT(transcript) DO UPDATE SET byte_offset=excluded.byte_offset",
+            params![transcript, sql_i64(offset, "offset")?],
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -473,6 +641,47 @@ impl SecurityRecordQueue {
             .unwrap_or_default()
             .max(0) as u64
     }
+}
+
+/// Returns the number of rows added: none if this record ID is already queued.
+fn insert_record(
+    connection: &Connection,
+    record: &ProjectedRecord,
+    binding: &MetricDeliveryHealthBinding,
+    queued_at: i64,
+) -> Result<usize, GitAiError> {
+    validate_binding(binding)?;
+    Ok(connection.execute(
+        "INSERT INTO security_record_queue(
+            kind,record_id,projection_json,lease_id,queued_at,next_retry_at,
+            delivery_tenant_id,delivery_api_base_url,delivery_credential_key_id)
+         VALUES(?1,?2,?3,?4,?5,?5,?6,?7,?8)
+         ON CONFLICT(record_id) DO NOTHING",
+        params![
+            record.kind,
+            record.record_id,
+            serde_json::to_string(&record.json)?,
+            record.lease_id,
+            queued_at,
+            binding.tenant_id,
+            binding.api_base_url,
+            binding.credential_key_id,
+        ],
+    )?)
+}
+
+fn add_counters(
+    connection: &Connection,
+    counters: &BTreeMap<String, u64>,
+) -> Result<(), GitAiError> {
+    for (name, value) in counters {
+        connection.execute(
+            "INSERT INTO security_shipper_counters(name,value) VALUES(?1,?2)
+             ON CONFLICT(name) DO UPDATE SET value=value+excluded.value",
+            params![name, sql_i64(*value, "counter")?],
+        )?;
+    }
+    Ok(())
 }
 
 fn validate_binding(binding: &MetricDeliveryHealthBinding) -> Result<(), GitAiError> {

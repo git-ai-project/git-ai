@@ -31,6 +31,8 @@ impl AgentPreset for AntigravityPreset {
                             "transcriptPath",
                         )?),
                         session_id: None,
+                        turn_usage: None,
+                        permission_decisions: false,
                     },
                 )]);
             }
@@ -54,6 +56,16 @@ impl AgentPreset for AntigravityPreset {
                 .filter(|value| !value.trim().is_empty())
         };
 
+        let mut metadata =
+            HashMap::from([("transcript_path".to_string(), transcript_path.to_string())]);
+        if let Some(step) = data.get("stepIdx").and_then(Value::as_u64) {
+            metadata.insert("step".to_string(), format!("step:{step}"));
+        }
+        let in_ide = std::env::var_os("ANTIGRAVITY_VSCODE_HOST").is_some();
+        if let Some(surface) = host_surface(Path::new(transcript_path), in_ide) {
+            metadata.insert("host_surface".to_string(), surface.to_string());
+        }
+
         let context = PresetContext {
             agent_id: AgentId {
                 tool: "antigravity".to_string(),
@@ -63,7 +75,7 @@ impl AgentPreset for AntigravityPreset {
             external_session_id: conversation_id.to_string(),
             trace_id: trace_id.to_string(),
             cwd: PathBuf::from(cwd),
-            metadata: HashMap::from([("transcript_path".to_string(), transcript_path.to_string())]),
+            metadata,
         };
 
         let stream_source = Some(StreamSource {
@@ -140,13 +152,30 @@ fn has_error(data: &Value) -> bool {
 
 /// Antigravity's own notes: `~/.gemini/antigravity*/brain/...`.
 fn is_antigravity_brain_file(path: &Path) -> bool {
+    brain_owner(path).is_some_and(|owner| owner.starts_with("antigravity"))
+}
+
+/// Where the agent runs. The desktop app and the IDE share one folder, and only
+/// the IDE sets `ANTIGRAVITY_VSCODE_HOST`.
+fn host_surface(transcript_path: &Path, in_ide: bool) -> Option<&'static str> {
+    match brain_owner(transcript_path)?.as_str() {
+        "antigravity-cli" => Some("terminal"),
+        "antigravity" if in_ide => Some("antigravity-ide"),
+        "antigravity" => Some("antigravity-desktop"),
+        _ => None,
+    }
+}
+
+/// `<owner>` in `.gemini/<owner>/brain/...`.
+fn brain_owner(path: &Path) -> Option<String> {
     let parts: Vec<_> = path
         .components()
         .map(|part| part.as_os_str().to_string_lossy())
         .collect();
-    parts.windows(3).any(|window| {
-        window[0] == ".gemini" && window[1].starts_with("antigravity") && window[2] == "brain"
-    })
+    parts
+        .windows(3)
+        .find(|window| window[0] == ".gemini" && window[2] == "brain")
+        .map(|window| window[1].to_string())
 }
 
 #[cfg(test)]

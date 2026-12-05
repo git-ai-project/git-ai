@@ -1547,6 +1547,41 @@ fn test_codex_stop_hook_is_accepted_and_attributes_nothing() {
         ]);
 }
 
+/// Codex reads the hook's output as an answer to its question, so there is none.
+#[test]
+fn test_codex_permission_request_hook_answers_nothing_and_attributes_nothing() {
+    use crate::repos::test_repo::TestRepo;
+    let repo = TestRepo::new();
+    fs::write(repo.path().join("asked.txt"), "alpha\n").unwrap();
+
+    for (tool_name, transcript_path) in [
+        ("Bash", json!(repo.path().join("no-such-rollout.jsonl"))),
+        ("Bash", json!(null)),
+        ("mcp__server__tool", json!(null)),
+    ] {
+        let ask = json!({
+            "hook_event_name": "PermissionRequest",
+            "session_id": "codex-session",
+            "turn_id": "turn-1",
+            "cwd": repo.path(),
+            "model": "gpt-6-luna",
+            "permission_mode": "default",
+            "tool_name": tool_name,
+            "tool_input": {"command": "mkdir asked", "description": "Make a folder"},
+            "transcript_path": transcript_path,
+        })
+        .to_string();
+        let output = repo
+            .git_ai(&["checkpoint", "codex", "--hook-input", &ask])
+            .expect("PermissionRequest hook should be accepted");
+        assert_eq!(output, "");
+    }
+
+    repo.stage_all_and_commit("Asked").unwrap();
+    repo.filename("asked.txt")
+        .assert_committed_lines(crate::lines!["alpha".unattributed_human()]);
+}
+
 crate::reuse_tests_in_worktree!(
     test_codex_raw_event_fidelity,
     test_codex_preset_structured_hook_input,

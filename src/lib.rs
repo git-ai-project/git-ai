@@ -9,7 +9,6 @@ pub mod daemon;
 pub mod diagnostic_sentinels;
 pub mod diagnostics;
 pub mod error;
-pub mod evidence;
 pub mod feature_flags;
 pub mod fleet;
 pub mod git;

@@ -322,6 +322,8 @@ pub enum CatchUpScope {
         path: PathBuf,
         /// Set when this session's transcript may not be tracked yet.
         session_id: Option<String>,
+        /// The ended turn's tokens, recorded only if this transcript is tracked.
+        turn_usage: Option<serde_json::Value>,
     },
     /// Transcripts last read for this repo's checkpoints (it committed).
     Repo(PathBuf),
@@ -339,6 +341,21 @@ const CATCH_UP_WINDOW_SECS: i64 = 24 * 60 * 60;
 const CATCH_UP_MAX_STREAMS: usize = 32;
 const CATCH_UP_SCAN_LIMIT: usize = 256;
 const MAX_AWAITING_TRANSCRIPTS: usize = 256;
+
+/// What every event of a session's own (not shared) stream carries.
+fn session_attrs(stream: &StreamRecord, work_dir: Option<&Path>) -> EventAttributes {
+    let external_parent = stream.external_parent_session_id.as_ref();
+    let mut attrs = EventAttributes::with_version(env!("CARGO_PKG_VERSION"))
+        .session_id(stream.session_id.clone())
+        .tool(&stream.tool)
+        .external_session_id(stream.external_session_id.clone())
+        .external_parent_session_id_opt(external_parent.cloned())
+        .parent_session_id_opt(external_parent.map(|id| generate_session_id(id, &stream.tool)));
+    if let Some(url) = work_dir.and_then(crate::repo_url::resolve_repo_url_from_path) {
+        attrs = attrs.repo_url(url);
+    }
+    attrs
+}
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or(path.to_path_buf())
@@ -365,6 +382,8 @@ struct StreamWorker {
     in_flight: HashSet<(PathBuf, String)>,
     /// By session ID. In memory only: a later edit hook adds the session again.
     awaiting_transcript: HashMap<String, CheckpointNotification>,
+    /// The last turn whose tokens a hook reported, by session ID: hooks can repeat.
+    last_turn_usage: HashMap<String, String>,
     telemetry_handle: DaemonTelemetryWorkerHandle,
     shutdown_notify: Arc<Notify>,
     shutdown_flag: Arc<AtomicBool>,
@@ -397,6 +416,7 @@ impl StreamWorker {
             delayed_tasks: Vec::new(),
             in_flight: HashSet::new(),
             awaiting_transcript: HashMap::new(),
+            last_turn_usage: HashMap::new(),
             telemetry_handle,
             shutdown_notify,
             shutdown_flag,
@@ -691,7 +711,9 @@ impl StreamWorker {
     /// Sessions in `scope` whose edit hooks fired before their transcript existed.
     fn take_awaiting_transcripts(&mut self, scope: &CatchUpScope) -> Vec<CheckpointNotification> {
         match scope {
-            CatchUpScope::Transcript { path, session_id } => session_id
+            CatchUpScope::Transcript {
+                path, session_id, ..
+            } => session_id
                 .as_ref()
                 .and_then(|session_id| self.awaiting_transcript.remove(session_id))
                 .map(|notification| CheckpointNotification {
@@ -718,6 +740,14 @@ impl StreamWorker {
     async fn handle_catch_up(&mut self, scope: CatchUpScope) {
         for notification in self.take_awaiting_transcripts(&scope) {
             self.handle_checkpoint_notification(notification).await;
+        }
+        if let CatchUpScope::Transcript {
+            path,
+            session_id: Some(session_id),
+            turn_usage: Some(turn_usage),
+        } = &scope
+        {
+            self.record_turn_usage(&canonical(path), session_id, turn_usage);
         }
         let since = chrono::Utc::now().timestamp() - CATCH_UP_WINDOW_SECS;
         let (stream_path, repo) = match &scope {
@@ -754,6 +784,27 @@ impl StreamWorker {
         let mut enqueued = 0usize;
         for record in records {
             let path = PathBuf::from(&record.stream_path);
+            // Grok writes a conversation's usage file after its first edit hooks, so
+            // the transcript's catch-up also covers that stream.
+            if record.tool == "grok" {
+                if record.stream_kind == "transcript" {
+                    let tasks = self.enqueue_streams_for_session(
+                        &record.tool,
+                        &path,
+                        Priority::Immediate,
+                        None,
+                        None,
+                        Some(&record.external_session_id),
+                        record.external_parent_session_id.as_deref(),
+                        record.repo_work_dir.as_deref().map(Path::new),
+                        &record.session_id,
+                        &mut HashSet::new(),
+                    );
+                    enqueued += tasks.len();
+                    self.priority_queue.extend(tasks);
+                }
+                continue;
+            }
             if record.session_id == SHARED_STREAM_SESSION_ID
                 || self
                     .in_flight
@@ -782,11 +833,47 @@ impl StreamWorker {
         tracing::debug!(enqueued, "transcript catch-up enqueued");
     }
 
+    /// Record the tokens an agent's turn-end hook reported, once per turn. A chat
+    /// whose transcript isn't tracked edited no tracked repo, so it stays private.
+    fn record_turn_usage(
+        &mut self,
+        transcript: &Path,
+        session_id: &str,
+        turn_usage: &serde_json::Value,
+    ) {
+        let Some(turn_id) = turn_usage.get("turn_id").and_then(|id| id.as_str()) else {
+            return;
+        };
+        let path = transcript.display().to_string();
+        let Ok(Some(stream)) = self.streams_db.get_stream(session_id, "transcript", &path) else {
+            return;
+        };
+        if self.last_turn_usage.get(session_id).map(String::as_str) == Some(turn_id) {
+            return;
+        }
+        let attrs = session_attrs(&stream, stream.repo_work_dir.as_deref().map(Path::new))
+            .trace_id(generate_trace_id());
+        let event = MetricEvent::from_values_with_timestamp(
+            SessionEventValues::with_ids(turn_usage.clone(), Some(turn_id.to_string()), None, None),
+            attrs.to_sparse(),
+            None,
+        );
+        if let Err(error) = self.telemetry_handle.persist_metrics_blocking(&[event]) {
+            tracing::warn!(%error, "telemetry: failed to persist turn usage locally");
+            return;
+        }
+        if self.last_turn_usage.len() >= MAX_AWAITING_TRANSCRIPTS {
+            self.last_turn_usage.clear();
+        }
+        self.last_turn_usage
+            .insert(session_id.to_string(), turn_id.to_string());
+    }
+
     async fn handle_checkpoint_notification(&mut self, notification: CheckpointNotification) {
-        // Cursor's first edit hooks fire before the transcript exists (W24). Nothing
-        // is registered for a missing file; the turn's `stop` or the next commit
-        // looks again.
-        if notification.tool == "cursor"
+        // Cursor's first edit hooks fire before the transcript exists (W24), and
+        // Grok's may. Nothing is registered for a missing file; the turn's `stop` or
+        // the next commit looks again.
+        if matches!(notification.tool.as_str(), "cursor" | "grok")
             && crate::streams::agents::cursor::existing_transcript(&notification.stream_path)
                 .is_none()
         {
@@ -1218,18 +1305,6 @@ impl StreamWorker {
         let mut total_events = 0usize;
         let is_shared_stream = stream.session_id == SHARED_STREAM_SESSION_ID;
 
-        // For shared streams, parent/repo/external attrs are meaningless since they'd
-        // reflect whichever session first created the record. Per-event overrides handle
-        // session_id and external_session_id; parent_session_id and repo_url are omitted.
-        let parent_session_id = if is_shared_stream {
-            None
-        } else {
-            stream
-                .external_parent_session_id
-                .as_ref()
-                .map(|ext_pid| generate_session_id(ext_pid, &stream.tool))
-        };
-
         // Resolve repo_work_dir with priority: task (hook) > DB > infer from transcript.
         // Shared streams serve multiple repos so repo_url must not be set at the batch level.
         let resolved_work_dir = if is_shared_stream {
@@ -1254,22 +1329,16 @@ impl StreamWorker {
             );
         }
 
-        let mut base_attrs = EventAttributes::with_version(env!("CARGO_PKG_VERSION"))
-            .session_id(stream.session_id.clone())
-            .tool(&stream.tool);
-
-        if !is_shared_stream {
-            base_attrs = base_attrs
-                .external_session_id(stream.external_session_id.clone())
-                .external_parent_session_id_opt(stream.external_parent_session_id.clone())
-                .parent_session_id_opt(parent_session_id);
-        }
-
-        if let Some(ref work_dir) = resolved_work_dir
-            && let Some(url) = crate::repo_url::resolve_repo_url_from_path(work_dir)
-        {
-            base_attrs = base_attrs.repo_url(url);
-        }
+        // For shared streams, parent/repo/external attrs are meaningless since they'd
+        // reflect whichever session first created the record. Per-event overrides handle
+        // session_id and external_session_id; parent_session_id and repo_url are omitted.
+        let base_attrs = if is_shared_stream {
+            EventAttributes::with_version(env!("CARGO_PKG_VERSION"))
+                .session_id(stream.session_id.clone())
+                .tool(&stream.tool)
+        } else {
+            session_attrs(&stream, resolved_work_dir.as_deref())
+        };
 
         let file_meta = std::fs::metadata(&path).ok();
         let watermark_type_str = &stream.watermark_type;
@@ -1290,7 +1359,8 @@ impl StreamWorker {
                 &stream.external_session_id,
                 is_shared_stream,
             );
-            let batch = agent.read_incremental(&path, current_watermark, reader_session_id)?;
+            let (batch, line_numbers) =
+                agent.read_with_line_numbers(&path, current_watermark, reader_session_id)?;
 
             if batch.events.is_empty() {
                 db.update_watermark(
@@ -1311,6 +1381,7 @@ impl StreamWorker {
                 .enumerate()
                 .filter_map(|(idx, raw_event)| {
                     let (eid, pid, tid) = agent.extract_event_ids(&raw_event);
+                    let eid = eid.or_else(|| Some(format!("line:{}", line_numbers.get(idx)?)));
                     let is_first_event = is_initial_watermark && total_events == 0 && idx == 0;
                     let event_ts = match &file_meta {
                         Some(meta) => {

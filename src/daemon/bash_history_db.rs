@@ -512,6 +512,29 @@ impl BashHistoryDatabase {
         Ok(())
     }
 
+    /// The session's only unfinished call with exactly this command, if there is one.
+    pub fn open_call_id(&self, agent: &str, session_id: &str, command: &str) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        self.conn
+            .query_row(
+                r#"
+                SELECT MIN(tool_use_id)
+                FROM bash_checkpoint_calls
+                WHERE agent_tool = ?1 AND agent_external_id = ?2
+                  AND command = ?3 AND end_time_ns IS NULL
+                HAVING COUNT(DISTINCT tool_use_id) = 1
+                "#,
+                params![agent, session_id, command],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+            // The placeholder for a hook without a call ID.
+            .filter(|id| id != "bash")
+    }
+
     pub fn candidates_near_timestamps(
         &self,
         timestamps_ns: &[u128],
@@ -712,6 +735,54 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let db = BashHistoryDatabase::open_at_path(&dir.path().join("bash.db")).unwrap();
         (db, dir)
+    }
+
+    #[test]
+    fn the_open_call_of_a_command_is_known_only_if_there_is_one() {
+        let (mut db, _dir) = test_db();
+        let mut start = |tool_use_id: &str, command: &str| {
+            db.record_start(&BashCallStart {
+                original_cwd: "/repo".to_string(),
+                repo_work_dir: None,
+                repo_discovery_error: None,
+                session_id: "session-1".to_string(),
+                tool_use_id: tool_use_id.to_string(),
+                agent_id: test_agent(),
+                start_trace_id: tool_use_id.to_string(),
+                started_at_ns: 1_000,
+                command: Some(command.to_string()),
+                metadata: HashMap::new(),
+            })
+            .unwrap();
+        };
+        start("tool-1", "mkdir a");
+        start("tool-2", "mkdir twice");
+        start("tool-3", "mkdir twice");
+        start("bash", "mkdir no-id");
+
+        let open = |session: &str, command: &str| db.open_call_id("codex", session, command);
+        assert_eq!(open("session-1", "mkdir a").as_deref(), Some("tool-1"));
+        assert_eq!(open("session-2", "mkdir a"), None);
+        assert_eq!(open("session-1", "mkdir b"), None);
+        assert_eq!(open("session-1", "mkdir twice"), None);
+        assert_eq!(open("session-1", "mkdir no-id"), None);
+
+        db.record_end(&BashCallEnd {
+            original_cwd: "/repo".to_string(),
+            repo_work_dir: None,
+            repo_discovery_error: None,
+            session_id: "session-1".to_string(),
+            tool_use_id: "tool-1".to_string(),
+            agent_id: test_agent(),
+            start_trace_id: Some("tool-1".to_string()),
+            end_trace_id: "t_end".to_string(),
+            started_at_ns: None,
+            ended_at_ns: 2_000,
+            command: None,
+            metadata: HashMap::new(),
+        })
+        .unwrap();
+        assert_eq!(db.open_call_id("codex", "session-1", "mkdir a"), None);
     }
 
     #[test]

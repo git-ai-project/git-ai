@@ -4,7 +4,9 @@
 
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{DaemonTestScope, TestRepo};
-use crate::transcript_catch_up::{append, assert_fully_read_for, drain, repo_without_sweep};
+use crate::transcript_catch_up::{
+    append, assert_fully_read_for, drain, repo_without_sweep, session_events,
+};
 use git_ai::sqlite::open_with_memory_limits;
 use git_ai::streams::StreamsDatabase;
 use serde_json::{Value, json};
@@ -193,6 +195,111 @@ fn test_a_conversation_id_that_is_a_path_is_not_followed() {
     hook(&repo, "stop", json!({"conversation_id": id}));
     drain(&repo);
     assert_eq!(tracked_count(&repo), 0);
+}
+
+// --- Line IDs (W53) ------------------------------------------------------------
+
+#[test]
+fn test_identical_lines_keep_their_own_ids_across_reads() {
+    let repo = repo_without_sweep();
+    agent_edit(&repo, |_| {}, json!({}));
+    let path = transcript(&repo, CURSOR_ROOT, CONVERSATION);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let same = format!("{}\n", json!({"role": "assistant", "message": "ok"}));
+
+    // Lines 2 and 3 hold no event, but they still count.
+    let (blank, broken) = ("\n".to_string(), "{not json\n".to_string());
+    append(&path, &[same.clone(), blank, broken, same.clone()]);
+    hook(&repo, "stop", json!({}));
+    drain(&repo);
+    append(&path, &[same.clone(), same]);
+    hook(&repo, "stop", json!({}));
+    drain(&repo);
+
+    let mut ids: Vec<_> = session_events(&repo)
+        .into_iter()
+        .map(|(id, _)| id.unwrap())
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["line:1", "line:4", "line:5", "line:6"]);
+}
+
+// --- Tokens (W47) ---------------------------------------------------------------
+
+fn turn_usage(repo: &TestRepo) -> Vec<(Option<String>, Value)> {
+    let mut events = session_events(repo);
+    events.retain(|(_, event)| event["type"] == "cursor.turn_usage");
+    events
+}
+
+/// A session with one edit and a transcript, whose turns end with `stops`.
+fn usage_after_stops(stops: &[Value]) -> Vec<(Option<String>, Value)> {
+    let repo = repo_without_sweep();
+    agent_edit(&repo, |_| {}, json!({}));
+    write_lines(&transcript(&repo, CURSOR_ROOT, CONVERSATION), 1);
+    for stop in stops {
+        hook(&repo, "stop", stop.clone());
+    }
+    drain(&repo);
+    turn_usage(&repo)
+}
+
+#[test]
+fn test_a_turns_tokens_are_recorded_once_with_its_id() {
+    let stop = |turn: &str, model: &str| {
+        json!({
+            "generation_id": turn, "model": model, "user_email": "a@example.com",
+            "input_tokens": 31464, "output_tokens": 120,
+            "cache_read_tokens": 31104, "cache_write_tokens": 0,
+        })
+    };
+    let tokens = json!({
+        "type": "cursor.turn_usage", "turn_id": "turn-1", "model": "grok-4.6",
+        "input_tokens": 31464, "output_tokens": 120,
+        "cache_read_tokens": 31104, "cache_write_tokens": 0,
+    });
+    let mut headless = tokens.clone();
+    headless["turn_id"] = json!("turn-2");
+    headless.as_object_mut().unwrap().remove("model");
+
+    let first = stop("turn-1", "grok-4.6");
+    assert_eq!(
+        usage_after_stops(&[first.clone(), first, stop("turn-2", "headless")]),
+        [
+            (Some("turn-1".to_string()), tokens),
+            (Some("turn-2".to_string()), headless),
+        ]
+    );
+}
+
+#[test]
+fn test_absent_tokens_are_never_recorded_as_zero() {
+    let empty = [
+        json!({}),
+        json!({"input_tokens": null, "output_tokens": "12"}),
+        json!({"input_tokens": 0, "output_tokens": 0}),
+        json!({"input_tokens": 5, "generation_id": null}),
+    ];
+    assert_eq!(usage_after_stops(&empty), []);
+
+    let partial = json!({"generation_id": "turn-1", "output_tokens": 7});
+    let expected = json!({"type": "cursor.turn_usage", "turn_id": "turn-1", "output_tokens": 7});
+    assert_eq!(
+        usage_after_stops(&[partial]),
+        [(Some("turn-1".to_string()), expected)]
+    );
+}
+
+/// The same privacy rule as for transcripts.
+#[test]
+fn test_tokens_of_a_chat_without_an_edit_are_not_recorded() {
+    let repo = repo_without_sweep();
+    let path = transcript(&repo, CURSOR_ROOT, CONVERSATION);
+    write_lines(&path, 1);
+    let stop = json!({"transcript_path": path, "input_tokens": 5, "output_tokens": 7});
+    hook(&repo, "stop", stop);
+    drain(&repo);
+    assert_eq!(session_events(&repo), []);
 }
 
 // --- Model from Cursor's tracking database (W46) -------------------------------

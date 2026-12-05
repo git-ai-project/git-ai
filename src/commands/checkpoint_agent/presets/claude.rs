@@ -7,6 +7,7 @@ use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::{self, Agent, ToolClass};
 use crate::error::GitAiError;
+use crate::streams::agents::grok;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -63,11 +64,16 @@ impl AgentPreset for ClaudePreset {
             Some("Stop" | "SessionEnd")
         ) {
             return Ok(parse::optional_str(&data, "transcript_path")
-                .filter(|path| !Self::is_grok_transcript_path(path))
                 .map(|path| {
+                    // Grok's transcript may not exist yet at its first edit hooks.
+                    let session_id = parse::optional_str(&data, "session_id")
+                        .filter(|_| Self::is_grok_transcript_path(path))
+                        .map(|session_id| generate_session_id(session_id, "grok"));
                     vec![ParsedHookEvent::TranscriptCatchUp(TranscriptCatchUp {
                         transcript_path: PathBuf::from(path),
-                        session_id: None,
+                        session_id,
+                        turn_usage: None,
+                        permission_decisions: !Self::is_grok_transcript_path(path),
                     })]
                 })
                 .unwrap_or_default());
@@ -97,18 +103,30 @@ impl AgentPreset for ClaudePreset {
         let is_grok = Self::is_grok_transcript_path(transcript_path);
         let agent_tool = if is_grok { "grok" } else { "claude" };
 
+        let transcript_model = || {
+            crate::streams::model_extraction::extract_model(
+                Path::new(transcript_path),
+                crate::streams::sweep::StreamFormat::ClaudeJsonl,
+                None,
+            )
+            .ok()
+            .flatten()
+        };
+        let model = if is_grok {
+            // Grok's transcript names no model so far. What the conversation used
+            // wins over what is selected for it (founder decision D26).
+            grok::used_model(Path::new(transcript_path))
+                .or_else(transcript_model)
+                .or_else(|| grok::selected_model(Path::new(transcript_path)))
+        } else {
+            transcript_model()
+        };
+
         let context = PresetContext {
             agent_id: AgentId {
                 tool: agent_tool.to_string(),
                 id: session_id.clone(),
-                model: crate::streams::model_extraction::extract_model(
-                    Path::new(transcript_path),
-                    crate::streams::sweep::StreamFormat::ClaudeJsonl,
-                    None,
-                )
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| "unknown".to_string()),
+                model: model.unwrap_or_else(|| "unknown".to_string()),
             },
             external_session_id: session_id.clone(),
             trace_id: trace_id.to_string(),
@@ -116,20 +134,21 @@ impl AgentPreset for ClaudePreset {
             metadata: HashMap::from([("transcript_path".to_string(), transcript_path.to_string())]),
         };
 
-        // No Grok transcript reader exists yet, so a Grok session uploads none.
-        let stream_source = (!is_grok).then(|| {
-            let transcript_path_buf = PathBuf::from(transcript_path);
-            let external_parent_session_id =
-                crate::streams::agents::claude::ClaudeAgent::detect_subagent_parent(
-                    &transcript_path_buf,
-                );
-            StreamSource {
-                path: transcript_path_buf,
-                format: StreamFormat::ClaudeJsonl,
-                session_id: generate_session_id(&session_id, agent_tool),
-                external_session_id: session_id.clone(),
-                external_parent_session_id,
-            }
+        let transcript_path_buf = PathBuf::from(transcript_path);
+        let external_parent_session_id =
+            crate::streams::agents::claude::ClaudeAgent::detect_subagent_parent(
+                &transcript_path_buf,
+            );
+        let stream_source = Some(StreamSource {
+            path: transcript_path_buf,
+            format: if is_grok {
+                StreamFormat::CursorJsonl
+            } else {
+                StreamFormat::ClaudeJsonl
+            },
+            session_id: generate_session_id(&session_id, agent_tool),
+            external_session_id: session_id.clone(),
+            external_parent_session_id,
         });
 
         let bash_command = parse::bash_command_from_hook_input(&data);
@@ -354,5 +373,25 @@ mod tests {
         })
         .to_string();
         assert!(ClaudePreset.parse(&input, "t_test123456789a").is_err());
+    }
+
+    #[test]
+    fn only_a_claude_transcript_holds_permission_decisions() {
+        for (transcript_path, expected) in [
+            ("/home/user/.claude/projects/abc123.jsonl", true),
+            ("/home/user/.grok/agent-host/projects/p/abc123.jsonl", false),
+        ] {
+            let input = json!({
+                "transcript_path": transcript_path, "session_id": "sess-1",
+                "hook_event_name": "Stop"
+            });
+            let events = ClaudePreset
+                .parse(&input.to_string(), "t_test123456789a")
+                .unwrap();
+            let [ParsedHookEvent::TranscriptCatchUp(event)] = events.as_slice() else {
+                panic!("expected one catch-up, got {events:?}");
+            };
+            assert_eq!(event.permission_decisions, expected);
+        }
     }
 }

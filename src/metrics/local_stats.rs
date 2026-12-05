@@ -1131,7 +1131,13 @@ fn aggregate_session_tokens(
     // `message`. OpenCode's SQLite adapter wraps the provider payload in
     // `message.data` alongside database columns. Normalize both shapes here.
     let message = message_envelope.get("data").unwrap_or(message_envelope);
-    if message.get("role").and_then(|r| r.as_str()) != Some("assistant") {
+    // OpenCode 2.x has no `role`: the row's `type` says what it is. Compacting a
+    // session is a model call too.
+    let role = message.get("role").or_else(|| message_envelope.get("type"));
+    if !matches!(
+        role.and_then(|r| r.as_str()),
+        Some("assistant" | "compaction")
+    ) {
         return;
     }
     let Some(usage) = message.get("usage").or_else(|| message.get("tokens")) else {
@@ -1152,7 +1158,7 @@ fn aggregate_session_tokens(
         .or_else(|| {
             message
                 .get("model")
-                .and_then(|m| m.get("modelID"))
+                .and_then(|m| m.get("modelID").or_else(|| m.get("id")))
                 .and_then(|m| m.as_str())
         })
         .unwrap_or("unknown")
@@ -1319,7 +1325,7 @@ mod tests {
     use crate::metrics::attrs::EventAttributes;
     use crate::metrics::events::{CheckpointValues, CommittedValues, SessionEventValues};
     use crate::metrics::pos_encoded::{PosEncoded, sparse_get_string};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn now_ts() -> u32 {
         std::time::SystemTime::now()
@@ -1454,6 +1460,56 @@ mod tests {
         assert_eq!(stats.tokens.cache_read, 7);
         assert_eq!(stats.tokens.cache_creation, 3);
         assert_eq!(stats.tokens.by_model[0].model, "deepseek-v4");
+    }
+
+    /// OpenCode 2.x: the role is the row's `type`, and the model is `model.id`.
+    fn opencode_v2_row(ts: u32, id: &str, kind: &str, data: Value) -> MetricHistoryRecord {
+        let values = SessionEventValues::new(json!({
+            "message": {"id": id, "session_id": "ses-2", "type": kind, "seq": 1, "data": data}
+        }));
+        record(MetricEvent::with_timestamp(
+            ts,
+            &values,
+            attrs(None, "opencode", Some("session-2")),
+        ))
+    }
+
+    #[test]
+    fn opencode_v2_rows_contribute_tokens_once_next_to_1x_rows() {
+        let now = now_ts();
+        let row = |id, kind, output: u32| {
+            let data = json!({
+                "model": {"id": "deepseek-v5", "providerID": "deepseek", "variant": "high"},
+                "tokens": {"input": 100, "output": output, "reasoning": 1,
+                           "cache": {"read": 30, "write": 5}},
+            });
+            opencode_v2_row(now - 1, id, kind, data)
+        };
+        let without_tokens = json!({"model": {"id": "deepseek-v5"}});
+        let records = [
+            opencode_session(now - 2, None, "session-1"),
+            // The same row twice: read while streaming, then finished.
+            row("msg-a", "assistant", 4),
+            row("msg-a", "assistant", 9),
+            row("msg-b", "compaction", 1),
+            row("msg-c", "user", 1000),
+            opencode_v2_row(now - 1, "msg-d", "assistant", without_tokens),
+        ];
+        let refs: Vec<&MetricHistoryRecord> = records.iter().collect();
+        let stats = compute_activity_from_records(
+            &refs,
+            now.saturating_sub(3600),
+            "last hour".to_string(),
+            BucketGranularity::Daily,
+        )
+        .unwrap();
+        assert_eq!(stats.tokens.input, 40 + 100 + 100);
+        assert_eq!(stats.tokens.output, 12 + 9 + 1);
+        assert_eq!(stats.tokens.cache_read, 7 + 30 + 30);
+        assert_eq!(stats.tokens.cache_creation, 3 + 5 + 5);
+        let mut models: Vec<_> = stats.tokens.by_model.iter().map(|m| &m.model).collect();
+        models.sort();
+        assert_eq!(models, ["deepseek-v4", "deepseek-v5"]);
     }
 
     #[test]

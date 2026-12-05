@@ -47,6 +47,8 @@ pub enum ParsedHookEvent {
     /// The agent's turn ended: re-read the rest of its (already tracked)
     /// transcript. Attributes nothing.
     TranscriptCatchUp(TranscriptCatchUp),
+    /// The agent is about to ask for permission. Attributes nothing.
+    PermissionAsked(PermissionAsked),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +85,20 @@ pub struct TranscriptCatchUp {
     /// Set when the transcript may not be tracked yet: this session's edit hooks
     /// fired before its transcript was known.
     pub session_id: Option<String>,
+    /// The ended turn's tokens, when the hook itself carries them.
+    pub turn_usage: Option<serde_json::Value>,
+    /// This transcript holds a person's answers to Claude Code's permission prompts.
+    pub permission_decisions: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PermissionAsked {
+    pub transcript_path: PathBuf,
+    pub session_id: String,
+    pub turn_id: String,
+    pub tool_name: String,
+    /// Only for a shell command.
+    pub command: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
