@@ -483,24 +483,23 @@ fn handle_squash_merge(
 ) -> Result<RewriteOutcome, GitAiError> {
     use crate::authorship::hunk_shift::apply_hunk_shifts_to_file_attestation;
 
-    let target_notes = notes_api::read_notes_batch(repo, &[squash_commit.to_string()])?;
-    let existing_target_log = target_notes
-        .get(squash_commit)
-        .and_then(|raw| AuthorshipLog::deserialize_from_string(raw).ok())
-        .filter(|log| !log.attestations.is_empty());
-
-    let base = find_merge_base(repo, source_head, onto).unwrap_or_else(|| onto.to_string());
-    let source_commits = list_commits_in_range(repo, &base, source_head);
-    let sources = if source_commits.is_empty() {
-        vec![source_head.to_string()]
-    } else {
-        source_commits
-    };
+    // Exclude all history already reachable from the destination, even with
+    // multiple merge bases, without a separate merge-base process.
+    let mut sources = list_commits_in_range(repo, onto, source_head);
+    if sources.is_empty() {
+        sources.push(source_head.to_owned());
+    }
 
     crate::git::sync_authorship::fetch_missing_notes_for_commits_best_effort(repo, &sources);
 
-    // Batch-read all source notes in O(1) git calls
+    // Read the destination alongside the sources without replaying it as an input.
+    sources.push(squash_commit.to_owned());
     let source_notes_map = notes_api::read_notes_batch(repo, &sources)?;
+    sources.pop();
+    let existing_target_log = source_notes_map
+        .get(squash_commit)
+        .and_then(|raw| AuthorshipLog::deserialize_from_string(raw).ok())
+        .filter(|log| !log.attestations.is_empty());
 
     // Collect which source commits have parseable notes and need intermediate diffs
     struct SourceNote {
@@ -530,6 +529,7 @@ fn handle_squash_merge(
         source_notes.push(SourceNote { log, diff_idx });
     }
 
+    drop(source_notes_map);
     if source_notes.is_empty() {
         if let Some(existing_log) = existing_target_log.as_ref()
             && !repo.storage.has_working_log(onto)
@@ -547,30 +547,30 @@ fn handle_squash_merge(
     diff_pairs.push((source_head.to_string(), squash_commit.to_string()));
 
     // Single batched diff-tree call for ALL intermediate shifts + final shift
-    let diff_results = compute_diff_trees_batch(repo, &diff_pairs)?;
+    let mut diff_results = compute_diff_trees_batch(repo, &diff_pairs)?;
+    drop(diff_pairs);
+    // Index by old path in place, without allocating a second map of renames.
+    for diff in &mut diff_results {
+        diff.renames.sort_unstable();
+    }
 
     // Phase 1: Shift intermediate notes to source_head's coordinate space and merge
     let mut merged_log: Option<AuthorshipLog> = None;
 
+    let mut remapped = HashSet::new();
     for note in source_notes {
         let mut log = note.log;
 
         if let Some(idx) = note.diff_idx {
             let diff_to_tip = &diff_results[idx];
-            for (old_path, new_path) in &diff_to_tip.renames {
-                for attestation in &mut log.attestations {
-                    if attestation.file_path == *old_path {
-                        attestation.file_path = new_path.clone();
-                    }
-                }
-            }
+            remap_squash_paths(&mut log, &diff_to_tip.renames, &mut remapped);
             if !diff_to_tip.hunks_by_file.is_empty() {
                 log.attestations = log
                     .attestations
-                    .iter()
+                    .into_iter()
                     .filter_map(|fa| match diff_to_tip.hunks_by_file.get(&fa.file_path) {
-                        Some(hunks) => apply_hunk_shifts_to_file_attestation(fa, hunks),
-                        None => Some(fa.clone()),
+                        Some(hunks) => apply_hunk_shifts_to_file_attestation(&fa, hunks),
+                        None => Some(fa),
                     })
                     .collect();
             }
@@ -589,25 +589,58 @@ fn handle_squash_merge(
     // Phase 2: Shift merged log from source_head to squash_commit
     let diff_result = &diff_results[final_diff_idx];
 
-    for (old_path, new_path) in &diff_result.renames {
-        for attestation in &mut final_log.attestations {
-            if attestation.file_path == *old_path {
-                attestation.file_path = new_path.clone();
-            }
+    remap_squash_paths(&mut final_log, &diff_result.renames, &mut remapped);
+
+    // Across branches Git can pair a deleted path with unrelated incoming content.
+    // Only carry rename credit to paths actually changed by this squash, before
+    // merging any existing conflict-resolution credit. Compare to its real parent.
+    if !remapped.is_empty() {
+        let mut args = repo.global_args_for_exec();
+        // Prune unrelated trees for small queries. Bound Git's pathspec matching
+        // work and argv size; avoid Unicode normalization for non-ASCII paths.
+        let scoped = remapped.len() <= 8 && remapped.iter().all(|p| p.len() <= 512 && p.is_ascii());
+        if scoped {
+            // Use per-path literal magic, compatible with inherited glob and icase.
+            args.push("--no-literal-pathspecs".into());
         }
+        args.extend(
+            [
+                "diff-tree",
+                "--no-commit-id",
+                "--no-renames",
+                "--name-only",
+                "--diff-filter=d",
+                "-r",
+                "-z",
+                squash_commit,
+                "--",
+            ]
+            .map(String::from),
+        );
+        if scoped {
+            args.extend(remapped.iter().map(|p| format!(":(top,literal){p}")));
+        }
+        crate::git::repository::exec_git_stdin_records(&args, &[], 0, |path| {
+            if let Ok(path) = std::str::from_utf8(path) {
+                remapped.remove(path);
+            }
+        })?;
+        prune_squash_paths(&mut final_log, &remapped);
     }
 
+    drop(remapped);
     if !diff_result.hunks_by_file.is_empty() {
         final_log.attestations = final_log
             .attestations
-            .iter()
+            .into_iter()
             .filter_map(|fa| match diff_result.hunks_by_file.get(&fa.file_path) {
-                Some(hunks) => apply_hunk_shifts_to_file_attestation(fa, hunks),
-                None => Some(fa.clone()),
+                Some(hunks) => apply_hunk_shifts_to_file_attestation(&fa, hunks),
+                None => Some(fa),
             })
             .collect();
     }
 
+    drop(diff_results);
     final_log.metadata.base_commit_sha = squash_commit.to_string();
 
     let shifted_log = match existing_target_log {
@@ -628,6 +661,56 @@ fn handle_squash_merge(
     } else {
         let note = write_authorship_log_for_metrics(repo, squash_commit, &shifted_log)?;
         Ok(squash_metric_outcome(squash_commit, &sources, onto, note))
+    }
+}
+
+fn remap_squash_paths<'a>(
+    log: &mut AuthorshipLog,
+    renames: &'a [(String, String)],
+    remapped: &mut HashSet<&'a str>,
+) {
+    if renames.is_empty() || log.attestations.is_empty() {
+        return;
+    }
+    for file in &mut log.attestations {
+        if let Ok(idx) = renames.binary_search_by(|(from, _)| from.cmp(&file.file_path)) {
+            let to = &renames[idx].1;
+            file.file_path.clone_from(to);
+            remapped.insert(to);
+        }
+    }
+}
+
+fn prune_squash_paths(log: &mut AuthorshipLog, rejected: &HashSet<&str>) {
+    if rejected.is_empty() {
+        return;
+    }
+    // Prune only sessions stranded by this filter, not legacy non-landing prompts.
+    fn session(hash: &str) -> &str {
+        hash.split_once("::").map_or(hash, |(id, _)| id)
+    }
+    let mut stranded = HashSet::new();
+    log.attestations.retain(|file| {
+        if !rejected.contains(file.file_path.as_str()) {
+            return true;
+        }
+        for entry in &file.entries {
+            if entry.hash.starts_with("s_") {
+                stranded.insert(session(&entry.hash).to_owned());
+            }
+        }
+        false
+    });
+    for file in &log.attestations {
+        if stranded.is_empty() {
+            return;
+        }
+        for entry in &file.entries {
+            stranded.remove(session(&entry.hash));
+        }
+    }
+    for id in stranded {
+        log.metadata.sessions.remove(&id);
     }
 }
 
@@ -2316,6 +2399,24 @@ diff --git a/c.txt b/c.txt
             },
         );
         log
+    }
+
+    #[test]
+    fn squash_prunes_only_sessions_that_lose_their_last_path() {
+        let mut log = authorship_log_for_streaming_merge_test(1);
+        let mut entry = log.attestations[0].entries[0].clone();
+        log.attestations[0].entries[0].hash = "h_1".into();
+        entry.hash = "s_1::t_first".into();
+        log.get_or_create_file("incoming").add_entry(entry.clone());
+        entry.hash = "s_1::t_other".into();
+        log.get_or_create_file("shared").add_entry(entry);
+
+        prune_squash_paths(&mut log, &HashSet::from(["incoming"]));
+        assert!(log.metadata.sessions.contains_key("s_1"));
+        prune_squash_paths(&mut log, &HashSet::from(["shared"]));
+        assert!(log.metadata.sessions.is_empty());
+        assert_eq!(log.attestations[0].entries[0].hash, "h_1");
+        assert_eq!(log.metadata.prompts.len(), 1);
     }
 
     #[test]

@@ -573,3 +573,101 @@ crate::reuse_tests_in_worktree!(
     test_prepare_working_log_squash_with_main_changes_standard_human,
     test_prepare_working_log_squash_multiple_sessions_standard_human,
 );
+
+#[rstest::rstest]
+#[case::default(&[])]
+#[case::icase(&[("GIT_ICASE_PATHSPECS", "1")])]
+#[case::glob(&[("GIT_GLOB_PATHSPECS", "1")])]
+#[case::literal(&[("GIT_LITERAL_PATHSPECS", "1")])]
+#[case::noglob(&[("GIT_NOGLOB_PATHSPECS", "1")])]
+fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &str)]) {
+    let repo = TestRepo::new();
+    repo.filename("base").set_contents(crate::lines!["base"]);
+    repo.stage_all_and_commit("base").unwrap();
+    repo.git(&["branch", "-M", "main"]).unwrap();
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    repo.filename("deleted")
+        .set_contents(crate::lines!["@AGENTS.md".ai()]);
+    repo.filename("old")
+        .set_contents(crate::lines!["code".ai()]);
+    repo.filename("other")
+        .set_contents(crate::lines!["second file".ai()]);
+    let first = repo.stage_all_and_commit("feature").unwrap();
+    assert_eq!(first.authorship_log.metadata.sessions.len(), 3);
+    let first = first.commit_sha;
+    repo.git_og(&["rm", "deleted"]).unwrap();
+    repo.git_og(&["mv", "other", "second"]).unwrap();
+    repo.git_og(&["mv", "old", "renamed"]).unwrap();
+    repo.git_og(&["commit", "-m", "delete and rename"]).unwrap();
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.filename("incoming")
+        .set_contents(crate::lines!["@AGENTS.md"]);
+    // This parent-only credit must not be replayed with the source notes.
+    repo.filename("main-only")
+        .set_contents(crate::lines!["parent credit".ai()]);
+    let onto = repo
+        .stage_all_and_commit("unrelated files")
+        .unwrap()
+        .commit_sha;
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    repo.git_og(&["merge", "--no-edit", "main"]).unwrap();
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let diff = repo
+        .git_og(&["diff", "-M", "--name-status", &first, head.trim()])
+        .unwrap();
+    assert!(diff.contains("R100\tdeleted\tincoming"), "{diff}");
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["mv", "renamed", "final [name]"]).unwrap();
+    repo.git_og(&["commit", "-m", "squash"]).unwrap();
+    let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let args = [
+        "ci",
+        "local",
+        "merge",
+        "--merge-commit-sha",
+        squash.trim(),
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "feature",
+        "--head-sha",
+        head.trim(),
+        "--base-sha",
+        &onto,
+        "--skip-fetch",
+        "--skip-push",
+    ];
+    let note = if env.is_empty() {
+        repo.git_ai(&args).unwrap();
+        repo.read_authorship_note(squash.trim()).unwrap()
+    } else {
+        // Use cached notes: Git's ls-tree cannot handle inherited icase/glob.
+        let path = repo.test_home_path().join("notes.db");
+        let mut db = git_ai::notes::db::NotesDatabase::open_at_path(&path).unwrap();
+        let source = repo.read_authorship_note(&first).unwrap();
+        db.cache_synced_notes(&[(first, source)]).unwrap();
+        let mut env = env.to_vec();
+        env.push(("GIT_AI_NOTES_BACKEND_KIND", "http"));
+        env.push(("GIT_AI_NOTES_BACKEND_URL", "http://127.0.0.1:1"));
+        env.push(("GIT_AI_TEST_NOTES_DB_PATH", path.to_str().unwrap()));
+        repo.git_ai_with_env(&args, &env).unwrap();
+        let note = db.get_note(squash.trim()).unwrap().unwrap();
+        repo.git_og(&["notes", "--ref=ai", "add", "-m", &note, squash.trim()])
+            .unwrap();
+        note
+    };
+    let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    let mut files: Vec<_> = log
+        .attestations
+        .iter()
+        .map(|a| a.file_path.as_str())
+        .collect();
+    files.sort_unstable();
+    assert_eq!(files, ["final [name]", "second"]);
+    assert_eq!(log.metadata.sessions.len(), 2);
+    repo.filename("final [name]")
+        .assert_lines_and_blame(crate::lines!["code".ai()]);
+}
