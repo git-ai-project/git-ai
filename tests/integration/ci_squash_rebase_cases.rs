@@ -540,6 +540,39 @@ fn test_ci_rebase_proof_does_not_run_external_filters() {
     check_overlapping_rebase(Some(MergeProbe::Filters));
 }
 
+#[test]
+fn test_ci_rebase_apply_with_binary_merge_attribute() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    std::fs::write(repo.path().join(".gitattributes"), "*.txt -merge\n").unwrap();
+    let mut files = [repo.filename("a.txt"), repo.filename("b.txt")];
+    for file in &mut files {
+        file.set_contents(crate::lines!["base", "a", "b", "c", "d", "old"]);
+    }
+    repo.stage_all_and_commit("settings").unwrap();
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    for file in &mut files {
+        file.set_contents(crate::lines!["base", "a", "b", "c", "d", "new".ai()]);
+        repo.stage_all_and_commit("change last line").unwrap();
+    }
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    for file in &mut files {
+        file.set_contents(crate::lines!["upstream", "a", "b", "c", "d", "old"]);
+    }
+    let base = repo.stage_all_and_commit("advance").unwrap().commit_sha;
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    repo.git_og(&["rebase", "--apply", "main"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    let (output, spawns) = merge_with_spawn_log(&repo, &merge_args(tip.trim(), head.trim(), &base));
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    assert!(spawns.lines().filter(|cmd| *cmd == "merge-tree").count() <= 2);
+    for file in &mut files {
+        file.assert_lines_and_blame(crate::lines!["upstream", "a", "b", "c", "d", "new".ai()]);
+    }
+}
+
 enum MergeProbe {
     Driver,
     Filters,

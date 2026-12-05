@@ -1216,7 +1216,19 @@ fn is_rebase_equivalent(
     for tree in ids {
         expected.push_str(&format!("1\0{tree}\0\0"));
     }
-    Ok(output.stdout == expected.as_bytes())
+    if output.stdout == expected.as_bytes() {
+        return Ok(true);
+    }
+    // A tracked -merge attribute can conflict even when rebase --apply
+    // cleanly applied a text patch. Retry without tracked attributes, still
+    // requiring the complete, clean target trees (never just patch IDs).
+    if !output.stdout.split(|b| *b == 0).any(|field| field == b"0") {
+        return Ok(false);
+    }
+    drop(output);
+    let empty_tree = crate::authorship::diff_base::EMPTY_TREE_SHA;
+    args.insert(0, format!("--attr-source={empty_tree}"));
+    Ok(exec_git_stdin(&args, replays.as_bytes()).is_ok_and(|o| o.stdout == expected.as_bytes()))
 }
 
 fn commit_is_ancestor(
