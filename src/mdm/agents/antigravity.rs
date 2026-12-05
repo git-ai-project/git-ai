@@ -384,29 +384,31 @@ impl AntigravityInstaller {
         let has_app_data = antigravity_app_data_dirs_in(home)
             .iter()
             .any(|dir| dir.exists());
-        if !has_binary_or_app && !has_app_data {
-            return Ok(HookCheckResult {
-                tool_installed: false,
-                hooks_installed: false,
-                hooks_up_to_date: false,
-            });
-        }
-
+        let tool_present = has_binary_or_app || has_app_data;
         let hooks_path = Self::hooks_path_in(home);
+
         if !hooks_path.exists() {
             return Ok(HookCheckResult {
-                tool_installed: true,
+                tool_installed: tool_present,
                 hooks_installed: false,
                 hooks_up_to_date: false,
             });
         }
 
-        let content = fs::read_to_string(&hooks_path)?;
-        let existing = Self::parse_hooks_json(&content)?;
-        let (hooks_installed, hooks_up_to_date) = Self::hook_status(&existing, &params.binary_path);
+        let (hooks_installed, hooks_up_to_date) = if tool_present {
+            let content = fs::read_to_string(&hooks_path)?;
+            let existing = Self::parse_hooks_json(&content)?;
+            Self::hook_status(&existing, &params.binary_path)
+        } else if let Ok(content) = fs::read_to_string(&hooks_path)
+            && let Ok(existing) = Self::parse_hooks_json(&content)
+        {
+            Self::hook_status(&existing, &params.binary_path)
+        } else {
+            (false, false)
+        };
 
         Ok(HookCheckResult {
-            tool_installed: true,
+            tool_installed: tool_present || hooks_installed,
             hooks_installed,
             hooks_up_to_date,
         })
@@ -477,6 +479,14 @@ mod tests {
             AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
         assert!(!check.tool_installed && !check.hooks_installed);
 
+        // Unrelated shared hooks.json alone must not report Antigravity as installed.
+        fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+        fs::write(&hooks_path, r#"{"other-tool":{}}"#).unwrap();
+        let check =
+            AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
+        assert!(!check.tool_installed && !check.hooks_installed);
+        fs::remove_file(&hooks_path).unwrap();
+
         fs::create_dir_all(temp_home.path().join(".gemini").join("antigravity-cli")).unwrap();
         let check =
             AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
@@ -514,6 +524,13 @@ mod tests {
             AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
         assert!(check.hooks_installed && check.hooks_up_to_date);
 
+        // Removing Antigravity app data while managed hooks remain still reports installed
+        // so `git-ai uninstall` cleans up leftover hooks, and reports false once removed.
+        fs::remove_dir_all(temp_home.path().join(".gemini").join("antigravity-cli")).unwrap();
+        let leftover =
+            AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
+        assert!(leftover.tool_installed && leftover.hooks_installed && leftover.hooks_up_to_date);
+
         // Uninstall removes empty "git-ai" group cleanly
         assert!(
             AntigravityInstaller::uninstall_hooks_at(&hooks_path, false)
@@ -522,6 +539,9 @@ mod tests {
         );
         let after: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
         assert!(after.get("git-ai").is_none());
+        let check =
+            AntigravityInstaller::check_hooks_in(temp_home.path(), false, &params()).unwrap();
+        assert!(!check.tool_installed && !check.hooks_installed);
     }
 
     #[test]

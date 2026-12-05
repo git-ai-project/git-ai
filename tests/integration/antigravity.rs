@@ -571,6 +571,72 @@ fn test_antigravity_e2e_repo_filters_file_uri_and_cjk_path() {
     ]);
 }
 
+#[test]
+fn test_antigravity_uninstall_hooks_cli_cleans_leftover_hooks_after_tool_removal() {
+    let repo = TestRepo::new();
+    let fake_home = TempDir::new().unwrap();
+    let empty_path = TempDir::new().unwrap();
+    let hooks_path = fake_home
+        .path()
+        .join(".gemini")
+        .join("config")
+        .join("hooks.json");
+    fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
+
+    // Shared `~/.gemini/config/hooks.json` left behind after Antigravity binaries
+    // and `~/.gemini/antigravity*` app-data directories were removed.
+    let initial = json!({
+        "custom-runner": {
+            "PostToolUse": [{
+                "matcher": "run_command",
+                "hooks": [{"type": "command", "command": "./scripts/lint.sh"}]
+            }]
+        },
+        "git-ai": {
+            "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "/usr/local/bin/git-ai checkpoint antigravity --hook-input stdin --hook-event PreToolUse"}]
+            }],
+            "PostToolUse": [{
+                "matcher": "*",
+                "hooks": [{"type": "command", "command": "/usr/local/bin/git-ai checkpoint antigravity --hook-input stdin --hook-event PostToolUse"}]
+            }]
+        }
+    });
+    fs::write(&hooks_path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let home_str = fake_home.path().to_string_lossy().to_string();
+    let empty_path_str = empty_path.path().to_string_lossy().to_string();
+    let output = repo
+        .git_ai_command_without_pre_sync_for_test(
+            &["uninstall-hooks"],
+            &[
+                ("HOME", &home_str),
+                ("USERPROFILE", &home_str),
+                ("APPDATA", &home_str),
+                ("LOCALAPPDATA", &home_str),
+                ("XDG_CONFIG_HOME", &home_str),
+                ("PATH", &empty_path_str),
+            ],
+        )
+        .output()
+        .expect("run git-ai uninstall-hooks");
+    assert!(
+        output.status.success(),
+        "git-ai uninstall-hooks failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let after: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    assert!(
+        after.get("git-ai").is_none(),
+        "leftover git-ai Antigravity hooks should be removed by `git-ai uninstall-hooks`, got:\n{}",
+        after
+    );
+    assert_eq!(after["custom-runner"], initial["custom-runner"]);
+}
+
 crate::reuse_tests_in_worktree!(
     test_antigravity_e2e_file_edit_protects_untracked_human_lines_and_reports_stats,
     test_antigravity_e2e_run_command_bash_attribution,
