@@ -2972,7 +2972,13 @@ pub(crate) fn exec_git_stdin_records(
         &args_with_disabled_hooks_if_needed(args),
         InternalGitProfile::General,
     );
-    let (mut child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data)?;
+    let (mut child, stdin_handle) = if stdin_data.is_empty() {
+        let mut child = spawn_git_piped(&effective_args)?;
+        drop(child.stdin.take());
+        (child, None)
+    } else {
+        spawn_git_stdin_piped(&effective_args, stdin_data)?
+    };
 
     // Drain stderr concurrently so the child can never block on a full stderr
     // pipe while we are still reading stdout.

@@ -574,8 +574,13 @@ crate::reuse_tests_in_worktree!(
     test_prepare_working_log_squash_multiple_sessions_standard_human,
 );
 
-#[test]
-fn squash_does_not_credit_incoming_lookalike_as_a_rename() {
+#[rstest::rstest]
+#[case::default(&[])]
+#[case::icase(&[("GIT_ICASE_PATHSPECS", "1")])]
+#[case::glob(&[("GIT_GLOB_PATHSPECS", "1")])]
+#[case::literal(&[("GIT_LITERAL_PATHSPECS", "1")])]
+#[case::noglob(&[("GIT_NOGLOB_PATHSPECS", "1")])]
+fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &str)]) {
     let repo = TestRepo::new();
     repo.filename("base").set_contents(crate::lines!["base"]);
     repo.stage_all_and_commit("base").unwrap();
@@ -618,7 +623,7 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename() {
     repo.git_og(&["mv", "renamed", "final [name]"]).unwrap();
     repo.git_og(&["commit", "-m", "squash"]).unwrap();
     let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
-    repo.git_ai(&[
+    let args = [
         "ci",
         "local",
         "merge",
@@ -634,9 +639,26 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename() {
         &onto,
         "--skip-fetch",
         "--skip-push",
-    ])
-    .unwrap();
-    let note = repo.read_authorship_note(squash.trim()).unwrap();
+    ];
+    let note = if env.is_empty() {
+        repo.git_ai(&args).unwrap();
+        repo.read_authorship_note(squash.trim()).unwrap()
+    } else {
+        // Use cached notes: Git's ls-tree cannot handle inherited icase/glob.
+        let path = repo.test_home_path().join("notes.db");
+        let mut db = git_ai::notes::db::NotesDatabase::open_at_path(&path).unwrap();
+        let source = repo.read_authorship_note(&first).unwrap();
+        db.cache_synced_notes(&[(first, source)]).unwrap();
+        let mut env = env.to_vec();
+        env.push(("GIT_AI_NOTES_BACKEND_KIND", "http"));
+        env.push(("GIT_AI_NOTES_BACKEND_URL", "http://127.0.0.1:1"));
+        env.push(("GIT_AI_TEST_NOTES_DB_PATH", path.to_str().unwrap()));
+        repo.git_ai_with_env(&args, &env).unwrap();
+        let note = db.get_note(squash.trim()).unwrap().unwrap();
+        repo.git_og(&["notes", "--ref=ai", "add", "-m", &note, squash.trim()])
+            .unwrap();
+        note
+    };
     let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
     let mut files: Vec<_> = log
         .attestations

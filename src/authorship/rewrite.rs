@@ -600,7 +600,8 @@ fn handle_squash_merge(
         // work and argv size; avoid Unicode normalization for non-ASCII paths.
         let scoped = remapped.len() <= 8 && remapped.iter().all(|p| p.len() <= 512 && p.is_ascii());
         if scoped {
-            args.push("--literal-pathspecs".into());
+            // Use per-path literal magic, compatible with inherited glob and icase.
+            args.push("--no-literal-pathspecs".into());
         }
         args.extend(
             [
@@ -617,7 +618,7 @@ fn handle_squash_merge(
             .map(String::from),
         );
         if scoped {
-            args.extend(remapped.iter().map(|p| (*p).to_owned()));
+            args.extend(remapped.iter().map(|p| format!(":(top,literal){p}")));
         }
         crate::git::repository::exec_git_stdin_records(&args, &[], 0, |path| {
             if let Ok(path) = std::str::from_utf8(path) {
