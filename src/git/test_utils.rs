@@ -18,6 +18,33 @@ use tempfile::TempDir;
 use crate::error::GitAiError;
 use crate::git::repository::{Repository, find_repository_in_path};
 
+/// Create a temporary directory guaranteed not to reside inside any Git worktree.
+pub fn tempdir_outside_git() -> TempDir {
+    use crate::git::repo_state::worktree_root_for_path;
+
+    if let Ok(dir) = tempfile::tempdir()
+        && worktree_root_for_path(dir.path()).is_none()
+    {
+        return dir;
+    }
+    #[cfg(unix)]
+    if let Ok(dir) = tempfile::tempdir_in("/tmp")
+        && worktree_root_for_path(dir.path()).is_none()
+    {
+        return dir;
+    }
+    let mut cursor = std::env::temp_dir();
+    while let Some(parent) = cursor.parent().map(Path::to_path_buf) {
+        if worktree_root_for_path(&parent).is_none()
+            && let Ok(dir) = tempfile::tempdir_in(&parent)
+        {
+            return dir;
+        }
+        cursor = parent;
+    }
+    panic!("could not allocate a temporary directory outside any Git worktree")
+}
+
 /// Process-wide one-shot init for the dummy git author/committer identity.
 ///
 /// Sets `GIT_AUTHOR_*` and `GIT_COMMITTER_*` env vars so that `git commit`

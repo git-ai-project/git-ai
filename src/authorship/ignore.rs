@@ -106,7 +106,7 @@ pub fn load_linguist_generated_patterns_from_root_gitattributes(repo: &Repositor
     parse_linguist_generated_patterns(&contents)
 }
 
-fn parse_linguist_generated_patterns(contents: &str) -> Vec<String> {
+pub(crate) fn parse_linguist_generated_patterns(contents: &str) -> Vec<String> {
     let mut patterns = Vec::new();
 
     for raw_line in contents.lines() {
@@ -199,13 +199,7 @@ fn load_root_git_ai_ignore_contents(repo: &Repository) -> Option<String> {
     fs::read_to_string(ignore_path).ok()
 }
 
-/// Load `.git-ai-ignore` patterns from a repo root path directly (no Repository object needed).
-/// Use this when you have a `&Path` but not a `Repository` (e.g. in snapshot capture code).
-pub fn load_git_ai_ignore_patterns_from_path(repo_root: &Path) -> Vec<String> {
-    let contents = match fs::read_to_string(repo_root.join(".git-ai-ignore")) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
+pub(crate) fn parse_git_ai_ignore_patterns(contents: &str) -> Vec<String> {
     let mut patterns = Vec::new();
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -215,6 +209,16 @@ pub fn load_git_ai_ignore_patterns_from_path(repo_root: &Path) -> Vec<String> {
         patterns.push(line.to_string());
     }
     dedupe_patterns(patterns)
+}
+
+/// Load `.git-ai-ignore` patterns from a repo root path directly (no Repository object needed).
+/// Use this when you have a `&Path` but not a `Repository` (e.g. in snapshot capture code).
+pub fn load_git_ai_ignore_patterns_from_path(repo_root: &Path) -> Vec<String> {
+    let contents = match fs::read_to_string(repo_root.join(".git-ai-ignore")) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    parse_git_ai_ignore_patterns(&contents)
 }
 
 /// Load linguist-generated patterns from `.gitattributes` at a repo root path directly.

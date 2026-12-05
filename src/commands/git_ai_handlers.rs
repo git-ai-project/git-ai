@@ -480,33 +480,39 @@ fn handle_checkpoint(args: &[String]) {
         );
     }
 
+    let emit_receipt = std::env::var_os("GIT_AI_CHECKPOINT_RECEIPT").is_some_and(|v| v == "1");
     let t_orchestrator = std::time::Instant::now();
-    let requests = match crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint(
-        preset_name,
-        &effective_hook_input,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("{} preset error: {}", preset_name, e);
-            std::process::exit(0);
-        }
-    };
+    let mut prepared_requests =
+        match crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint_for_cli(
+            preset_name,
+            &effective_hook_input,
+            emit_receipt,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("{} preset error: {}", preset_name, e);
+                std::process::exit(0);
+            }
+        };
 
     if perf {
         eprintln!(
             "[perf] checkpoint: orchestrator={:.1}ms (requests={}, files={})",
             t_orchestrator.elapsed().as_secs_f64() * 1000.0,
-            requests.len(),
-            requests.iter().map(|r| r.files.len()).sum::<usize>(),
+            prepared_requests.len(),
+            prepared_requests
+                .iter()
+                .map(|r| r.request.files.len())
+                .sum::<usize>(),
         );
     }
 
-    if requests.is_empty() {
+    if prepared_requests.is_empty() {
         std::process::exit(0);
     }
 
-    for request in &requests {
-        for file in &request.files {
+    for entry in &prepared_requests {
+        for file in &entry.request.files {
             if !file.path.is_absolute() {
                 eprintln!("Error: file path must be absolute: {}", file.path.display());
                 std::process::exit(0);
@@ -521,22 +527,25 @@ fn handle_checkpoint(args: &[String]) {
     {
         let config = config::Config::get();
         if config.has_repository_filters() {
-            let mut checked_repos = std::collections::HashSet::new();
-            for request in &requests {
-                for file in &request.files {
-                    if checked_repos.insert(file.repo_work_dir.clone())
-                        && let Ok(repo) =
-                            crate::git::repository::discover_repository_in_path_no_git_exec(
+            let mut allowed_repos: std::collections::HashMap<std::path::PathBuf, bool> =
+                std::collections::HashMap::new();
+            prepared_requests.retain(|entry| {
+                entry.request.files.iter().all(|file| {
+                    *allowed_repos
+                        .entry(file.repo_work_dir.clone())
+                        .or_insert_with(|| {
+                            crate::commands::checkpoint_agent::orchestrator::is_allowed_repository_for_checkpoint(
+                                config,
                                 &file.repo_work_dir,
                             )
-                        && !config.is_allowed_repository(&Some(repo))
-                    {
-                        eprintln!(
-                            "Skipping checkpoint because repository is excluded or not in allow_repositories list"
-                        );
-                        std::process::exit(0);
-                    }
-                }
+                        })
+                })
+            });
+            if prepared_requests.is_empty() {
+                eprintln!(
+                    "Skipping checkpoint because repository is excluded or not in allow_repositories list"
+                );
+                std::process::exit(0);
             }
         }
     }
@@ -568,10 +577,11 @@ fn handle_checkpoint(args: &[String]) {
     }
 
     let mut sent_count = 0u64;
-    for request in requests {
+    let mut captured_paths: Vec<String> = Vec::new();
+    for prepared in prepared_requests {
         let t_send = std::time::Instant::now();
         let send_result =
-            crate::daemon::send_checkpoint_request(&config.control_socket_path, &request);
+            crate::daemon::send_checkpoint_request(&config.control_socket_path, &prepared.request);
         if perf {
             eprintln!(
                 "[perf] checkpoint: ipc_send={:.1}ms",
@@ -584,9 +594,20 @@ fn handle_checkpoint(args: &[String]) {
                     eprintln!(
                         "Failed to send checkpoint to background worker: daemon receipt acknowledgement omitted sequence"
                     );
-                    std::process::exit(0);
+                    if !emit_receipt {
+                        std::process::exit(0);
+                    }
+                    continue;
                 }
                 sent_count += 1;
+                if emit_receipt {
+                    captured_paths.extend(
+                        prepared
+                            .requested_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned()),
+                    );
+                }
             }
             Ok(response) => {
                 eprintln!(
@@ -595,13 +616,21 @@ fn handle_checkpoint(args: &[String]) {
                         .error
                         .unwrap_or_else(|| "daemon rejected checkpoint".to_string())
                 );
-                std::process::exit(0);
+                if !emit_receipt {
+                    std::process::exit(0);
+                }
             }
             Err(error) => {
                 eprintln!("Failed to send checkpoint to background worker: {error}");
-                std::process::exit(0);
+                if !emit_receipt {
+                    std::process::exit(0);
+                }
             }
         }
+    }
+
+    if emit_receipt && let Ok(encoded) = serde_json::to_string(&captured_paths) {
+        println!("checkpoint_captured_paths={encoded}");
     }
 
     if std::env::var_os("GIT_AI_TEST_DB_PATH").is_some() {

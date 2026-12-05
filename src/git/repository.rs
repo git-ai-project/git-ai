@@ -1301,8 +1301,10 @@ impl Repository {
         path: &Path,
         source: gix_config::Source,
     ) -> Result<Option<gix_config::File<'static>>, GitAiError> {
-        if !path.exists() {
-            return Ok(None);
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(GitAiError::GixError(err.to_string())),
         }
         gix_config::File::from_path_no_includes(path.to_path_buf(), source)
             .map(Some)
