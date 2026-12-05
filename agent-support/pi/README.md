@@ -50,7 +50,7 @@ Optional user-owned override file:
 
 Without an override file, the managed Pi extension only treats these as mutating:
 
-- `edit` -> canonical `edit`, filepath field `path`
+- `edit` -> canonical `edit`, filepath field `path` (also parses OMP/Pi hashline patch payloads; patches containing whole-file `MV` operations are withheld fail-closed, targets with register-backed `PUT` pastes are skipped, and non-Git paths are skipped so valid repository files are still checkpointed)
 - `write` -> canonical `write`, filepath field `path`
 
 ## Example: add Serena mutators
