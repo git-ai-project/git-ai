@@ -18,7 +18,7 @@ use crate::git::repo_state::{
 use crate::git::repository::{
     Repository, discover_repository_in_path_no_git_exec, exec_git, exec_git_stdin,
 };
-use crate::git::sync_authorship::{fetch_authorship_notes, fetch_remote_from_args};
+use crate::git::sync_authorship::{fetch_background_notes, fetch_remote_from_args};
 use crate::utils::LockFile;
 use crate::{
     authorship::working_log::CheckpointKind,
@@ -118,6 +118,7 @@ const CHECKPOINT_FAMILY_DRAIN_CONCURRENCY: usize = 2;
 /// semaphore: they run on the blocking pool and must not be starved by
 /// long command passes.
 const COMMAND_SIDE_EFFECT_CONCURRENCY: usize = 2;
+const NOTES_SYNC_CONCURRENCY: usize = 2;
 /// How long an accepted checkpoint may wait on the trace-ingest watermark
 /// before the delay is logged, and the cadence of repeat logs while it keeps
 /// waiting. Healthy admission takes milliseconds; a wait this long means
@@ -1335,7 +1336,7 @@ fn apply_push_side_effect(
     let remote = push_remote_from_args(&repo, &parsed)?;
 
     crate::commands::upgrade::maybe_schedule_background_update_check();
-    tracing::debug!("started pushing authorship notes to remote: {}", remote);
+    tracing::debug!("started pushing authorship notes");
 
     push_authorship_notes(&repo, &remote)
 }
@@ -1381,7 +1382,6 @@ fn apply_pull_notes_sync_side_effect(
 
     tracing::info!(
         command = command.unwrap_or("pull"),
-        remote = %remote,
         backend = %notes_backend,
         worktree = %worktree,
         "handling pull notes sync"
@@ -1391,7 +1391,7 @@ fn apply_pull_notes_sync_side_effect(
         return crate::git::notes_api::warm_cache_for_remote(&repo, &remote);
     }
 
-    fetch_authorship_notes(&repo, &remote)?;
+    fetch_background_notes(&repo, &remote)?;
     Ok(())
 }
 
@@ -1414,17 +1414,7 @@ fn apply_clone_notes_sync_side_effect(worktree: &str) -> Result<(), GitAiError> 
         return crate::git::notes_api::warm_cache_for_remote(&repo, remote);
     }
 
-    fetch_authorship_notes(&repo, remote)?;
-    Ok(())
-}
-
-fn apply_pull_fast_forward_working_log_side_effect(
-    worktree: &str,
-    old_head: &str,
-    new_head: &str,
-) -> Result<(), GitAiError> {
-    let repo = find_repository_in_path(worktree)?;
-    repo.storage.rename_working_log(old_head, new_head)?;
+    fetch_background_notes(&repo, remote)?;
     Ok(())
 }
 
@@ -3089,6 +3079,7 @@ pub struct ActorDaemonCoordinator {
     scheduled_family_drains: Mutex<HashSet<String>>,
     checkpoint_side_effect_semaphore: Semaphore,
     command_side_effect_semaphore: Semaphore,
+    notes_sync_semaphore: Arc<Semaphore>,
     checkpoint_ingress_quota: Arc<CheckpointIngressQuota>,
     checkpoint_ingress_tx: std::sync::OnceLock<mpsc::Sender<AcceptedCheckpoint>>,
     next_checkpoint_receipt_seq: AtomicUsize,
@@ -3245,6 +3236,7 @@ impl ActorDaemonCoordinator {
             scheduled_family_drains: Mutex::new(HashSet::new()),
             checkpoint_side_effect_semaphore: Semaphore::new(CHECKPOINT_FAMILY_DRAIN_CONCURRENCY),
             command_side_effect_semaphore: Semaphore::new(COMMAND_SIDE_EFFECT_CONCURRENCY),
+            notes_sync_semaphore: Arc::new(Semaphore::new(NOTES_SYNC_CONCURRENCY)),
             checkpoint_ingress_quota: Arc::new(CheckpointIngressQuota::new(
                 CHECKPOINT_INGRESS_REQUEST_LIMIT,
                 CHECKPOINT_INGRESS_BYTE_LIMIT,
@@ -5588,6 +5580,7 @@ impl ActorDaemonCoordinator {
                 Some(family),
                 applied,
                 &mut snapshots,
+                None,
             );
             let result = match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(
                 future,
@@ -6109,7 +6102,7 @@ impl ActorDaemonCoordinator {
             });
             match ready_entry {
                 FamilySequencerEntry::ReadyCommand(command) => {
-                    let _side_effect_permit = self
+                    let side_effect_permit = self
                         .command_side_effect_semaphore
                         .acquire()
                         .await
@@ -6130,6 +6123,7 @@ impl ActorDaemonCoordinator {
                                     Some(family),
                                     &applied,
                                     &mut commit_file_timestamp_snapshots,
+                                    Some(side_effect_permit),
                                 )
                                 .await;
                             Ok::<_, GitAiError>((applied, side_effect))
@@ -6195,7 +6189,7 @@ impl ActorDaemonCoordinator {
                     applied,
                     mut commit_file_timestamp_snapshots,
                 } => {
-                    let _side_effect_permit = self
+                    let side_effect_permit = self
                         .command_side_effect_semaphore
                         .acquire()
                         .await
@@ -6207,6 +6201,7 @@ impl ActorDaemonCoordinator {
                             Some(family),
                             &applied,
                             &mut commit_file_timestamp_snapshots,
+                            Some(side_effect_permit),
                         );
                         let caught = std::panic::AssertUnwindSafe(future);
                         match futures::FutureExt::catch_unwind(caught).await {
@@ -7254,11 +7249,12 @@ impl ActorDaemonCoordinator {
         }
     }
 
-    async fn maybe_apply_side_effects_for_applied_command(
-        &self,
+    async fn maybe_apply_side_effects_for_applied_command<'a>(
+        &'a self,
         family: Option<&str>,
         applied: &crate::daemon::domain::AppliedCommand,
         commit_file_timestamp_snapshots: &mut CommitFileTimestampSnapshotHandles,
+        mut command_permit: Option<tokio::sync::SemaphorePermit<'a>>,
     ) -> Result<(), GitAiError> {
         // Test-only: allow inducing a panic in the side-effect pipeline to verify
         // that the daemon's catch_unwind recovery keeps the process alive.
@@ -7328,6 +7324,7 @@ impl ActorDaemonCoordinator {
             );
         }
 
+        let mut pull_sync = Ok(());
         let saw_pull_event = events.iter().any(|event| {
             matches!(
                 event,
@@ -7581,22 +7578,50 @@ impl ActorDaemonCoordinator {
             let mut handled_revert_commits = false;
             for event in events {
                 match event {
-                    crate::daemon::domain::SemanticEvent::CloneCompleted { .. } => {
-                        apply_clone_notes_sync_side_effect(&worktree)?;
-                    }
-                    crate::daemon::domain::SemanticEvent::PullCompleted { .. } => {
-                        apply_pull_notes_sync_side_effect(
-                            &worktree,
-                            cmd.invoked_command.as_deref(),
-                            &cmd.invoked_args,
-                        )?;
-                    }
-                    crate::daemon::domain::SemanticEvent::PushCompleted { .. } => {
-                        apply_push_side_effect(
-                            &worktree,
-                            cmd.invoked_command.as_deref(),
-                            &cmd.invoked_args,
-                        )?;
+                    crate::daemon::domain::SemanticEvent::CloneCompleted { .. }
+                    | crate::daemon::domain::SemanticEvent::PullCompleted { .. }
+                    | crate::daemon::domain::SemanticEvent::PushCompleted { .. } => {
+                        use crate::daemon::domain::SemanticEvent;
+                        // Keep this family's place in line, but never hold a local command
+                        // worker or a runtime thread while waiting for a remote.
+                        let resume = command_permit.take().is_some();
+                        let worker = self
+                            .notes_sync_semaphore
+                            .clone()
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| GitAiError::Generic(e.to_string()))?;
+                        let clone = matches!(event, SemanticEvent::CloneCompleted { .. });
+                        let pull = matches!(event, SemanticEvent::PullCompleted { .. });
+                        let path = worktree.clone();
+                        let command = cmd.invoked_command.clone();
+                        let args = cmd.invoked_args.clone();
+                        let result = tokio::task::spawn_blocking(move || {
+                            let _worker = worker;
+                            if clone {
+                                apply_clone_notes_sync_side_effect(&path)
+                            } else if pull {
+                                apply_pull_notes_sync_side_effect(&path, command.as_deref(), &args)
+                            } else {
+                                apply_push_side_effect(&path, command.as_deref(), &args)
+                            }
+                        })
+                        .await
+                        .map_err(|e| GitAiError::Generic(e.to_string()))?;
+                        if resume {
+                            command_permit = Some(
+                                self.command_side_effect_semaphore
+                                    .acquire()
+                                    .await
+                                    .map_err(|e| GitAiError::Generic(e.to_string()))?,
+                            );
+                        }
+                        // A failed remote fetch must not skip local fast-forward bookkeeping.
+                        if pull {
+                            pull_sync = result;
+                        } else {
+                            result?;
+                        }
                     }
                     crate::daemon::domain::SemanticEvent::CherryPickComplete {
                         original_head,
@@ -8027,12 +8052,10 @@ impl ActorDaemonCoordinator {
             let (old_head, new_head) = Self::resolve_heads_for_command(cmd);
             if !old_head.is_empty() && !new_head.is_empty() && old_head != new_head {
                 let repo = find_repository_in_path(&worktree.to_string_lossy())?;
-                if repo_is_ancestor(&repo, &old_head, &new_head) {
-                    apply_pull_fast_forward_working_log_side_effect(
-                        &worktree.to_string_lossy(),
-                        &old_head,
-                        &new_head,
-                    )?;
+                if repo.storage.has_working_log(&old_head)
+                    && repo_is_ancestor(&repo, &old_head, &new_head)
+                {
+                    repo.storage.rename_working_log(&old_head, &new_head)?;
                 }
             }
         }
@@ -8110,7 +8133,7 @@ impl ActorDaemonCoordinator {
             self.trigger_transcript_sweep(trigger);
         }
 
-        Ok(())
+        pull_sync
     }
 
     /// Whether `payload` is the last frame the daemon will see for its root:
@@ -8427,19 +8450,13 @@ impl ActorDaemonCoordinator {
             }
             let remaining = deadline - now;
 
-            if timeout(remaining, self.drain_all_ready_family_sequencers())
-                .await
-                .is_err()
-            {
-                result.timed_out = true;
-                break;
-            }
-
+            // Admission schedules drains. Observe them without owning a popped
+            // batch: a waiter's deadline must never cancel ordered side effects.
             if !self.has_pending_daemon_work() {
                 break;
             }
 
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
         }
 
         if self.is_shutting_down() {
@@ -8538,11 +8555,7 @@ impl ActorDaemonCoordinator {
         if self.has_open_mutating_roots_holding_fence() {
             return true;
         }
-        if let Ok(map) = self.inflight_effects_by_family.lock()
-            && !map.is_empty()
-        {
-            return true;
-        }
+        // Drains register their effect before popping, so check the queue first.
         if let Ok(map) = self.family_sequencers_by_family.lock() {
             for state in map.values() {
                 if !state.entries.is_empty() {
@@ -8550,7 +8563,7 @@ impl ActorDaemonCoordinator {
                 }
             }
         }
-        false
+        self.has_inflight_family_effects()
     }
 
     fn outstanding_checkpoint_state(&self) -> (usize, usize) {
@@ -11871,6 +11884,23 @@ mod tests {
             !coord.has_pending_attribution_work(),
             "the effect guard must release the fence on drop"
         );
+    }
+
+    #[tokio::test]
+    async fn await_timeout_cannot_cancel_a_popped_family_batch() {
+        let coord = std::sync::Arc::new(ActorDaemonCoordinator::new());
+        let _busy = coord
+            .command_side_effect_semaphore
+            .acquire_many(super::COMMAND_SIDE_EFFECT_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        append_ready_rebase(&coord, "family");
+        append_ready_rebase(&coord, "family");
+        coord.schedule_family_drain("family".into());
+        // This current-thread runtime polls the waiter before the scheduled
+        // drain. If it takes the batch, its deadline discards both commands.
+        assert!(coord.await_completion(1).await.timed_out);
+        assert!(coord.has_inflight_family_effects());
     }
 
     #[tokio::test]
