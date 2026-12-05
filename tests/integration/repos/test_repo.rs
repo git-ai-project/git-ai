@@ -1032,6 +1032,7 @@ fn is_known_checkpoint_preset(arg: &str) -> bool {
             | "codex"
             | "continue-cli"
             | "cursor"
+            | "cursor-background"
             | "gemini"
             | "github-copilot"
             | "amp"

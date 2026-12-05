@@ -1,4 +1,5 @@
 use crate::authorship::authorship_log_serialization::generate_trace_id;
+use crate::authorship::background_agent::{self, BackgroundAgent};
 use crate::authorship::working_log::{AgentId, CheckpointKind};
 use crate::checkpoint_content_budget::CheckpointContentBudget;
 use crate::commands::checkpoint_agent::presets::{
@@ -235,11 +236,30 @@ pub fn execute_preset_checkpoint(
         requests.extend(new_requests);
     }
 
+    name_cloud_surface(&mut requests);
+
     if checkpoint_debug_log_enabled() {
         write_checkpoint_debug_log(preset_name, hook_input, &trace_id, events_len, &requests);
     }
 
     Ok(requests)
+}
+
+/// Task13f (W51): checkpoints from a hooked cloud agent (Claude Code on the web,
+/// Cursor's cloud agents) name it as their surface, unless the preset named one.
+fn name_cloud_surface(requests: &mut [CheckpointRequest]) {
+    if requests.is_empty() {
+        return;
+    }
+    let BackgroundAgent::WithHooks { tool } = background_agent::detect() else {
+        return;
+    };
+    for request in requests {
+        request
+            .metadata
+            .entry("host_surface".to_string())
+            .or_insert_with(|| tool.clone());
+    }
 }
 
 /// Lead rule R-M1, for every preset: a mode word is never recorded as a model.

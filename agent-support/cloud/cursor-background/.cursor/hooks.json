@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "hooks": {
+    "preToolUse": [
+      { "command": "git-ai checkpoint cursor-background --hook-input stdin" }
+    ],
+    "postToolUse": [
+      { "command": "git-ai checkpoint cursor-background --hook-input stdin" }
+    ],
+    "stop": [
+      { "command": "git-ai checkpoint cursor-background --hook-input stdin" },
+      { "command": "bash .cursor/trackai-cloud.sh cursor-background await" }
+    ]
+  }
+}

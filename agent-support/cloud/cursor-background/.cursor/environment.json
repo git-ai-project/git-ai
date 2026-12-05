@@ -1,0 +1,3 @@
+{
+  "install": "bash .cursor/trackai-cloud.sh cursor-background"
+}

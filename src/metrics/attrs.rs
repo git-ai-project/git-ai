@@ -44,7 +44,7 @@ pub mod attr_pos {
 /// | 26 | parent_session_id | String | No (nullable) |
 /// | 27 | external_parent_session_id | String | No (nullable) |
 /// | 30 | custom_attributes | String (JSON) | No (nullable) |
-/// | 40 | host_surface | String (`terminal`, `antigravity-ide`, `antigravity-desktop`) | No |
+/// | 40 | host_surface | String (`terminal`, `antigravity-ide`, `antigravity-desktop`, `claude-web`, `cursor-agent`) | No |
 #[derive(Debug, Clone, Default)]
 pub struct EventAttributes {
     pub git_ai_version: PosField<String>,

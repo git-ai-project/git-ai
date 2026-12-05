@@ -44,6 +44,7 @@ mod ci_squash_rebase;
 mod claude_code;
 mod claude_model_capture;
 mod cli_parser_rebase_args;
+mod cloud_agents;
 mod codex;
 mod cold_trace2_repo;
 mod commit_metric_metadata;

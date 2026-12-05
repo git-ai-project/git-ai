@@ -631,4 +631,26 @@ mod tests {
         let targets = CursorInstaller::settings_targets();
         assert!(!targets.is_empty());
     }
+
+    /// Task13f C3: the hooks file customers commit for Cursor's cloud agents uses the
+    /// same events as the local install (never the legacy `afterFileEdit`).
+    #[test]
+    fn test_committed_cloud_hooks_use_the_installed_events() {
+        let hooks: Value = serde_json::from_str(include_str!(
+            "../../../agent-support/cloud/cursor-background/.cursor/hooks.json"
+        ))
+        .unwrap();
+        let hooks = hooks["hooks"].as_object().unwrap();
+        let mut events: Vec<&str> = hooks.keys().map(String::as_str).collect();
+        events.sort_unstable();
+        let mut expected = CURSOR_HOOK_EVENTS.to_vec();
+        expected.sort_unstable();
+        assert_eq!(events, expected);
+        for event in CURSOR_HOOK_EVENTS {
+            assert_eq!(
+                hooks[event][0]["command"],
+                "git-ai checkpoint cursor-background --hook-input stdin"
+            );
+        }
+    }
 }
