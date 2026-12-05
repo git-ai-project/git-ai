@@ -1,4 +1,5 @@
 mod amp;
+mod antigravity;
 mod claude_code;
 mod cline;
 mod codex;
@@ -16,6 +17,7 @@ mod vscode;
 mod windsurf;
 
 pub use amp::AmpInstaller;
+pub use antigravity::AntigravityInstaller;
 pub use claude_code::ClaudeCodeInstaller;
 pub use cline::ClineInstaller;
 pub use codex::CodexInstaller;
@@ -47,6 +49,7 @@ pub fn get_all_installers() -> Vec<Box<dyn HookInstaller>> {
         Box::new(OpenCodeInstaller),
         Box::new(PiInstaller),
         Box::new(GeminiInstaller),
+        Box::new(AntigravityInstaller),
         Box::new(DroidInstaller),
         Box::new(FirebenderInstaller),
         Box::new(JetBrainsInstaller),
