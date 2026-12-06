@@ -367,16 +367,28 @@ fn notes_push_allowed(repo: &Repository, remote: &str) -> bool {
 
 // for use with post-push hook
 pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Result<(), GitAiError> {
+    push_notes(repository, remote_name).map(|_| ())
+}
+
+pub(crate) enum NotesPush {
+    Pushed,
+    Skipped(&'static str),
+}
+
+pub(crate) fn push_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<NotesPush, GitAiError> {
     // Belt-and-suspenders: when the HTTP backend is active, notes are not stored
     // in refs/notes/ai so there is nothing to push.
     if crate::config::Config::get().notes_backend_kind() == crate::config::NotesBackendKind::Http {
         tracing::debug!("push_authorship_notes: skipping refs/notes/ai push (Http backend active)");
-        return Ok(());
+        return Ok(NotesPush::Skipped("HTTP notes backend"));
     }
 
     if !notes_push_allowed(repository, remote_name) {
         tracing::debug!("skipping authorship push due to repository filters");
-        return Ok(());
+        return Ok(NotesPush::Skipped("repository policy"));
     }
 
     let mut last_error = None;
@@ -398,7 +410,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
 
         match exec_git(&push_args) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(NotesPush::Pushed),
             Err(e) => {
                 tracing::debug!("authorship push failed: {}", e);
                 if is_non_fast_forward_error(&e) && attempt + 1 < PUSH_NOTES_MAX_ATTEMPTS {

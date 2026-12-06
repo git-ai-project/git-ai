@@ -94,13 +94,14 @@ fn build_rewrite_metric_events(
     repo: &Repository,
     metric_commits: &[RewriteMetricCommit],
 ) -> Vec<MetricEvent> {
-    if !Config::fresh().allows_tracking(repo) {
+    let config = Config::fresh();
+    if !config.allows_tracking(repo) {
         return Vec::new();
     }
     let mut metric_commits = dedupe_metric_commits(metric_commits.to_vec());
     hydrate_missing_parent_shas(repo, &mut metric_commits);
     hydrate_missing_parent_diffs(repo, &mut metric_commits);
-    let batch_context = RewriteMetricBatchContext::new(repo);
+    let batch_context = RewriteMetricBatchContext::new(repo, &config);
 
     let mut events = Vec::new();
     for metric_commit in &metric_commits {
@@ -195,26 +196,16 @@ struct RewriteMetricBatchContext {
 }
 
 impl RewriteMetricBatchContext {
-    fn new(repo: &Repository) -> Self {
+    fn new(repo: &Repository, config: &Config) -> Self {
         Self {
             ignore_patterns: effective_ignore_patterns(repo, &[], &[]),
-            repo_url: rewrite_metric_repo_url(repo),
-            custom_attributes_json: rewrite_metric_custom_attributes_json(),
+            repo_url: crate::repo_url::resolve_repo_url_from_repo(repo),
+            custom_attributes_json: rewrite_metric_custom_attributes_json(config),
         }
     }
 }
 
-fn rewrite_metric_repo_url(repo: &Repository) -> Option<String> {
-    let remotes = repo.remotes_with_urls().ok()?;
-    let (_, url) = remotes
-        .iter()
-        .find(|(name, _)| name == "origin")
-        .or_else(|| remotes.first())?;
-    crate::repo_url::normalize_repo_url(url).ok()
-}
-
-fn rewrite_metric_custom_attributes_json() -> Option<String> {
-    let config = Config::fresh();
+fn rewrite_metric_custom_attributes_json(config: &Config) -> Option<String> {
     let attrs = config.custom_attributes();
     if attrs.is_empty() {
         None
@@ -571,7 +562,7 @@ mod tests {
             .with_authorship_note(note.clone())
             .with_parent_diff(parent_diff);
 
-        let batch_context = RewriteMetricBatchContext::new(tmp.gitai_repo());
+        let batch_context = RewriteMetricBatchContext::new(tmp.gitai_repo(), &Config::fresh());
         let event = build_rewrite_committed_metric_event(&commit, &batch_context)
             .expect("metric build")
             .expect("event");

@@ -12,7 +12,7 @@ use crate::authorship::virtual_attribution::{AuthorshipLogDiffContext, VirtualAt
 use crate::authorship::working_log::{Checkpoint, CheckpointKind, WorkingLogEntry};
 use crate::config::Config;
 use crate::error::GitAiError;
-use crate::git::notes_api::write_note;
+use crate::git::notes_api::write_note_if_tracked;
 use crate::git::repository::{Repository, batch_read_paths_at_treeishes, exec_git};
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
@@ -446,7 +446,7 @@ where
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
 
-    write_note(repo, &commit_sha, &authorship_note_str)?;
+    write_note_if_tracked(repo, &commit_sha, &authorship_note_str, tracking)?;
 
     // Compute stats once (needed for both metrics and terminal output), unless preflight
     // estimate predicts this would be too expensive for the commit hook path.
@@ -790,7 +790,8 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     }
 
     let config = Config::fresh();
-    if config.allows_tracking(repo) {
+    let tracking = config.allows_tracking(repo);
+    if tracking {
         let recovery_hunks = recovery_committed_hunks(repo, &parent_sha, amended_commit, None)?;
         crate::authorship::attribution_recovery::recover_attribution(
             repo,
@@ -855,7 +856,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     let authorship_note_str = authorship_log
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
-    write_note(repo, amended_commit, &authorship_note_str)?;
+    write_note_if_tracked(repo, amended_commit, &authorship_note_str, tracking)?;
 
     // Write INITIAL file for uncommitted attributions
     if !initial_attributions.files.is_empty() {
@@ -1117,11 +1118,7 @@ pub(crate) fn commit_metric_attrs(
         .commit_sha(commit_sha)
         .base_commit_sha(parent_sha);
 
-    if let Ok(Some(remote_name)) = repo.get_default_remote()
-        && let Ok(remotes) = repo.remotes_with_urls()
-        && let Some((_, url)) = remotes.into_iter().find(|(n, _)| n == &remote_name)
-        && let Ok(normalized) = crate::repo_url::normalize_repo_url(&url)
-    {
+    if let Some(normalized) = crate::repo_url::resolve_repo_url_from_repo(repo) {
         attrs = attrs.repo_url(normalized);
     }
 
