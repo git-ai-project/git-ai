@@ -184,8 +184,7 @@ impl CiContext {
                             println!("Skipping authorship push (--skip-push). Done.");
                         } else {
                             println!("Pushing authorship...");
-                            self.repo.push_authorship("origin")?;
-                            println!("Pushed authorship. Done.");
+                            self.push_authorship()?;
                         }
                         return Ok(CiRunResult::ForkNotesPreserved);
                     }
@@ -218,8 +217,7 @@ impl CiContext {
                                 println!("Skipping authorship push (--skip-push). Done.");
                             } else {
                                 println!("Pushing authorship...");
-                                self.repo.push_authorship("origin")?;
-                                println!("Pushed authorship. Done.");
+                                self.push_authorship()?;
                             }
                             return Ok(CiRunResult::ForkNotesPreserved);
                         }
@@ -376,8 +374,7 @@ impl CiContext {
                             println!("Skipping authorship push (--skip-push). Done.");
                         } else {
                             println!("Pushing authorship...");
-                            self.repo.push_authorship("origin")?;
-                            println!("Pushed authorship. Done.");
+                            self.push_authorship()?;
                         }
                         Ok(CiRunResult::AuthorshipRewritten { authorship_log })
                     }
@@ -551,8 +548,7 @@ impl CiContext {
                     println!("Skipping authorship push (--skip-push). Done.");
                 } else {
                     println!("Pushing authorship...");
-                    self.repo.push_authorship("origin")?;
-                    println!("Pushed authorship. Done.");
+                    self.push_authorship()?;
                 }
 
                 Ok(CiRunResult::SyncAuthorshipRewritten {
@@ -560,6 +556,15 @@ impl CiContext {
                 })
             }
         }
+    }
+
+    fn push_authorship(&self) -> Result<(), GitAiError> {
+        use crate::git::sync_authorship::{NotesPush, push_notes};
+        match push_notes(&self.repo, "origin")? {
+            NotesPush::Pushed => println!("Pushed authorship. Done."),
+            NotesPush::Skipped(reason) => println!("Skipping authorship push ({reason}). Done."),
+        }
+        Ok(())
     }
 
     pub fn teardown(&self) -> Result<(), GitAiError> {

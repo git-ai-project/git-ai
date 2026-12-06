@@ -329,13 +329,66 @@ fn is_missing_remote_notes_ref_error(error: &GitAiError) -> bool {
 /// even after a successful merge, so we retry the full cycle.
 const PUSH_NOTES_MAX_ATTEMPTS: usize = 3;
 
+// A matching origin must not authorize another remote or an alternate push URL.
+fn notes_push_allowed(repo: &Repository, remote: &str) -> bool {
+    let config = crate::config::Config::fresh();
+    if !config.has_repository_filters() {
+        return true;
+    }
+    if !config.allows_tracking(repo) {
+        return false;
+    }
+
+    let allowed = |url: &str| {
+        !url.trim().is_empty()
+            && config
+                .is_allowed_repository_with_remotes(Some(&vec![(String::new(), url.to_owned())]))
+    };
+    let Ok(git_config) = repo.get_git_config_file() else {
+        return false;
+    };
+    for key in ["url", "pushurl"] {
+        if let Some(urls) = git_config.strings(format!("remote.{remote}.{key}").as_str())
+            && !urls.iter().all(|url| allowed(&url.to_string()))
+        {
+            return false;
+        }
+    }
+
+    // Let Git expand insteadOf/pushInsteadOf and include every destination.
+    // Fail closed when Git cannot resolve a configured remote (including literals).
+    let mut args = repo.global_args_for_exec();
+    args.extend(["remote", "get-url", "--push", "--all", "--", remote].map(String::from));
+    exec_git(&args).is_ok_and(|output| {
+        std::str::from_utf8(&output.stdout)
+            .is_ok_and(|urls| !urls.is_empty() && urls.lines().all(allowed))
+    })
+}
+
 // for use with post-push hook
 pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Result<(), GitAiError> {
+    push_notes(repository, remote_name).map(|_| ())
+}
+
+pub(crate) enum NotesPush {
+    Pushed,
+    Skipped(&'static str),
+}
+
+pub(crate) fn push_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<NotesPush, GitAiError> {
     // Belt-and-suspenders: when the HTTP backend is active, notes are not stored
     // in refs/notes/ai so there is nothing to push.
     if crate::config::Config::get().notes_backend_kind() == crate::config::NotesBackendKind::Http {
         tracing::debug!("push_authorship_notes: skipping refs/notes/ai push (Http backend active)");
-        return Ok(());
+        return Ok(NotesPush::Skipped("HTTP notes backend"));
+    }
+
+    if !notes_push_allowed(repository, remote_name) {
+        tracing::debug!("skipping authorship push due to repository filters");
+        return Ok(NotesPush::Skipped("repository policy"));
     }
 
     let mut last_error = None;
@@ -357,7 +410,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
         tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
 
         match exec_git(&push_args) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(NotesPush::Pushed),
             Err(e) => {
                 tracing::debug!("authorship push failed: {}", e);
                 if is_non_fast_forward_error(&e) && attempt + 1 < PUSH_NOTES_MAX_ATTEMPTS {

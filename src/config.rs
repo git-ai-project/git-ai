@@ -167,6 +167,11 @@ pub struct Config {
     allow_repositories: Vec<Pattern>,
     #[serde(serialize_with = "serialize_patterns")]
     exclude_repositories: Vec<Pattern>,
+    /// Expanded only when needed; never shared across config reloads.
+    #[serde(skip)]
+    repository_rules: OnceLock<(Vec<RepositoryAllowance>, Vec<Pattern>)>,
+    #[serde(skip)]
+    pub(crate) invalid_repository_policy: bool,
     /// Path globs (POSIX form of a repository's canonical common dir) the
     /// untraced-commit fixup leaves alone, on top of the OS temp roots. Only
     /// the fixup consults this; it is not a global repository exclusion.
@@ -430,16 +435,26 @@ impl Config {
     }
 
     pub fn has_repository_filters(&self) -> bool {
-        !self.allow_repositories.is_empty() || !self.exclude_repositories.is_empty()
+        self.invalid_repository_policy
+            || !self.allow_repositories.is_empty()
+            || !self.exclude_repositories.is_empty()
     }
 
     pub fn is_allowed_repository(&self, repository: &Option<Repository>) -> bool {
-        // Fetch remotes once and reuse for both exclude and allow checks
-        let remotes = repository
-            .as_ref()
-            .and_then(|repo| repo.remotes_with_urls().ok());
+        match repository {
+            Some(repo) => self.allows_tracking(repo),
+            None => self.is_allowed_repository_with_remotes(None),
+        }
+    }
 
-        self.is_allowed_repository_with_remotes(remotes.as_ref())
+    pub(crate) fn allows_tracking(&self, repo: &Repository) -> bool {
+        if self.invalid_repository_policy {
+            return false;
+        }
+        !self.has_repository_filters()
+            || repo
+                .remote_urls(true)
+                .is_ok_and(|remotes| self.is_allowed_repository_with_remotes(Some(&remotes)))
     }
 
     /// Helper that accepts pre-fetched remotes to avoid multiple git operations
@@ -448,39 +463,74 @@ impl Config {
         &self,
         remotes: Option<&Vec<(String, String)>>,
     ) -> bool {
-        if remotes.is_some_and(|remotes| {
-            remotes.iter().any(|(_, remote_url)| {
-                crate::diagnostic_sentinels::is_debug_self_check_remote_url(remote_url)
-            })
-        }) {
+        if self.invalid_repository_policy {
+            return false;
+        }
+        let mut allowed = self.allow_repositories.is_empty();
+        if !self.has_repository_filters() {
+            return true;
+        }
+        let Some(remotes) = remotes.filter(|r| !r.is_empty()) else {
+            return allowed;
+        };
+        if let [(_, url)] = remotes.as_slice()
+            && matches!(
+                url.trim().trim_end_matches('/'),
+                crate::diagnostic_sentinels::DEBUG_SELF_CHECK_REMOTE_URL
+                    | crate::diagnostic_sentinels::DEBUG_SELF_CHECK_NORMALIZED_REMOTE_URL
+            )
+        {
             return true;
         }
 
-        // First check if repository is in exclusion list - exclusions take precedence
-        if !self.exclude_repositories.is_empty()
-            && let Some(remotes) = remotes
-        {
-            // If any remote matches the exclusion patterns, deny access
-            if remotes
+        // Compile once per snapshot. Keep the broader historical aliases for
+        // exclusions, but never let a path stand in for an allowed hostname.
+        let (allow, deny) = self.repository_rules.get_or_init(|| {
+            let allow = self
+                .allow_repositories
                 .iter()
-                .any(|remote| remote_matches_patterns(&self.exclude_repositories, &remote.1))
-            {
+                .filter_map(RepositoryAllowance::new)
+                .collect();
+            let deny = self
+                .exclude_repositories
+                .iter()
+                .flat_map(|rule| {
+                    repo_pattern_match_candidates(rule.as_str())
+                        .into_iter()
+                        .filter(|candidate| candidate != rule.as_str())
+                        .chain(ipv6_deny_alias(rule.as_str()))
+                        .filter_map(|candidate| Pattern::new(&candidate).ok())
+                })
+                .collect();
+            (allow, deny)
+        });
+        for (_, url) in remotes {
+            if ambiguous_hosted_path(url.trim()) {
                 return false;
             }
+            if !self.exclude_repositories.is_empty() {
+                let mut candidates = repo_remote_match_candidates(url);
+                if url.contains('[') {
+                    candidates.extend(ipv6_deny_alias(url.split(['?', '#']).next().unwrap_or(url)));
+                }
+                if self
+                    .exclude_repositories
+                    .iter()
+                    .filter(|rule| rule.as_str() == rule.as_str().trim())
+                    .chain(deny)
+                    .any(|rule| candidates.iter().any(|candidate| rule.matches(candidate)))
+                {
+                    return false;
+                }
+            }
+            if !allowed {
+                let remote = allowance_parts(url.trim(), false);
+                allowed = allow
+                    .iter()
+                    .any(|rule| rule.matches(url.trim(), remote.as_ref()));
+            }
         }
-
-        // If allowlist is empty, allow everything (unless excluded above)
-        if self.allow_repositories.is_empty() {
-            return true;
-        }
-
-        // If allowlist is defined, only allow repos whose remotes match the patterns
-        match remotes {
-            Some(remotes) => remotes
-                .iter()
-                .any(|remote| remote_matches_patterns(&self.allow_repositories, &remote.1)),
-            None => false, // Can't verify, deny by default when allowlist is active
-        }
+        allowed
     }
 
     /// Returns true if prompts should be excluded (not shared) for the given repository.
@@ -793,6 +843,170 @@ fn remote_matches_patterns(patterns: &[Pattern], remote_url: &str) -> bool {
     })
 }
 
+fn split_scp_remote(value: &str) -> Option<(&str, &str)> {
+    let (authority, path) = value.split_once(':')?;
+    if authority.contains("@[") && !authority.contains(']') {
+        let end = value.find("]:")?;
+        return Some((&value[..=end], &value[end + 2..]));
+    }
+    Some((authority, path))
+}
+
+// A transport can resolve dot segments into a different namespace after matching.
+fn ambiguous_hosted_path(value: &str) -> bool {
+    let path = if let Some((scheme, rest)) = value.split_once("://") {
+        if scheme == "file" {
+            return false;
+        }
+        rest.split_once('/').map(|(_, path)| path)
+    } else {
+        split_scp_remote(value)
+            .filter(|(host, _)| host.contains('@'))
+            .map(|(_, path)| path)
+    };
+    path.is_some_and(|path| {
+        path.split(['/', '\\', '?', '#']).any(|segment| {
+            matches!(segment, "." | "..")
+                || ["%2e", "%2e.", ".%2e", "%2e%2e"]
+                    .iter()
+                    .any(|s| segment.eq_ignore_ascii_case(s))
+        })
+    })
+}
+
+// Preserve existing denials and add a canonical spelling without glob brackets.
+fn ipv6_deny_alias(value: &str) -> Option<String> {
+    let (prefix, rest) = value.trim().split_once('[')?;
+    if !(prefix.is_empty() || prefix.ends_with("://") || prefix.ends_with('@')) {
+        return None;
+    }
+    let (host, suffix) = rest.split_once(']')?;
+    let address = host.parse::<std::net::Ipv6Addr>().ok()?;
+    let path = if value.contains("://") {
+        suffix.split_once('/').map_or("", |(_, path)| path)
+    } else {
+        suffix.trim_start_matches(':')
+    };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    Some(format!("{address}/{path}"))
+}
+
+enum RepositoryAllowance {
+    Literal(String),
+    Path(Pattern, bool),
+    Hosted(Pattern, Vec<Pattern>),
+}
+
+impl RepositoryAllowance {
+    fn new(rule: &Pattern) -> Option<Self> {
+        let value = rule.as_str().trim();
+        if let Some((host, path, aliases)) = allowance_parts(value, true) {
+            Some(Self::Hosted(
+                if host.starts_with('[') && host.contains(':') {
+                    Pattern::new(&Pattern::escape(host)).ok()?
+                } else {
+                    Pattern::new(host).ok()?
+                },
+                std::iter::once(path)
+                    .chain(aliases.iter().map(String::as_str))
+                    .filter_map(|p| Pattern::new(p).ok())
+                    .collect(),
+            ))
+        } else {
+            if value.contains("://") && !value.starts_with("file://") {
+                // FTP(S) and HTTP(S) host roots have no hosted aliases.
+                let (scheme, rest) = value.split_once("://")?;
+                let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+                let literal = matches!(scheme, "ftp" | "ftps")
+                    || (matches!(scheme, "http" | "https") && path.is_empty());
+                if !literal
+                    || authority.is_empty()
+                    || authority.ends_with(':')
+                    || path.contains(['[', ']'])
+                    || value.contains(['*', '?', '@', '#', '%', '\\'])
+                    || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return None;
+                }
+                let url = url::Url::parse(value).ok()?;
+                let host = url.host_str()?;
+                return (!host.starts_with('.') && !host.contains(".."))
+                    .then(|| Self::Literal(value.into()));
+            }
+            if value.starts_with('[') && value.contains(':') {
+                return None;
+            }
+            let shorthand = !value.contains(':') && !value.starts_with('/');
+            Pattern::new(value).ok().map(|p| Self::Path(p, shorthand))
+        }
+    }
+
+    fn matches(&self, raw: &str, remote: Option<&(&str, &str, Vec<String>)>) -> bool {
+        let matches = |rule: &Pattern| {
+            remote.is_some_and(|(_, path, aliases)| {
+                rule.matches(path) || aliases.iter().any(|p| rule.matches(p))
+            })
+        };
+        match self {
+            Self::Literal(url) => url == raw,
+            Self::Path(rule, shorthand) => rule.matches(raw) || (*shorthand && matches(rule)),
+            Self::Hosted(authority, paths) => {
+                let mut options = glob::MatchOptions::new();
+                options.case_sensitive = false;
+                remote.is_some_and(|(host, _, _)| authority.matches_with(host, options))
+                    && paths.iter().any(matches)
+            }
+        }
+    }
+}
+
+// Borrow ordinary remote components. Only Azure needs additional path spellings.
+fn allowance_parts(value: &str, pattern: bool) -> Option<(&str, &str, Vec<String>)> {
+    let (authority, path) = if let Some((scheme, rest)) = value.split_once("://") {
+        if !(matches!(
+            scheme,
+            "https" | "http" | "ssh" | "git" | "git+ssh" | "ssh+git"
+        ) || pattern && scheme.contains(['*', '?', '[']))
+        {
+            return None;
+        }
+        rest.split_once('/')?
+    } else if let Some((authority, path)) = split_scp_remote(value) {
+        if !authority.contains('@') || authority.contains(['/', '\\']) {
+            return None;
+        }
+        (authority, path)
+    } else {
+        let (prefix, path) = value.split_once('/')?;
+        if !pattern || !prefix.contains('.') || prefix.starts_with('.') {
+            return None;
+        }
+        // A dotted prefix is ambiguous with an organization; require a matching host.
+        return Some((prefix, path, Vec::new()));
+    };
+    if authority.contains(['#', '\\']) || (!pattern && authority.contains('?')) {
+        return None;
+    }
+    let host = strip_repo_host_port(authority.rsplit('@').next()?);
+    let path = if pattern {
+        path
+    } else {
+        path.split(['?', '#']).next()?
+    };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    if host.is_empty() || path.is_empty() {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("dev.azure.com") || host.eq_ignore_ascii_case("ssh.dev.azure.com")
+    {
+        let mut aliases = normalize_repo_path_variants(path)?;
+        aliases.retain(|p| p != path);
+        Some(("dev.azure.com", path, aliases))
+    } else {
+        Some((host, path, Vec::new()))
+    }
+}
+
 fn repo_pattern_match_candidates(value: &str) -> Vec<String> {
     let mut candidates = vec![value.trim().to_string()];
 
@@ -975,7 +1189,8 @@ fn author_config_file_fingerprint(path: &Path) -> Option<AuthorConfigFileFingerp
 }
 
 fn build_config() -> Config {
-    let file_cfg = load_file_config();
+    let file_cfg = load_file_config_public().ok();
+    let mut invalid_repository_policy = file_cfg.is_none();
     let exclude_prompts_in_repositories = file_cfg
         .as_ref()
         .and_then(|c| c.exclude_prompts_in_repositories.clone())
@@ -1008,38 +1223,27 @@ fn build_config() -> Config {
                 .ok()
         })
         .collect();
-    let allow_repositories = file_cfg
-        .as_ref()
-        .and_then(|c| c.allow_repositories.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|pattern_str| {
-            Pattern::new(&pattern_str)
-                .map_err(|e| {
-                    eprintln!(
-                        "Warning: Invalid glob pattern in allow_repositories '{}': {}",
-                        pattern_str, e
-                    );
-                })
-                .ok()
-        })
-        .collect();
-    let exclude_repositories = file_cfg
-        .as_ref()
-        .and_then(|c| c.exclude_repositories.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|pattern_str| {
-            Pattern::new(&pattern_str)
-                .map_err(|e| {
-                    eprintln!(
-                        "Warning: Invalid glob pattern in exclude_repositories '{}': {}",
-                        pattern_str, e
-                    );
-                })
-                .ok()
-        })
-        .collect();
+    let mut repository_patterns = |rules: Option<&Vec<String>>| {
+        rules
+            .into_iter()
+            .flatten()
+            .filter_map(|rule| {
+                let pattern = Pattern::new(rule);
+                invalid_repository_policy |= pattern.is_err();
+                pattern.ok()
+            })
+            .collect()
+    };
+    let allow_repositories = repository_patterns(
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.allow_repositories.as_ref()),
+    );
+    let exclude_repositories = repository_patterns(
+        file_cfg
+            .as_ref()
+            .and_then(|c| c.exclude_repositories.as_ref()),
+    );
     let untraced_fixup_ignored_paths = parse_path_patterns(
         "untraced_fixup_ignored_paths",
         file_cfg
@@ -1270,6 +1474,8 @@ fn build_config() -> Config {
             include_prompts_in_repositories,
             allow_repositories,
             exclude_repositories,
+            repository_rules: OnceLock::new(),
+            invalid_repository_policy,
             untraced_fixup_ignored_paths,
             telemetry_oss_disabled,
             telemetry_enterprise_dsn,
@@ -1305,6 +1511,8 @@ fn build_config() -> Config {
         include_prompts_in_repositories,
         allow_repositories,
         exclude_repositories,
+        repository_rules: OnceLock::new(),
+        invalid_repository_policy,
         untraced_fixup_ignored_paths,
         telemetry_oss_disabled,
         telemetry_enterprise_dsn,
@@ -1519,16 +1727,13 @@ fn resolve_git_path(file_cfg: &Option<FileConfig>) -> String {
     std::process::exit(1);
 }
 
-fn load_file_config() -> Option<FileConfig> {
-    let path = config_file_path()?;
-    let data = fs::read(&path).ok()?;
-    parse_file_config_bytes(&data).ok()
-}
-
 fn parse_file_config_bytes(data: &[u8]) -> Result<FileConfig, serde_json::Error> {
     // Windows PowerShell 5.1 writes UTF-8 with BOM by default for `Out-File -Encoding UTF8`.
     // Tolerate BOM-prefixed config files so upgrades/installers don't brick config parsing.
     let data = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
+    if !data.trim_ascii_start().starts_with(b"{") {
+        return Err(serde::de::Error::custom("expected config object"));
+    }
     serde_json::from_slice::<FileConfig>(data)
 }
 
@@ -1614,12 +1819,11 @@ pub fn load_file_config_public() -> Result<FileConfig, String> {
     let path =
         config_file_path().ok_or_else(|| "Could not determine config file path".to_string())?;
 
-    if !path.exists() {
-        // Return empty config if file doesn't exist
-        return Ok(FileConfig::default());
-    }
-
-    let data = fs::read(&path).map_err(|e| format!("Failed to read config file: {}", e))?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileConfig::default()),
+        Err(e) => return Err(format!("Failed to read config file: {e}")),
+    };
 
     parse_file_config_bytes(&data).map_err(|e| format!("Failed to parse config file: {}", e))
 }
@@ -1857,6 +2061,8 @@ mod tests {
                 .into_iter()
                 .filter_map(|s| Pattern::new(&s).ok())
                 .collect(),
+            repository_rules: OnceLock::new(),
+            invalid_repository_policy: false,
             untraced_fixup_ignored_paths: vec![],
             telemetry_oss_disabled: false,
             telemetry_enterprise_dsn: None,
@@ -2125,6 +2331,8 @@ mod tests {
             include_prompts_in_repositories: vec![],
             allow_repositories: vec![],
             exclude_repositories: vec![],
+            repository_rules: OnceLock::new(),
+            invalid_repository_policy: false,
             untraced_fixup_ignored_paths: vec![],
             telemetry_oss_disabled: false,
             telemetry_enterprise_dsn: None,
@@ -2275,6 +2483,8 @@ mod tests {
                 .collect(),
             allow_repositories: vec![],
             exclude_repositories: vec![],
+            repository_rules: OnceLock::new(),
+            invalid_repository_policy: false,
             untraced_fixup_ignored_paths: vec![],
             telemetry_oss_disabled: false,
             telemetry_enterprise_dsn: None,
@@ -2508,6 +2718,127 @@ mod tests {
         let mut config = create_test_config(vec![], vec![]);
         config.quiet = true;
         assert!(config.is_quiet());
+    }
+
+    #[test]
+    fn ipv6_repository_rules_match_literal_hosts() {
+        let rule = vec!["https://[2001:db8::1]/org/*".into()];
+        let allow = create_test_config(rule.clone(), vec![]);
+        let deny = create_test_config(vec![], rule);
+        let check = |url: &str| {
+            let remotes = vec![("origin".into(), url.into())];
+            (
+                allow.is_allowed_repository_with_remotes(Some(&remotes)),
+                deny.is_allowed_repository_with_remotes(Some(&remotes)),
+            )
+        };
+        assert_eq!(
+            (
+                check("ssh://git@[2001:db8::1]:2222/org/r"),
+                check("https://d/org/r").0
+            ),
+            ((true, false), false)
+        );
+        assert_eq!(check("git@[2001:db8::1]:org/r"), (true, false));
+        assert_eq!(check("https://[2001:db8::2]/org/r"), (false, true));
+        assert!(!check("https://[2001:db8:0:0:0:0:0:1]/org/r").1);
+        let dns = create_test_config(vec!["https://[ab].invalid/org/*".into()], vec![]);
+        assert!(dns.is_allowed_repository_with_remotes(Some(&vec![(
+            "origin".into(),
+            "https://a.invalid/org/r".into(),
+        )])));
+    }
+
+    #[test]
+    fn self_check_cannot_override_another_remote() {
+        let config = create_test_config(vec![], vec!["*".into()]);
+        let mut remotes = vec![(
+            "origin".into(),
+            crate::diagnostic_sentinels::DEBUG_SELF_CHECK_REMOTE_URL.into(),
+        )];
+        assert!(config.is_allowed_repository_with_remotes(Some(&remotes)));
+        remotes.push(("upstream".into(), "https://forge.invalid/private/r".into()));
+        assert!(!config.is_allowed_repository_with_remotes(Some(&remotes)));
+    }
+
+    #[test]
+    fn repository_allowances_keep_host_and_namespace_boundaries() {
+        let allowed = |rule: &str, url: &str| {
+            create_test_config(vec![rule.into()], vec![])
+                .is_allowed_repository_with_remotes(Some(&vec![(String::new(), url.into())]))
+        };
+        let rule = "https://forge.invalid/org/project";
+        let literals = [
+            "https://forge.invalid",
+            "http://forge.invalid:8080/",
+            "ftp://forge.invalid/org/project.git",
+            "ftps://forge.invalid/org/project.git",
+        ];
+        assert_eq!(literals.map(|url| allowed(url, url)), [true; 4]);
+        for exact in literals {
+            assert!(!allowed(exact, &format!("{exact}/other")));
+        }
+        assert!(!allowed(
+            "ftp://*.invalid/org/*",
+            "ftp://forge.invalid/org/p"
+        ));
+        for malformed in ["https:///forge.invalid", "ftp://forge.invalid/a/%2e./b"] {
+            assert!(!allowed(malformed, malformed));
+        }
+        for segment in ["..", "%2E%2e", ".%2e", "%2E."] {
+            for host in ["https://forge.invalid/", "git@forge.invalid:"] {
+                let url = format!("{host}org/{segment}/private/r");
+                assert!(!allowed("https://forge.invalid/org/*", &url));
+            }
+        }
+        assert!(allowed(
+            "https://forge.invalid/org/*",
+            "git@forge.invalid:org/r..s"
+        ));
+        for alias in ["v3/org/project", "org/_git/project"] {
+            let other = format!("https://forge.invalid/{alias}");
+            assert!(!allowed(rule, &other));
+            assert!(!allowed(&other, rule));
+        }
+        let foreign = "git@other.invalid:forge.invalid/org/project.git";
+        assert!(!allowed(rule, foreign));
+        assert!(!allowed("forge.invalid/org/*", foreign));
+        assert!(!allowed("https://*.invalid/org/*", foreign));
+        assert!(!allowed(
+            "*://*.invalid/org/*",
+            "https://bad.invalid/forge.invalid/org/p"
+        ));
+        assert!(allowed("*://*.invalid/org/*", "git@Forge.invalid:org/p"));
+        assert!(!allowed("https://dev.azure.com/org/*", "git@azure:org/p"));
+        assert!(allowed("file:///tmp/local", "file:///tmp/local"));
+        assert!(!allowed(
+            rule,
+            "https://other.invalid?@forge.invalid/org/project"
+        ));
+        assert!(!allowed(rule, "forge.invalid/org/project"));
+        assert!(!allowed(rule, "file://forge.invalid/org/project"));
+        assert!(allowed(
+            rule,
+            "ssh://git@forge.invalid:2222/org/project.git"
+        ));
+        assert!(allowed("org/*", "git@other.invalid:org/project.git"));
+        assert!(allowed(
+            "https://dev.azure.com/org/project/_git/*",
+            "git@ssh.dev.azure.com:v3/org/project/repo"
+        ));
+    }
+
+    #[test]
+    fn test_repository_rules_reused_within_snapshot_only() {
+        let rule = vec!["https://github.com/org/*".to_string()];
+        let config = create_test_config(rule.clone(), vec![]);
+        let remotes = vec![("origin".into(), "git@github.com:org/project.git".into())];
+        assert!(config.repository_rules.get().is_none());
+        assert!(config.is_allowed_repository_with_remotes(Some(&remotes)));
+        assert!(config.repository_rules.get().is_some());
+        let updated = create_test_config(vec![], rule);
+        assert!(!updated.is_allowed_repository_with_remotes(Some(&remotes)));
+        assert!(config.is_allowed_repository_with_remotes(Some(&remotes)));
     }
 
     #[test]

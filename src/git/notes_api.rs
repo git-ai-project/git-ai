@@ -19,6 +19,20 @@ pub use crate::git::refs::CommitAuthorship;
 // --- Writes ---
 
 pub fn write_note(repo: &Repository, commit_sha: &str, content: &str) -> Result<(), GitAiError> {
+    let tracking = Config::fresh().allows_tracking(repo);
+    write_note_if_tracked(repo, commit_sha, content, tracking)
+}
+
+// Post-commit and amend use one fresh policy decision for recovery and writing.
+pub(crate) fn write_note_if_tracked(
+    repo: &Repository,
+    commit_sha: &str,
+    content: &str,
+    tracking: bool,
+) -> Result<(), GitAiError> {
+    if !tracking {
+        return Ok(());
+    }
     match Config::get().notes_backend_kind() {
         NotesBackendKind::Http => http_write_note(commit_sha, content),
         NotesBackendKind::GitNotes => crate::git::refs::notes_add(repo, commit_sha, content),
@@ -29,7 +43,7 @@ pub fn write_notes_batch(
     repo: &Repository,
     entries: &[(String, String)],
 ) -> Result<(), GitAiError> {
-    if entries.is_empty() {
+    if entries.is_empty() || !Config::fresh().allows_tracking(repo) {
         return Ok(());
     }
     match Config::get().notes_backend_kind() {

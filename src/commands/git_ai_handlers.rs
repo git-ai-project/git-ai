@@ -481,6 +481,11 @@ fn handle_checkpoint(args: &[String]) {
     }
 
     let t_orchestrator = std::time::Instant::now();
+    let config = config::Config::get();
+    if config.invalid_repository_policy {
+        eprintln!("Skipping checkpoint because repository policy is invalid");
+        std::process::exit(0);
+    }
     let requests = match crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint(
         preset_name,
         &effective_hook_input,
@@ -514,29 +519,44 @@ fn handle_checkpoint(args: &[String]) {
         }
     }
 
-    // Check repository allowlist before sending to daemon.
-    // Skip entirely when no allow/exclude filters are configured (common case)
-    // to avoid spawning a `git remote -v` subprocess.
     let t_allowlist = std::time::Instant::now();
-    {
-        let config = config::Config::get();
-        if config.has_repository_filters() {
-            let mut checked_repos = std::collections::HashSet::new();
-            for request in &requests {
-                for file in &request.files {
-                    if checked_repos.insert(file.repo_work_dir.clone())
-                        && let Ok(repo) =
-                            crate::git::repository::discover_repository_in_path_no_git_exec(
-                                &file.repo_work_dir,
-                            )
-                        && !config.is_allowed_repository(&Some(repo))
-                    {
-                        eprintln!(
-                            "Skipping checkpoint because repository is excluded or not in allow_repositories list"
-                        );
-                        std::process::exit(0);
+    let mut requests = requests;
+    if config.has_repository_filters() {
+        let count = requests.len();
+        let mut decisions = std::collections::HashMap::new();
+        // The orchestrator partitions files by worktree. A denied sibling
+        // must not erase credit for the allowed parts of the same edit.
+        requests.retain(|request| {
+            let Some(file) = request.files.first() else {
+                return false;
+            };
+            let root = &file.repo_work_dir;
+            let check = || {
+                crate::git::repository::discover_repository_in_path_no_git_exec(root)
+                    .is_ok_and(|repo| config.allows_tracking(&repo))
+            };
+            if count == 1 {
+                return check();
+            }
+            *decisions.entry(root.clone()).or_insert_with(check)
+        });
+        if requests.len() != count {
+            eprintln!(
+                "Skipping checkpoint because repository is excluded or not in allow_repositories list"
+            );
+            if requests.is_empty() {
+                std::process::exit(0);
+            }
+            // A shared transcript or free-form hook metadata may include denied files.
+            for request in &mut requests {
+                request.stream_source = None;
+                request.metadata.retain(|key, _| match key.as_str() {
+                    "tool_use_id" | "edit_kind" => true,
+                    "kh_editor" | "kh_editor_version" | "kh_extension_version" => {
+                        preset_name == "known_human"
                     }
-                }
+                    _ => false,
+                });
             }
         }
     }

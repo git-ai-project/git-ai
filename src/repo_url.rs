@@ -83,10 +83,12 @@ fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
 /// Finds the default remote and normalizes its URL to canonical HTTPS format.
 /// Returns None if there is no remote or the URL cannot be normalized.
 pub fn resolve_repo_url_from_repo(repo: &crate::git::repository::Repository) -> Option<String> {
-    let remote_name = repo.get_default_remote().ok()??;
     let remotes = repo.remotes_with_urls().ok()?;
-    let (_, url) = remotes.into_iter().find(|(n, _)| n == &remote_name)?;
-    normalize_repo_url(&url).ok()
+    let (_, url) = remotes
+        .iter()
+        .find(|(name, _)| name == "origin")
+        .or_else(|| remotes.first())?;
+    normalize_repo_url(url).ok()
 }
 
 /// Resolve a normalized repo URL from a filesystem path.
