@@ -498,6 +498,7 @@ impl Config {
                     repo_pattern_match_candidates(rule.as_str())
                         .into_iter()
                         .filter(|candidate| candidate != rule.as_str())
+                        .chain(ipv6_deny_alias(rule.as_str()))
                         .filter_map(|candidate| Pattern::new(&candidate).ok())
                 })
                 .collect();
@@ -508,7 +509,10 @@ impl Config {
                 return false;
             }
             if !self.exclude_repositories.is_empty() {
-                let candidates = repo_remote_match_candidates(url);
+                let mut candidates = repo_remote_match_candidates(url);
+                if url.contains('[') {
+                    candidates.extend(ipv6_deny_alias(url.split(['?', '#']).next().unwrap_or(url)));
+                }
                 if self
                     .exclude_repositories
                     .iter()
@@ -839,6 +843,15 @@ fn remote_matches_patterns(patterns: &[Pattern], remote_url: &str) -> bool {
     })
 }
 
+fn split_scp_remote(value: &str) -> Option<(&str, &str)> {
+    let (authority, path) = value.split_once(':')?;
+    if authority.contains("@[") && !authority.contains(']') {
+        let end = value.find("]:")?;
+        return Some((&value[..=end], &value[end + 2..]));
+    }
+    Some((authority, path))
+}
+
 // A transport can resolve dot segments into a different namespace after matching.
 fn ambiguous_hosted_path(value: &str) -> bool {
     let path = if let Some((scheme, rest)) = value.split_once("://") {
@@ -847,8 +860,7 @@ fn ambiguous_hosted_path(value: &str) -> bool {
         }
         rest.split_once('/').map(|(_, path)| path)
     } else {
-        value
-            .split_once(':')
+        split_scp_remote(value)
             .filter(|(host, _)| host.contains('@'))
             .map(|(_, path)| path)
     };
@@ -862,7 +874,25 @@ fn ambiguous_hosted_path(value: &str) -> bool {
     })
 }
 
+// Preserve existing denials and add a canonical spelling without glob brackets.
+fn ipv6_deny_alias(value: &str) -> Option<String> {
+    let (prefix, rest) = value.trim().split_once('[')?;
+    if !(prefix.is_empty() || prefix.ends_with("://") || prefix.ends_with('@')) {
+        return None;
+    }
+    let (host, suffix) = rest.split_once(']')?;
+    let address = host.parse::<std::net::Ipv6Addr>().ok()?;
+    let path = if value.contains("://") {
+        suffix.split_once('/').map_or("", |(_, path)| path)
+    } else {
+        suffix.trim_start_matches(':')
+    };
+    let path = path.trim_matches('/').trim_end_matches(".git");
+    Some(format!("{address}/{path}"))
+}
+
 enum RepositoryAllowance {
+    Literal(String),
     Path(Pattern, bool),
     Hosted(Pattern, Vec<Pattern>),
 }
@@ -872,7 +902,11 @@ impl RepositoryAllowance {
         let value = rule.as_str().trim();
         if let Some((host, path, aliases)) = allowance_parts(value, true) {
             Some(Self::Hosted(
-                Pattern::new(host).ok()?,
+                if host.starts_with('[') && host.contains(':') {
+                    Pattern::new(&Pattern::escape(host)).ok()?
+                } else {
+                    Pattern::new(host).ok()?
+                },
                 std::iter::once(path)
                     .chain(aliases.iter().map(String::as_str))
                     .filter_map(|p| Pattern::new(p).ok())
@@ -880,6 +914,26 @@ impl RepositoryAllowance {
             ))
         } else {
             if value.contains("://") && !value.starts_with("file://") {
+                // FTP(S) and HTTP(S) host roots have no hosted aliases.
+                let (scheme, rest) = value.split_once("://")?;
+                let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+                let literal = matches!(scheme, "ftp" | "ftps")
+                    || (matches!(scheme, "http" | "https") && path.is_empty());
+                if !literal
+                    || authority.is_empty()
+                    || authority.ends_with(':')
+                    || path.contains(['[', ']'])
+                    || value.contains(['*', '?', '@', '#', '%', '\\'])
+                    || value.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return None;
+                }
+                let url = url::Url::parse(value).ok()?;
+                let host = url.host_str()?;
+                return (!host.starts_with('.') && !host.contains(".."))
+                    .then(|| Self::Literal(value.into()));
+            }
+            if value.starts_with('[') && value.contains(':') {
                 return None;
             }
             let shorthand = !value.contains(':') && !value.starts_with('/');
@@ -888,22 +942,19 @@ impl RepositoryAllowance {
     }
 
     fn matches(&self, raw: &str, remote: Option<&(&str, &str, Vec<String>)>) -> bool {
-        if let Self::Path(rule, _) = self
-            && rule.matches(raw)
-        {
-            return true;
-        }
-        let Some((host, path, aliases)) = remote else {
-            return false;
+        let matches = |rule: &Pattern| {
+            remote.is_some_and(|(_, path, aliases)| {
+                rule.matches(path) || aliases.iter().any(|p| rule.matches(p))
+            })
         };
-        let matches =
-            |rule: &Pattern| rule.matches(path) || aliases.iter().any(|p| rule.matches(p));
         match self {
-            Self::Path(rule, shorthand) => *shorthand && matches(rule),
+            Self::Literal(url) => url == raw,
+            Self::Path(rule, shorthand) => rule.matches(raw) || (*shorthand && matches(rule)),
             Self::Hosted(authority, paths) => {
                 let mut options = glob::MatchOptions::new();
                 options.case_sensitive = false;
-                authority.matches_with(host, options) && paths.iter().any(matches)
+                remote.is_some_and(|(host, _, _)| authority.matches_with(host, options))
+                    && paths.iter().any(matches)
             }
         }
     }
@@ -920,7 +971,7 @@ fn allowance_parts(value: &str, pattern: bool) -> Option<(&str, &str, Vec<String
             return None;
         }
         rest.split_once('/')?
-    } else if let Some((authority, path)) = value.split_once(':') {
+    } else if let Some((authority, path)) = split_scp_remote(value) {
         if !authority.contains('@') || authority.contains(['/', '\\']) {
             return None;
         }
@@ -2670,6 +2721,35 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_repository_rules_match_literal_hosts() {
+        let rule = vec!["https://[2001:db8::1]/org/*".into()];
+        let allow = create_test_config(rule.clone(), vec![]);
+        let deny = create_test_config(vec![], rule);
+        let check = |url: &str| {
+            let remotes = vec![("origin".into(), url.into())];
+            (
+                allow.is_allowed_repository_with_remotes(Some(&remotes)),
+                deny.is_allowed_repository_with_remotes(Some(&remotes)),
+            )
+        };
+        assert_eq!(
+            (
+                check("ssh://git@[2001:db8::1]:2222/org/r"),
+                check("https://d/org/r").0
+            ),
+            ((true, false), false)
+        );
+        assert_eq!(check("git@[2001:db8::1]:org/r"), (true, false));
+        assert_eq!(check("https://[2001:db8::2]/org/r"), (false, true));
+        assert!(!check("https://[2001:db8:0:0:0:0:0:1]/org/r").1);
+        let dns = create_test_config(vec!["https://[ab].invalid/org/*".into()], vec![]);
+        assert!(dns.is_allowed_repository_with_remotes(Some(&vec![(
+            "origin".into(),
+            "https://a.invalid/org/r".into(),
+        )])));
+    }
+
+    #[test]
     fn self_check_cannot_override_another_remote() {
         let config = create_test_config(vec![], vec!["*".into()]);
         let mut remotes = vec![(
@@ -2688,6 +2768,23 @@ mod tests {
                 .is_allowed_repository_with_remotes(Some(&vec![(String::new(), url.into())]))
         };
         let rule = "https://forge.invalid/org/project";
+        let literals = [
+            "https://forge.invalid",
+            "http://forge.invalid:8080/",
+            "ftp://forge.invalid/org/project.git",
+            "ftps://forge.invalid/org/project.git",
+        ];
+        assert_eq!(literals.map(|url| allowed(url, url)), [true; 4]);
+        for exact in literals {
+            assert!(!allowed(exact, &format!("{exact}/other")));
+        }
+        assert!(!allowed(
+            "ftp://*.invalid/org/*",
+            "ftp://forge.invalid/org/p"
+        ));
+        for malformed in ["https:///forge.invalid", "ftp://forge.invalid/a/%2e./b"] {
+            assert!(!allowed(malformed, malformed));
+        }
         for segment in ["..", "%2E%2e", ".%2e", "%2E."] {
             for host in ["https://forge.invalid/", "git@forge.invalid:"] {
                 let url = format!("{host}org/{segment}/private/r");
