@@ -426,20 +426,16 @@ pub fn get_gitlab_ci_context() -> Result<Option<CiContext>, GitAiError> {
 
     let repo = find_repository_in_path(&clone_dir)?;
 
-    // Fetch diff_refs.base_sha from the single-MR endpoint. The list endpoint
-    // we hit earlier doesn't include diff_refs; without base_sha the #1473
-    // retain filter in CiContext::run_with_options skips, so squash merges on
-    // a linear target branch can still be misclassified as rebases. None here
-    // -> fall back to empty string (legacy behavior, no protection).
-    let base_sha = fetch_mr_base_sha(&api_url, auth_header_name, &auth_token, &project_id, mr.iid)
-        .unwrap_or_else(|| {
-            println!(
-                "[GitLab CI] Warning: could not fetch diff_refs.base_sha for MR !{}; \
-                     proceeding without the #1473 retain filter (legacy behavior)",
-                mr.iid
-            );
-            String::new()
-        });
+    // GitLab explicitly identifies a squash. Use its real parent, not
+    // diff_refs.base_sha, which can predate unrelated target-branch commits.
+    let base_sha = if mr.squash_commit_sha.is_some() {
+        repo.find_commit(effective_merge_sha.clone())?
+            .parent(0)?
+            .id()
+    } else {
+        fetch_mr_base_sha(&api_url, auth_header_name, &auth_token, &project_id, mr.iid)
+            .unwrap_or_default()
+    };
 
     println!(
         "[GitLab CI] Created CiContext: merge_commit_sha={}, head_sha={}, head_ref={}, base_ref={}, base_sha={}",

@@ -463,9 +463,7 @@ pub(crate) fn handle_non_fast_forward_rewrite_with_operation(
     if mappings.is_empty() {
         return Ok(RewriteOutcome::empty());
     }
-    let source_shas: Vec<String> = mappings.iter().map(|(source, _)| source.clone()).collect();
-    crate::git::sync_authorship::fetch_missing_notes_for_commits_best_effort(repo, &source_shas);
-    let shifted_notes = shift_authorship_notes_merging_existing_with_notes(repo, &mappings)?;
+    let shifted_notes = apply_rewrite_mappings(repo, &mappings)?;
     if !rewrite_metrics_enabled() {
         return Ok(RewriteOutcome::empty());
     }
@@ -473,6 +471,15 @@ pub(crate) fn handle_non_fast_forward_rewrite_with_operation(
     Ok(RewriteOutcome::from_metric_commits(
         attach_authorship_notes(metric_commits, shifted_notes),
     ))
+}
+
+pub(crate) fn apply_rewrite_mappings(
+    repo: &Repository,
+    mappings: &[(String, String)],
+) -> Result<Vec<(String, String)>, GitAiError> {
+    let source_shas: Vec<String> = mappings.iter().map(|(source, _)| source.clone()).collect();
+    crate::git::sync_authorship::fetch_missing_notes_for_commits_best_effort(repo, &source_shas);
+    shift_authorship_notes_merging_existing_with_notes(repo, mappings)
 }
 
 fn handle_squash_merge(

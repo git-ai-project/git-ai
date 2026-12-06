@@ -103,6 +103,15 @@ pub(crate) fn stable_patch_ids_for_commits(
     repo: &Repository,
     commit_shas: &[String],
 ) -> Result<HashMap<String, String>, crate::error::GitAiError> {
+    stable_patch_ids_with_context(repo, commit_shas, None, false)
+}
+
+pub(crate) fn stable_patch_ids_with_context(
+    repo: &Repository,
+    commit_shas: &[String],
+    context: Option<usize>,
+    stream: bool,
+) -> Result<HashMap<String, String>, crate::error::GitAiError> {
     let mut commits = Vec::new();
     let mut seen = HashSet::new();
     for sha in commit_shas {
@@ -115,6 +124,9 @@ pub(crate) fn stable_patch_ids_for_commits(
     }
 
     let mut log_args = repo.global_args_for_exec();
+    if stream {
+        log_args.extend(["-c".into(), "diff.relative=false".into()]);
+    }
     log_args.extend([
         "log".to_string(),
         "--stdin".to_string(),
@@ -123,18 +135,45 @@ pub(crate) fn stable_patch_ids_for_commits(
         "--no-ext-diff".to_string(),
         "--no-textconv".to_string(),
         "--no-color".to_string(),
-        "--format=medium".to_string(),
+        "--format=commit %H".to_string(),
         "-p".to_string(),
     ]);
-    let stdin_data = commits.join("\n") + "\n";
-    let log_output = exec_git_stdin(&log_args, stdin_data.as_bytes())?;
-    if log_output.stdout.is_empty() {
-        return Ok(HashMap::new());
+    if stream {
+        log_args.push("--no-show-signature".into());
     }
-
+    if let Some(lines) = context {
+        log_args.push(format!("--unified={lines}"));
+    }
+    let stdin_data = commits.join("\n") + "\n";
     let mut patch_args = repo.global_args_for_exec();
-    patch_args.extend(["patch-id".to_string(), "--stable".to_string()]);
-    let patch_output = exec_git_stdin(&patch_args, &log_output.stdout)?;
+    // Fail closed on older Git: an unknown config key would silently allow
+    // whitespace-folded evidence for CI merge classification.
+    let mode = if stream && context == Some(0) {
+        "--verbatim"
+    } else {
+        "--stable"
+    };
+    patch_args.extend(["patch-id".into(), mode.into()]);
+    let patch_output = if stream {
+        match crate::git::repository::exec_git_pipeline(
+            &log_args,
+            &patch_args,
+            stdin_data.as_bytes(),
+        ) {
+            Err(crate::error::GitAiError::GitCliError {
+                code: Some(129),
+                args,
+                ..
+            }) if args.last().is_some_and(|arg| arg == "--verbatim") => return Ok(HashMap::new()),
+            result => result?,
+        }
+    } else {
+        let log_output = exec_git_stdin(&log_args, stdin_data.as_bytes())?;
+        if log_output.stdout.is_empty() {
+            return Ok(HashMap::new());
+        }
+        exec_git_stdin(&patch_args, &log_output.stdout)?
+    };
 
     let stdout = String::from_utf8_lossy(&patch_output.stdout);
     let mut patch_ids = HashMap::new();
@@ -236,6 +275,28 @@ mod tests {
         assert!(looks_like_hex_id(first_patch_id));
         assert!(looks_like_hex_id(second_patch_id));
         assert_ne!(first_patch_id, second_patch_id);
+    }
+
+    #[test]
+    fn ci_merge_patch_ids_preserve_whitespace() {
+        let tmp = crate::git::test_utils::TmpRepo::new().unwrap();
+        let repo = tmp.gitai_repo();
+        let mut args = repo.global_args_for_exec();
+        args.extend(["patch-id".into(), "--verbatim".into()]);
+        let supports_verbatim = super::exec_git_stdin(&args, b"").is_ok();
+
+        let commits = ["old", "one two", "old", "onetwo"].map(|text| {
+            tmp.write_file("file.txt", text, false).unwrap();
+            tmp.commit_all(text).unwrap()
+        });
+        let merge = super::stable_patch_ids_with_context(repo, &commits, Some(0), true).unwrap();
+        let sync = super::stable_patch_ids_with_context(repo, &commits, None, true).unwrap();
+        if supports_verbatim {
+            assert_ne!(merge[&commits[1]], merge[&commits[3]]);
+        } else {
+            assert!(merge.is_empty());
+        }
+        assert_eq!(sync[&commits[1]], sync[&commits[3]]);
     }
 
     /// Helper that simulates pass-2 positional pairing without patch-id (for unit testing).
