@@ -107,6 +107,64 @@ fn usage_without_period_defaults_to_thirty_day_window() {
 }
 
 #[test]
+fn usage_repo_filters_by_repository_substring() {
+    let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
+    let repo =
+        TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", metrics_db_path.as_str())]);
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/usage-filter.git",
+    ])
+    .expect("remote should be added");
+    seed_ai_commit(&repo);
+
+    let value = usage_json(&repo, &metrics_db_path, &["--repo", "usage-filter"]);
+
+    let repos = value["repos"].as_array().expect("repos should be an array");
+    assert_eq!(repos.len(), 1);
+    assert!(
+        repos[0]["repo_url"]
+            .as_str()
+            .expect("repo_url should be a string")
+            .contains("usage-filter")
+    );
+}
+
+#[test]
+fn usage_repo_accepts_the_equals_form() {
+    let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
+    let repo =
+        TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", metrics_db_path.as_str())]);
+    repo.git(&[
+        "remote",
+        "add",
+        "origin",
+        "https://github.com/acme/usage-equals.git",
+    ])
+    .expect("remote should be added");
+    seed_ai_commit(&repo);
+
+    let value = usage_json(&repo, &metrics_db_path, &["--repo=usage-equals"]);
+
+    assert_eq!(value["repos"].as_array().expect("repos").len(), 1);
+}
+
+#[test]
+fn usage_repo_missing_value_exits_nonzero_with_message() {
+    let repo = TestRepo::new();
+
+    let result = repo.git_ai(&["usage", "--repo"]);
+
+    let err = result.expect_err("a missing --repo value should exit non-zero");
+    assert!(
+        err.contains("Missing value for --repo."),
+        "unexpected error output: {err}"
+    );
+}
+
+#[test]
 fn usage_period_invalid_token_exits_nonzero_with_message() {
     let repo = TestRepo::new();
 
