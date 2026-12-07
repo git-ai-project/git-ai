@@ -1,5 +1,11 @@
 use url::Url;
 
+pub(crate) fn native_git_scheme(scheme: &str) -> bool {
+    ["ssh", "git", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 /// Normalize repo URL to canonical HTTPS format
 /// Accepts: HTTPS, HTTP, SSH (scp-like user@host:path or ssh://), git:// URLs
 /// Returns: Canonical HTTPS URL without credentials, .git suffix, or trailing slash
@@ -18,12 +24,17 @@ pub fn normalize_repo_url(url_str: &str) -> Result<String, String> {
 
     // Validate scheme
     let scheme = url.scheme();
-    if !["https", "http", "git", "ssh"].contains(&scheme) {
+    let native = native_git_scheme(scheme);
+    if !native && !matches!(scheme, "https" | "http") {
         return Err(format!("Unsupported URL scheme: {}", scheme));
     }
 
     // Extract host
     let host = url.host_str().ok_or("URL must have a host")?;
+
+    if native && (url.query().is_some() || url.fragment().is_some()) {
+        return normalize_ssh_url(host, &url[url::Position::BeforePath..]);
+    }
 
     // Normalize path: remove .git suffix and trailing slash
     let path = url.path().trim_end_matches('/').trim_end_matches(".git");
@@ -92,7 +103,7 @@ fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
         .trim_end_matches('/')
         .trim_end_matches(".git");
 
-    // Preserve literal SCP delimiters in the metric tag rather than
+    // Preserve literal native delimiters in the metric tag rather than
     // turning part of the path into a URL query or fragment.
     let canonical = if path.contains(['?', '#']) {
         let escaped = path.replace('?', "%3F").replace('#', "%23");

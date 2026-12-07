@@ -117,11 +117,22 @@ pub fn push_remote_from_args(
             Some(branch) if branch.starts_with("refs/heads/") => {
                 let mut args = repository.global_args_for_exec();
                 args.extend(
-                    ["for-each-ref", "--format=%(push:remotename)", "--", branch]
-                        .map(str::to_owned),
+                    [
+                        "for-each-ref",
+                        "--format=%(refname)%00%(push:remotename)",
+                        "--",
+                        branch,
+                    ]
+                    .map(str::to_owned),
                 );
                 let output = String::from_utf8(exec_git(&args)?.stdout)?;
-                let name = output.trim_end_matches(['\r', '\n']);
+                // A missing ref is not a branch with no configured push
+                // remote. On an unborn HEAD, --all can push other branches.
+                let name = output
+                    .trim_end_matches(['\r', '\n'])
+                    .strip_prefix(branch)
+                    .and_then(|s| s.strip_prefix('\0'))
+                    .ok_or_else(|| GitAiError::Generic("Unknown notes push branch".into()))?;
                 (!name.is_empty()).then(|| name.to_owned())
             }
             _ => repository.config_get_str("remote.pushDefault")?,
@@ -764,6 +775,31 @@ mod tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
         assert!(args.contains(&"push".to_string()));
+    }
+
+    #[test]
+    fn implicit_push_on_unborn_head_never_guesses_origin() {
+        use crate::git::{cli_parser::parse_git_cli_args, test_utils::TmpRepo};
+        let repo = TmpRepo::new().unwrap();
+        repo.write_file("a", "local", false).unwrap();
+        repo.commit_all("existing branch").unwrap();
+        for name in ["origin", "other"] {
+            repo.git_command(&["config", &format!("remote.{name}.url"), name])
+                .unwrap();
+        }
+        let args = parse_git_cli_args(&["push".into(), "--all".into()]);
+        let remote = || push_remote_from_args(repo.gitai_repo(), &args);
+        assert_eq!(remote().unwrap(), "origin");
+        repo.git_command(&["config", "remote.pushDefault", "other"])
+            .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+        repo.git_command(&["symbolic-ref", "HEAD", "refs/heads/unborn"])
+            .unwrap();
+        assert!(remote().is_err());
+        // for-each-ref can also return a descendant of the missing branch.
+        repo.git_command(&["update-ref", "refs/heads/unborn/child", "main"])
+            .unwrap();
+        assert!(remote().is_err());
     }
 
     #[test]

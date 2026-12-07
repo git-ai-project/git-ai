@@ -1353,7 +1353,9 @@ impl TestRepo {
         // it read an empty or partial config between truncation and write.
         let mut temp = tempfile::NamedTempFile::new_in(&config_dir).unwrap();
         temp.write_all(serialized.as_bytes()).unwrap();
-        temp.persist(config_path).expect("replace test config");
+        // std's Windows rename can replace an open reader's file on NTFS,
+        // unlike tempfile's MoveFileExW-only persist.
+        fs::rename(temp.into_temp_path(), config_path).expect("replace test config");
     }
 
     fn sync_test_home_config(&self) {

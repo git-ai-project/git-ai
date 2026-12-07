@@ -828,25 +828,26 @@ fn remote_matches_patterns(patterns: &[Pattern], remote_url: &str) -> bool {
 
 // A transport can resolve dot segments into a different namespace after matching.
 fn ambiguous_hosted_path(value: &str) -> bool {
-    let path = if let Some((scheme, rest)) = value.split_once("://") {
+    let (path, native) = if let Some((scheme, rest)) = value.split_once("://") {
         if scheme == "file" {
             return false;
         }
         let Some((_, path)) = rest.split_once('/') else {
             return false;
         };
-        path.split(['?', '#']).next().unwrap_or_default()
+        (path, crate::repo_url::native_git_scheme(scheme))
     } else {
         let Some((_, path)) = split_scp_remote(value) else {
             return false;
         };
-        // These are literal filename bytes in SCP, not URL suffixes.
-        if path.contains(['?', '#']) {
-            return true;
-        }
-        path
+        (path, true)
     };
-    path.split(['/', '\\']).any(|segment| {
+    // SSH and the native Git protocol transmit literal path delimiters.
+    let prefix = path.split(['?', '#']).next().unwrap_or_default();
+    if native && prefix.len() != path.len() {
+        return true;
+    }
+    prefix.split(['/', '\\']).any(|segment| {
         matches!(segment, "." | "..")
             || segment.split('%').skip(1).any(|tail| {
                 tail.starts_with("23") || tail.starts_with("3F") || tail.starts_with("3f")
@@ -2877,7 +2878,7 @@ mod tests {
     }
 
     #[test]
-    fn scp_delimiters_cannot_turn_a_different_path_into_an_allowed_url() {
+    fn native_delimiters_cannot_turn_a_different_path_into_an_allowed_url() {
         let allow = create_test_config(vec!["https://mirror/org/public".into()], vec![]);
         let deny = create_test_config(vec![], vec!["org/private".into()]);
         for (raw, encoded) in [
@@ -2895,6 +2896,17 @@ mod tests {
                 assert!(!policy.allows_url(raw));
                 assert!(!policy.allows_url(encoded));
             }
+        }
+        for scheme in ["ssh", "git+ssh", "ssh+git", "git"] {
+            for delimiter in ['?', '#'] {
+                let raw = format!("{scheme}://mirror/org/public{delimiter}private");
+                let encoded = crate::repo_url::normalize_repo_url(&raw).unwrap();
+                for policy in [&allow, &deny] {
+                    assert!(!policy.allows_url(&raw));
+                    assert!(!policy.allows_url(&encoded));
+                }
+            }
+            assert!(allow.allows_url(&format!("{scheme}://mirror/org/public.git")));
         }
         assert!(allow.allows_url("https://mirror/org/public?query=%23#fragment"));
         assert!(!deny.allows_url("https://mirror/org/public%3fprivate"));
