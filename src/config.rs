@@ -299,7 +299,7 @@ pub struct FileConfig {
     )]
     pub metrics_retention_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub metrics_discard_unsent_sessions: Option<serde_json::Value>,
+    pub metrics_discard_unsent_events: Option<serde_json::Value>,
 }
 
 // A typo here must not invalidate unrelated routing or privacy settings.
@@ -383,11 +383,11 @@ pub struct ConfigPatch {
 }
 
 impl FileConfig {
-    pub fn metrics_discard_unsent_sessions(&self) -> Result<bool, String> {
-        match &self.metrics_discard_unsent_sessions {
+    pub fn metrics_discard_unsent_events(&self) -> Result<bool, String> {
+        match &self.metrics_discard_unsent_events {
             None => Ok(false),
             Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
-            _ => Err("metrics_discard_unsent_sessions must be true or false".into()),
+            _ => Err("metrics_discard_unsent_events must be true or false".into()),
         }
     }
 

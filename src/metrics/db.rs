@@ -9,11 +9,12 @@ use crate::metrics::attrs::attr_pos;
 use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::{MetricEvent, MetricEventId};
+use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must match MIGRATIONS.len())
 pub(crate) const SCHEMA_VERSION: usize = 5;
@@ -94,7 +95,7 @@ const MIGRATIONS: &[&str] = &[
 ];
 
 /// Global database singleton
-static METRICS_DB: OnceLock<Mutex<MetricsDatabase>> = OnceLock::new();
+static METRICS_DB: OnceCell<Mutex<MetricsDatabase>> = OnceCell::new();
 static CHECK_RETENTION: AtomicBool = AtomicBool::new(false);
 
 /// Record returned from database queries
@@ -167,109 +168,53 @@ struct MetricEventMetadata {
 /// Database wrapper for metrics storage
 pub struct MetricsDatabase {
     conn: Connection,
+    reclaiming: bool,
 }
 
 impl MetricsDatabase {
-    /// How long metric rows are retained for local history/offline retry (365 days).
+    #[cfg(test)]
     const METRICS_RETENTION_SECS: u64 = 365 * 24 * 3600;
     /// Minimum interval between prune passes (24 hours).
     const METRICS_PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
 
     /// Get or initialize the global database
     pub fn global() -> Result<&'static Mutex<MetricsDatabase>, GitAiError> {
-        let db_mutex = METRICS_DB.get_or_init(|| match Self::new() {
-            Ok(db) => Mutex::new(db),
-            Err(e) => {
-                eprintln!("[Error] Failed to initialize metrics database: {}", e);
-                Mutex::new(
-                    Self::new_fallback().expect("Failed to create fallback metrics database"),
-                )
-            }
-        });
-
-        Ok(db_mutex)
-    }
-
-    /// Create a new database connection
-    fn new() -> Result<Self, GitAiError> {
-        let db_path = Self::database_path()?;
-
-        // Ensure parent directory exists
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-
-        // Open with WAL mode and performance optimizations
-        let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-
-        Ok(db)
-    }
-
-    fn new_fallback() -> Result<Self, GitAiError> {
-        let temp_path = std::env::temp_dir().join("git-ai-metrics-db-failed");
-        Self::new_fallback_at_path(&temp_path)
-    }
-
-    fn new_fallback_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
-        let conn = crate::sqlite::open_with_memory_limits(path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-        Ok(db)
+        // Failures such as a full filesystem must be retryable. Never
+        // strand new events in a temporary database after storage recovers.
+        METRICS_DB.get_or_try_init(|| Self::open(&Self::database_path()?).map(Mutex::new))
     }
 
     #[cfg(test)]
     pub(crate) fn new_temp_for_tests() -> Result<(Self, tempfile::TempDir), GitAiError> {
-        let temp_dir = tempfile::TempDir::new()?;
-        let db_path = temp_dir.path().join("metrics.db");
-        let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-
-        Ok((db, temp_dir))
+        let dir = tempfile::TempDir::new()?;
+        Ok((Self::open(&dir.path().join("metrics.db"))?, dir))
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
+        Self::open(path)
+    }
+
+    fn open(path: &std::path::Path) -> Result<Self, GitAiError> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let conn = crate::sqlite::open_with_memory_limits(path)?;
+        // The pointer map must precede even the first WAL header. Never
+        // rebuild an existing database on startup or while tracking.
+        if conn.pragma_query_value(None, "page_count", |r| r.get::<_, u64>(0))? == 0 {
+            conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL;")?;
+        }
         conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             PRAGMA temp_store=MEMORY;",
         )?;
-
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema()?;
-
         Ok(db)
     }
 
@@ -912,7 +857,7 @@ impl MetricsDatabase {
         let Some(mut db) = METRICS_DB.get().and_then(|db| db.try_lock().ok()) else {
             return;
         };
-        let more = match db.prune_old_metrics_if_due() {
+        let more = match db.maintain() {
             Ok(more) => more,
             Err(GitAiError::SqliteError(err))
                 if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
@@ -925,6 +870,23 @@ impl MetricsDatabase {
             }
         };
         CHECK_RETENTION.store(more, Ordering::Relaxed);
+    }
+
+    fn maintain(&mut self) -> Result<bool, GitAiError> {
+        if self.reclaiming {
+            // Never wait for readers or writers, including during the final
+            // WAL reset. Restore the normal timeout even after SQLITE_FULL.
+            self.conn.busy_timeout(std::time::Duration::ZERO)?;
+            let more = reclaim_step(&mut self.conn);
+            self.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
+            self.reclaiming = more?;
+        } else {
+            if self.prune_old_metrics_if_due()? {
+                return Ok(true);
+            }
+            self.reclaiming = free_pages(&self.conn)? > 0 && incremental(&self.conn)?;
+        }
+        Ok(self.reclaiming)
     }
 
     /// A deferred transaction keeps each scan, cursor and deletion atomic.
@@ -966,7 +928,7 @@ impl MetricsDatabase {
         // A sign-in or opt-out during the scan revokes permission. Roll
         // back the cursor too, then restart with the new policy next tick.
         if count > 0
-            && policy.pending == Pending::DiscardSessions
+            && policy.pending == Pending::DiscardEvents
             && policy != Retention::load(Pending::Automatic)?
         {
             return Ok(true);
@@ -1478,9 +1440,43 @@ fn recovery_attrs_from_event_json(event_json: &str) -> (Option<String>, Option<S
     )
 }
 
+pub(crate) fn incremental(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.pragma_query_value(None, "auto_vacuum", |r| Ok(r.get::<_, i32>(0)? == 2))
+}
+
+pub(crate) fn free_pages(conn: &Connection) -> rusqlite::Result<u64> {
+    conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
+}
+
+/// Run at most one small relocation batch per idle flush. A pinned reader
+/// must not cause more and more page moves to accumulate in the WAL.
+fn reclaim_step(conn: &mut Connection) -> rusqlite::Result<bool> {
+    let drained = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+        Ok(r.get::<_, i64>(0)? == 0 && r.get::<_, i64>(1)? == r.get::<_, i64>(2)?)
+    })?;
+    if !drained {
+        return Ok(true);
+    }
+    if free_pages(conn)? == 0 {
+        // SQLite, not the filesystem, owns WAL locking and truncation.
+        return conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    {
+        // incremental_vacuum returns a row per step. execute_batch alone
+        // would stop after the first one. Bound pages as well as scan time.
+        let mut stmt = tx.prepare("PRAGMA incremental_vacuum(256)")?;
+        let mut rows = stmt.query([])?;
+        let start = std::time::Instant::now();
+        while rows.next()?.is_some() && start.elapsed().as_millis() < 5 {}
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
 /// Run a fresh pass on an explicit maintenance connection; commit each
 /// batch independently. No unsent metrics are removed without the explicit
-/// signed-out session discard option.
+/// signed-out event discard option.
 pub(crate) fn prune_metrics_now(
     conn: &mut Connection,
     policy: &Retention,
@@ -1509,10 +1505,10 @@ pub(crate) fn prune_metrics_now(
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Pending {
-    /// Use the existing annual expiry unless the user explicitly opts in.
+    /// Resolve the configured policy for the background service.
     Automatic,
     Protect,
-    DiscardSessions,
+    DiscardEvents,
 }
 
 #[derive(PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1524,7 +1520,7 @@ pub(crate) struct Retention {
 
 #[derive(serde::Deserialize, serde::Serialize)]
 enum PrunePhase {
-    // Remember the first session worth revisiting if age expiry frees too little.
+    // Remember the first event worth revisiting if age expiry frees too little.
     Age(Option<i64>),
     Size,
 }
@@ -1539,16 +1535,16 @@ impl Retention {
         let days = file.metrics_retention_days().map_err(GitAiError::Generic)?;
         let size_mb = file.metrics_max_size_mb().map_err(GitAiError::Generic)?;
         let opt_in = file
-            .metrics_discard_unsent_sessions()
+            .metrics_discard_unsent_events()
             .map_err(GitAiError::Generic)?;
         let pending = match mode {
-            Pending::Automatic if opt_in => if Self::signed_out(&file) {
-                Pending::DiscardSessions
+            Pending::Automatic => if opt_in && Self::signed_out(&file) {
+                Pending::DiscardEvents
             } else {
                 Pending::Protect
             },
-            Pending::DiscardSessions if !Self::signed_out(&file) => return Err(GitAiError::Generic(
-                "Cannot discard unsent sessions with credentials, keyring or a private endpoint. Use compact without --discard-unsent-sessions.".into(),
+            Pending::DiscardEvents if !Self::signed_out(&file) => return Err(GitAiError::Generic(
+                "Cannot discard unsent events with credentials, keyring or a private endpoint. Use compact without --discard-unsent-events.".into(),
             )),
             mode => mode,
         };
@@ -1606,7 +1602,6 @@ impl Retention {
             ),
         };
         let age = now.saturating_sub(u64::from(self.days) * 86400);
-        let legacy_age = now.saturating_sub(MetricsDatabase::METRICS_RETENTION_SECS);
         let recent = now.saturating_sub(7 * 86400);
         let mut size_check = if let Some(mb) = self.size_mb {
             let stmt = db.prepare_cached(
@@ -1656,19 +1651,17 @@ impl Retention {
             .query_row([], |r| r.get::<_, i64>(0))
             .optional()?
             .unwrap_or(i64::MAX);
-        let discard = self.pending == Pending::DiscardSessions;
-        let annual = self.pending == Pending::Automatic;
-        let pending = discard || (annual && oldest < legacy_age as i64);
+        let discard = self.pending == Pending::DiscardEvents;
         let mut scan = db.prepare_cached(
-            "SELECT id,event_ts,event_kind,delivered_ts,processing_started_at,
-               CASE WHEN (event_ts IS NULL OR event_ts < 0)
+            "SELECT id,event_ts,delivered_ts,processing_started_at,
+               CASE WHEN (event_ts IS NULL OR event_ts <= 0)
                      AND octet_length(event_json) <= 1048576 THEN event_json END,
                CASE WHEN ?3 THEN attempts=0 AND next_retry_at=0
                     AND last_sync_at IS NULL AND last_sync_error IS NULL END
              FROM metrics WHERE id > ?1 AND id <= ?2
                AND (NOT ?4 OR octet_length(event_json) <= 1048576)
-               AND (event_ts IS NULL OR event_kind IS NULL
-                    OR (?5 AND (?6 OR delivered_ts IS NOT NULL)))
+               AND (?3 OR delivered_ts IS NOT NULL)
+               AND (event_ts IS NULL OR event_kind IS NULL OR ?5)
              ORDER BY id LIMIT 2048",
         )?;
         let mut rows = scan.query(params![
@@ -1677,7 +1670,6 @@ impl Retention {
             discard,
             automatic,
             oldest < newest as i64,
-            pending
         ])?;
         let mut ids = Vec::new();
         let start = std::time::Instant::now();
@@ -1691,18 +1683,17 @@ impl Retention {
                 break;
             };
             after = row.get(0)?;
-            let event_ts = row.get::<_, Option<i64>>(1)?.filter(|t| *t >= 0);
+            let event_ts = row.get::<_, Option<i64>>(1)?.filter(|t| *t > 0);
             if event_ts.is_some_and(|ts| ts as u64 >= newest)
-                || row.get::<_, Option<i64>>(4)?.is_some()
+                || row.get::<_, Option<i64>>(3)?.is_some()
             {
                 continue;
             }
-            let delivered = row.get::<_, Option<i64>>(3)?;
-            let session = row.get::<_, Option<i64>>(2)? == Some(MetricEventId::SessionEvent as i64);
+            let delivered = row.get::<_, Option<i64>>(2)?;
             let ts = if let Some(ts) = event_ts {
                 ts as u64
             } else {
-                let Some(raw) = row.get_ref(5)?.as_str_or_null().ok().flatten() else {
+                let Some(raw) = row.get_ref(4)?.as_str_or_null().ok().flatten() else {
                     continue;
                 };
                 let recovered = serde_json::from_str::<Value>(raw)
@@ -1710,14 +1701,16 @@ impl Retention {
                     .as_ref()
                     .and_then(extract_metric_event_ts_from_value)
                     .map(i64::from);
-                let Some(ts) = recovered.or(delivered).filter(|t| *t >= 0) else {
+                let Some(ts) = recovered.or(delivered).filter(|t| *t > 0) else {
                     continue;
                 };
                 ts as u64
             };
-            let eligible = delivered.is_some() || (session && discard && row.get::<_, bool>(6)?);
-            let expired = (annual && ts < legacy_age) || (eligible && ts < age);
-            let for_size = self.size_mb.is_some() && eligible && session && ts < recent;
+            if delivered.is_none() && !(discard && row.get::<_, bool>(5)?) {
+                continue;
+            }
+            let expired = ts < age;
+            let for_size = self.size_mb.is_some() && ts < recent;
             if expired || (pressure && for_size) {
                 ids.push(after);
                 if ids.len() == 128 {
@@ -1855,7 +1848,10 @@ mod tests {
         let conn = crate::sqlite::open_with_memory_limits(&db_path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
 
         (db, temp_dir)
@@ -2054,10 +2050,10 @@ mod tests {
     }
 
     #[test]
-    fn test_fallback_database_initializes_schema() {
+    fn test_new_database_initializes_schema() {
         let temp_dir = TempDir::new().unwrap();
-        let db_path = temp_dir.path().join("fallback-metrics.db");
-        let mut db = MetricsDatabase::new_fallback_at_path(&db_path).unwrap();
+        let db_path = temp_dir.path().join("metrics.db");
+        let mut db = MetricsDatabase::open(&db_path).unwrap();
 
         db.insert_events(&[event_json(days_ago(1))]).unwrap();
 
@@ -2096,7 +2092,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2135,7 +2134,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2178,7 +2180,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2247,7 +2252,10 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2830,7 +2838,10 @@ mod tests {
         drop(db);
         let conn = crate::sqlite::open_with_memory_limits(temp_dir.path().join("test-metrics.db"))
             .unwrap();
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase {
+            conn,
+            reclaiming: false,
+        };
         db.initialize_schema().unwrap();
         assert!(db.event_metadata_backfill_completed().unwrap());
 
@@ -3400,10 +3411,10 @@ mod tests {
         let now = unix_now();
         let session = MetricEventId::SessionEvent as i64;
         for (days, kind, bytes, processing) in [
-            (8, session, 800_000, None),
+            (8, MetricEventId::TokenUsage as i64, 800_000, None),
             (8, session, 500_000, None),
             (1, session, 10, None),
-            (30, session + 1, 10, None),
+            (30, MetricEventId::Checkpoint as i64, 10, None),
             (30, session, 10, Some(now)),
         ] {
             db.conn
@@ -3419,7 +3430,7 @@ mod tests {
                 days: 365,
                 size_mb: Some(1),
                 pending: if discard_unsent {
-                    Pending::DiscardSessions
+                    Pending::DiscardEvents
                 } else {
                     Pending::Protect
                 },
@@ -3449,49 +3460,144 @@ mod tests {
             )
             .unwrap();
         run(true);
-        assert_eq!(db.count().unwrap(), 3);
+        assert_eq!(db.count().unwrap(), 2);
+        assert_eq!(remaining_ids(&db), "3,5");
     }
 
-    #[test]
-    fn shortened_age_keeps_attempted_uploads_and_non_session_pending() {
-        let (db, _temp_dir) = create_test_db();
-        let now = unix_now();
-        let session = MetricEventId::SessionEvent as i64;
-        for (kind, delivered, attempts) in [
-            (session, None, 0),
-            (session, None, 1),
-            (session + 1, None, 0),
-            (session + 1, Some(now), 1),
-        ] {
-            db.conn
-                .execute(
-                    "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts,attempts)
-                 VALUES ('{}',?1,?2,?3,?4)",
-                    params![now - 3 * 86400, kind, delivered, attempts],
-                )
-                .unwrap();
-        }
-        let policy = Retention {
-            days: 2,
-            size_mb: None,
-            pending: Pending::DiscardSessions,
-        };
-        let mut cursor = None;
-        loop {
-            (cursor, _) = policy.step(&db.conn, cursor, now, false).unwrap();
-            if cursor.is_none() {
-                break;
-            }
-        }
-        let ids: String = db
-            .conn
+    fn remaining_ids(db: &MetricsDatabase) -> String {
+        db.conn
             .query_row(
                 "SELECT group_concat(id) FROM (SELECT id FROM metrics ORDER BY id)",
                 [],
                 |r| r.get(0),
             )
+            .unwrap()
+    }
+
+    #[test]
+    fn retention_applies_to_all_event_kinds_but_preserves_retry_and_unknown_age() {
+        for by_size in [false, true] {
+            let (db, _dir) = create_test_db();
+            // Protected history alone exceeds the size target. Legacy rows
+            // may lack a cached kind or timestamp; new kinds are open-ended.
+            db.conn
+                .execute_batch(
+                    "INSERT INTO metrics(event_json, event_ts, event_kind, attempts) VALUES
+                   (zeroblob(1600000),unixepoch(),4,0), ('{}',1,1,2),
+                   ('unknown',NULL,9,0);
+                 INSERT INTO metrics(event_json, event_ts, last_sync_at) VALUES ('{}',1,42);
+                 INSERT INTO metrics(event_json, event_ts, last_sync_error) VALUES ('{}',1,'err');
+                 INSERT INTO metrics(event_json, event_ts, next_retry_at) VALUES ('{}',1,42);
+                 INSERT INTO metrics(event_json, event_ts, processing_started_at)
+                   VALUES ('{}',1,42);
+                 INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+                   VALUES ('{}',unixepoch()-10*86400,9,unixepoch());
+                 INSERT INTO metrics(event_json) VALUES (json_object('t',unixepoch()-10*86400));
+                 INSERT INTO metrics(event_json,event_ts) VALUES ('{}',unixepoch()-10*86400);
+                 WITH RECURSIVE kinds(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM kinds WHERE i<9)
+                 INSERT INTO metrics(event_json,event_ts,event_kind)
+                   SELECT '{}',unixepoch()-10*86400,i FROM kinds UNION ALL
+                   SELECT '{}',unixepoch()-10*86400,65535;",
+                )
+                .unwrap();
+            for pending in [Pending::Protect, Pending::DiscardEvents] {
+                let policy = Retention {
+                    days: if by_size { 365 } else { 7 },
+                    size_mb: by_size.then_some(1),
+                    pending,
+                };
+                let mut cursor = None;
+                loop {
+                    (cursor, _) = policy.step(&db.conn, cursor, unix_now(), false).unwrap();
+                    if cursor.is_none() {
+                        break;
+                    }
+                }
+                if pending == Pending::Protect {
+                    // Only delivered token usage was eligible.
+                    assert_eq!(
+                        remaining_ids(&db),
+                        "1,2,3,4,5,6,7,9,10,11,12,13,14,15,16,17,18,19,20"
+                    );
+                } else {
+                    assert_eq!(remaining_ids(&db), "1,2,3,4,5,6,7");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_reclaim_defers_to_a_pinned_snapshot_without_growing_wal() {
+        let (mut db, dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+                VALUES (zeroblob(900000),1,4,2), (zeroblob(900000),1,9,2),
+                       ('pending',1,5,NULL);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+            )
             .unwrap();
-        assert_eq!(ids, "2,3");
+        let path = dir.path().join("metrics.db");
+        let wal = dir.path().join("metrics.db-wal");
+        let before = std::fs::metadata(&path).unwrap().len();
+        let reader = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM schema_metadata")
+            .unwrap();
+        for _ in 0..10 {
+            assert!(db.maintain().unwrap());
+            if db.reclaiming {
+                break;
+            }
+        }
+        assert!(db.reclaiming);
+        let pinned = std::fs::metadata(&wal).unwrap().len();
+        for _ in 0..3 {
+            assert!(db.maintain().unwrap());
+        }
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), pinned);
+        assert_eq!(
+            reader
+                .query_row("SELECT count(*) FROM metrics", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            3
+        );
+        reader.execute_batch("ROLLBACK").unwrap();
+        for _ in 0..1024 {
+            if !db.maintain().unwrap() {
+                break;
+            }
+        }
+        assert!(!db.reclaiming);
+        assert_eq!(remaining_ids(&db), "3");
+        let total = std::fs::metadata(&path).unwrap().len()
+            + std::fs::metadata(&wal).map_or(0, |f| f.len());
+        assert!(total < before / 2);
+    }
+
+    #[test]
+    fn sqlite_full_rolls_back_the_whole_batch_and_retries_after_recovery() {
+        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+                VALUES ('first',1,1,2), ('second',1,9,2), ('pending',1,4,NULL);
+             CREATE TRIGGER need_space AFTER DELETE ON metrics WHEN old.id=2 BEGIN
+                INSERT INTO agent_usage_throttle VALUES (zeroblob(2000000),1);
+             END;
+             PRAGMA max_page_count=1;",
+            )
+            .unwrap();
+        let policy = Retention::load(Pending::Protect).unwrap();
+        let error = prune_metrics_now(&mut db.conn, &policy).unwrap_err();
+        assert!(matches!(error, GitAiError::SqliteError(e)
+            if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull)));
+        assert_eq!(remaining_ids(&db), "1,2,3");
+        db.conn
+            .execute_batch("DROP TRIGGER need_space; PRAGMA max_page_count=65536;")
+            .unwrap();
+        assert_eq!(prune_metrics_now(&mut db.conn, &policy).unwrap(), 2);
+        assert_eq!(remaining_ids(&db), "3");
     }
 
     #[test]
@@ -3523,20 +3629,22 @@ mod tests {
     fn retention_work_is_bounded_and_resumes() {
         let (mut db, _temp_dir) = create_test_db();
         let old = seconds_ago(MetricsDatabase::METRICS_RETENTION_SECS + 1);
-        db.insert_events(&vec![event_json(old); 400]).unwrap();
-        assert_eq!(db.count().unwrap(), 400);
+        db.insert_events_with_delivered_ts(&vec![event_json(old); 400], Some(unix_now()))
+            .unwrap();
+        assert_eq!(db.status().unwrap().total, 400);
         assert!(db.prune_old_metrics_if_due().unwrap());
-        let remaining = db.count().unwrap();
+        let remaining = db.status().unwrap().total;
         assert!((1..400).contains(&remaining), "remaining: {remaining}");
         // This new arrival is beyond the fixed high-water mark.
-        db.insert_events(&[event_json(old)]).unwrap();
+        db.insert_events_with_delivered_ts(&[event_json(old)], Some(unix_now()))
+            .unwrap();
         for _ in 0..400 {
-            if db.count().unwrap() == 1 {
+            if db.status().unwrap().total == 1 {
                 break;
             }
             db.prune_old_metrics_if_due().unwrap();
         }
-        assert_eq!(db.count().unwrap(), 1);
+        assert_eq!(db.status().unwrap().total, 1);
     }
 
     #[test]
@@ -3571,7 +3679,7 @@ mod tests {
         let recent_json_ts = days_ago(1);
         db.conn
             .execute(
-                "INSERT INTO metrics (event_json, event_ts, event_kind) VALUES (?1, ?2, ?3)",
+                "INSERT INTO metrics (event_json, event_ts, event_kind, delivered_ts) VALUES (?1, ?2, ?3, unixepoch())",
                 params![event_json(recent_json_ts), old_event_ts as i64, 1],
             )
             .unwrap();
@@ -3586,52 +3694,13 @@ mod tests {
     }
 
     #[test]
-    fn test_prunes_old_pending_metric_rows() {
+    fn annual_expiry_preserves_pending_events_including_legacy_rows() {
         let (mut db, _temp_dir) = create_test_db();
-
-        let old_event_ts = seconds_ago(MetricsDatabase::METRICS_RETENTION_SECS + 1);
-        let recent_event_ts = days_ago(1);
-        let pending = vec![event_json(old_event_ts), event_json(recent_event_ts)];
-
-        db.insert_events(&pending).unwrap();
+        let old = seconds_ago(MetricsDatabase::METRICS_RETENTION_SECS + 1);
+        db.insert_events(&[event_json(old), format!(r#"{{"t":{old}}}"#)])
+            .unwrap();
         db.prune_old_metrics_if_due().unwrap();
-
-        let total: i64 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM metrics", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(total, 1);
-        assert_eq!(db.count().unwrap(), 1);
-
-        let batch = pending_event_jsons(&db);
-        assert_eq!(batch.len(), 1);
-        assert!(batch[0].contains(&format!("\"t\":{recent_event_ts}")));
-    }
-
-    #[test]
-    fn test_prunes_pending_rows_with_timestamp_even_when_kind_is_missing() {
-        let (mut db, _temp_dir) = create_test_db();
-
-        let old_event_ts = seconds_ago(MetricsDatabase::METRICS_RETENTION_SECS + 1);
-        let recent_event_ts = days_ago(1);
-        let pending = vec![
-            format!(r#"{{"t":{old_event_ts},"v":{{}},"a":{{}}}}"#),
-            format!(r#"{{"t":{recent_event_ts},"v":{{}},"a":{{}}}}"#),
-        ];
-
-        db.insert_events(&pending).unwrap();
-        db.prune_old_metrics_if_due().unwrap();
-
-        let total: i64 = db
-            .conn
-            .query_row("SELECT COUNT(*) FROM metrics", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(total, 1);
-        let remaining: String = db
-            .conn
-            .query_row("SELECT event_json FROM metrics", [], |row| row.get(0))
-            .unwrap();
-        assert!(remaining.contains(&format!("\"t\":{recent_event_ts}")));
+        assert_eq!(db.count().unwrap(), 2);
     }
 
     #[test]

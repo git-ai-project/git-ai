@@ -464,7 +464,7 @@ fn fully_populated_file_config() -> FileConfig {
         daemon_memory_limit_mb: Some(1024),
         metrics_max_size_mb: Some(128),
         metrics_retention_days: Some(30),
-        metrics_discard_unsent_sessions: Some(true.into()),
+        metrics_discard_unsent_events: Some(true.into()),
     }
 }
 
@@ -564,7 +564,16 @@ fn test_every_file_config_field_has_cli_unset_coverage() {
 fn metrics_storage_policy_is_opt_in_and_validated() {
     use crate::repos::test_repo::DaemonTestScope;
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
-    let opt_in = "metrics_discard_unsent_sessions";
+    // Session-only consent from a prerelease must not authorize broader deletion.
+    let path = repo.test_home_path().join(".git-ai/config.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["metrics_discard_unsent_sessions"] = true.into();
+    std::fs::write(&path, settings.to_string()).unwrap();
+    assert!(
+        repo.git_ai(&["metrics-db", "compact", "--discard-unsent-sessions"])
+            .is_err()
+    );
+    let opt_in = "metrics_discard_unsent_events";
     assert_eq!(get_json(&repo, opt_in), false);
     assert!(repo.git_ai(&["config", "set", opt_in, "yes"]).is_err());
     repo.git_ai(&["config", "set", opt_in, "true"]).unwrap();
@@ -610,7 +619,7 @@ fn invalid_metrics_config_does_not_reset_privacy_or_endpoints() {
         ("metrics_retention_days", Value::from(-1)),
         ("metrics_max_size_mb", Value::from("oops")),
         ("metrics_max_size_mb", Value::from(u64::MAX)),
-        ("metrics_discard_unsent_sessions", Value::from("true")),
+        ("metrics_discard_unsent_events", Value::from("true")),
     ] {
         let mut settings = serde_json::json!({
             "telemetry_oss": "off", "api_base_url": "https://example.invalid"

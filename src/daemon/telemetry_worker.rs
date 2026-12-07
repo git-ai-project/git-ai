@@ -645,7 +645,8 @@ async fn metrics_persist_loop(mut rx: tokio::sync::mpsc::Receiver<MetricsPersist
                             )))
                         });
                 if let Err(e) = result {
-                    tracing::warn!(%e, "telemetry: failed to persist metrics locally");
+                    METRIC_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
+                    tracing::warn!(%e, "telemetry: failed to persist metrics locally; dropping batch");
                 }
             }
             MetricsPersistRequest::Flush(ack) => {

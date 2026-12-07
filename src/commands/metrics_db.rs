@@ -2,54 +2,57 @@
 //! its schema migration and fallback database are inappropriate for reclaim.
 use crate::daemon::{DaemonConfig, DaemonLock};
 use crate::error::GitAiError;
-use crate::metrics::db::{MetricsDatabase, Pending, Retention, SCHEMA_VERSION, prune_metrics_now};
+use crate::metrics::db::{
+    MetricsDatabase, Pending, Retention, SCHEMA_VERSION, free_pages, incremental, prune_metrics_now,
+};
 use crate::sqlite::open_for_maintenance;
 use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
-const HELP: &str = "Usage: git-ai metrics-db [status | compact [--discard-unsent-sessions]]
+const HELP: &str = "Usage: git-ai metrics-db [status | compact [--discard-unsent-events]]
 
-status (default): show the active policy, database, WAL, SHM and reusable space.
-compact: apply retention, then VACUUM and truncate the WAL to reclaim disk space.
-Policy deletions are permanent, even if compaction is interrupted or fails.
-Back up first. VACUUM may need up to twice the database size in free disk space.
+status (default): show policy, database, WAL, SHM and reusable space.
+After writes, the service prunes daily and returns free pages to disk in
+small idle batches. Readers can delay reclamation. Older databases reuse
+free pages but need one offline compact to enable automatic disk reclaim.
 
-Run only while your repositories are idle. Tracking is unavailable while stopped:
+  git-ai config set metrics_retention_days 30
+  git-ai config set metrics_max_size_mb 1024
+GIT_AI_METRICS_RETENTION_DAYS and GIT_AI_METRICS_MAX_SIZE_MB override config.
+Age (1-365 days; default 365) expires uploaded events of any kind first.
+Size (MiB, off by default) then removes eligible events older than 7 days
+in insertion order. This soft target counts live pages, not the WAL.
+Recent or protected rows and bookkeeping may exceed it. Events larger
+than 1 MiB need offline cleanup and a cached timestamp.
+
+Unsynced events never expire by default. To apply these limits to them
+in the background while signed out (off by default):
+  git-ai config set metrics_discard_unsent_events true
+Discard skips retries, active uploads, unknown ages, accounts, keyring and
+private endpoints. Reingesting manually clears retry state. Deleted events
+are unavailable for future uploads, local usage and attribution recovery.
+Committed Git notes and bookkeeping tables are unaffected.
+
+compact: apply retention and rebuild, packing partially empty pages too.
+Always keeps unsynced events unless you pass --discard-unsent-events each
+time. Back up first; run only while repositories are idle. Tracking pauses:
   git-ai bg shutdown
   git-ai metrics-db compact
   git-ai bg start
 
-Optional policy settings:
-  git-ai config set metrics_retention_days 30
-  git-ai config set metrics_max_size_mb 1024
-GIT_AI_METRICS_RETENTION_DAYS and GIT_AI_METRICS_MAX_SIZE_MB override config.
-Age (1-365 days) prunes delivered history first. Size (MiB) targets live pages
-and can remove session events older than 7 days in insertion order.
-Protected history can exceed the target. After metrics writes, the service
-checks retention daily in small batches. By default, pending events keep
-their existing 365-day expiry. In-progress uploads are always skipped.
-Events larger than 1 MiB require offline cleanup and a cached timestamp.
-
-Signed out and keeping only local history? To apply the configured limits
-to unsent session events in the background (off by default):
-  git-ai config set metrics_discard_unsent_sessions true
-Background deletion makes space reusable but does not shrink the file.
-To also delete unsent sessions during compact, pass --discard-unsent-sessions
-each time. Without this flag compact always preserves unsent events.
-
-Discarded sessions are lost from local history and future uploads. Both
-discard options protect other pending events, retries, accounts, keyring
-and private endpoints. Reingesting manually clears retry state. Do not
-change credentials or policy while compacting.";
+Do not change credentials or policy during compaction. Policy deletions are
+permanent even if compaction fails. A full disk can prevent cleanup and
+lose new events. Free space first and retry. VACUUM may need up to twice
+the database size in free space.";
 
 pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     let (compact, discard_unsent) = match args {
         [] => (false, false),
         [cmd] if cmd == "status" => (false, false),
         [cmd] if cmd == "compact" => (true, false),
-        [cmd, flag] if cmd == "compact" && flag == "--discard-unsent-sessions" => (true, true),
+        [cmd, flag] if cmd == "compact" && flag == "--discard-unsent-events" => (true, true),
         [cmd] if matches!(cmd.as_str(), "help" | "-h" | "--help") => {
             println!("{HELP}");
             return Ok(());
@@ -59,7 +62,7 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     let mode = if !compact {
         Pending::Automatic
     } else if discard_unsent {
-        Pending::DiscardSessions
+        Pending::DiscardEvents
     } else {
         Pending::Protect
     };
@@ -70,13 +73,13 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     println!("Retention: {} days; size target: {size}", policy.days);
     if !compact {
         println!(
-            "Background discard of unsent sessions: {}",
-            policy.pending == Pending::DiscardSessions
+            "Background discard of unsent events: {}",
+            policy.pending == Pending::DiscardEvents
         );
     }
-    if policy.pending == Pending::DiscardSessions {
+    if policy.pending == Pending::DiscardEvents {
         println!(
-            "Unsent sessions without retry state can be permanently lost, even for future uploads."
+            "Unsent events without retry state can be permanently lost, even for future uploads."
         );
     } else {
         println!("Compaction will preserve undelivered metrics.");
@@ -126,9 +129,10 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     truncate_wal(&conn)?;
     // Earlier pruning may leave partly empty pages but no freelist entries.
     eprintln!("Rebuilding the database...");
-    conn.execute_batch("VACUUM").inspect_err(|_| {
-        eprintln!("VACUUM failed. Retention changes remain; check free disk space and retry.");
-    })?;
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; VACUUM")
+        .inspect_err(|_| {
+            eprintln!("VACUUM failed. Retention changes remain; check free disk space and retry.");
+        })?;
     truncate_wal(&conn)?;
     report(&path, &conn)?;
     if let Some(mb) = policy.size_mb
@@ -152,12 +156,17 @@ fn truncate_wal(conn: &Connection) -> Result<(), GitAiError> {
 }
 
 fn free_bytes(conn: &Connection) -> rusqlite::Result<u64> {
-    let pages: u64 = conn.pragma_query_value(None, "freelist_count", |r| r.get(0))?;
+    let pages = free_pages(conn)?;
     let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
     Ok(pages * page_size)
 }
 
 fn report(path: &Path, conn: &Connection) -> Result<(), GitAiError> {
+    if incremental(conn)? {
+        println!("Automatic disk reclaim: enabled");
+    } else {
+        println!("Automatic disk reclaim: run git-ai metrics-db compact once to enable.");
+    }
     let sidecar_bytes = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);

@@ -49,6 +49,12 @@ fn metrics_db_offline_compact_reclaims_legacy_pages_preserving_pending_uploads()
     let wal = fs::metadata(dir.path().join("metrics.db-wal")).map_or(0, |f| f.len());
     assert!(fs::metadata(&path).unwrap().len() + wal < before / 2);
     let db = open_with_memory_limits(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2,
+        "one offline rebuild enables automatic reclaim for legacy databases"
+    );
     let preserved: i64 = db.query_row(
         "SELECT count(*) FROM metrics WHERE id=2 AND delivered_ts IS NULL AND attempts=2 AND event_json='\"pending\"'",
         [], |row| row.get(0),
@@ -70,7 +76,7 @@ fn metrics_db_offline_compact_reclaims_legacy_pages_preserving_pending_uploads()
 }
 
 #[test]
-fn metrics_db_expires_history_before_discarding_sessions_for_space() {
+fn metrics_db_expires_history_before_discarding_events_for_space() {
     use crate::repos::test_repo::DaemonTestScope;
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let path = repo.test_home_path().join(".git-ai/internal/metrics-db");
@@ -82,7 +88,7 @@ fn metrics_db_expires_history_before_discarding_sessions_for_space() {
             (zeroblob(600000), 5, unixepoch() - 8 * 86400, 0),
             (zeroblob(600000), 5, unixepoch() - 31 * 86400, 0),
             ('retry', 5, 1, 1),
-            ('other', 1, 1, 0);
+            ('commit', 1, 1, 0);
          INSERT INTO metrics(event_json, event_kind, event_ts, next_retry_at)
             VALUES ('scheduled', 5, 1, unixepoch() + 60);",
     )
@@ -95,7 +101,7 @@ fn metrics_db_expires_history_before_discarding_sessions_for_space() {
     let compact = |api_key, discard| {
         let mut args = vec!["metrics-db", "compact"];
         if discard {
-            args.push("--discard-unsent-sessions");
+            args.push("--discard-unsent-events");
         }
         repo.git_ai_with_env(
             &args,
@@ -113,7 +119,7 @@ fn metrics_db_expires_history_before_discarding_sessions_for_space() {
     assert!(compact("", true).is_err());
     fs::remove_file(credentials).unwrap();
     let signed_out = compact("", true).unwrap();
-    assert!(signed_out.contains("Removed 1 rows"), "{signed_out}");
+    assert!(signed_out.contains("Removed 2 rows"), "{signed_out}");
     let ids: String = open_with_memory_limits(&path)
         .unwrap()
         .query_row(
@@ -122,7 +128,7 @@ fn metrics_db_expires_history_before_discarding_sessions_for_space() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(ids, "1,3,4,5");
+    assert_eq!(ids, "1,3,5");
 }
 
 #[test]
@@ -149,6 +155,32 @@ fn metrics_db_does_not_treat_a_broken_config_link_as_signed_out() {
         )
         .unwrap_err();
     assert!(error.contains("Cannot read metrics policy"));
+}
+
+#[test]
+fn metrics_db_retries_the_real_file_after_unavailable_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    // Simulate a failed SQLite open, then make the storage available again.
+    fs::create_dir(&path).unwrap();
+    let repo =
+        TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap())]);
+    fs::write(repo.path().join("f"), "one").unwrap();
+    repo.stage_all_and_commit("While storage is unavailable")
+        .unwrap();
+    repo.sync_daemon();
+    fs::remove_dir(&path).unwrap();
+    fs::write(repo.path().join("f"), "two").unwrap();
+    repo.stage_all_and_commit("After recovery").unwrap();
+    repo.sync_daemon();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "daemon abandoned the real database"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -208,26 +240,38 @@ fn metrics_db_finishes_cleanup_without_more_writes() {
 }
 
 #[test]
-fn metrics_db_opted_in_signed_out_users_reuse_space_while_tracking() {
+fn metrics_db_opted_in_signed_out_users_reclaim_disk_while_tracking() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("metrics.db");
     drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
     let db = open_with_memory_limits(&path).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
     db.execute_batch(
         "INSERT INTO metrics(event_json,event_kind,event_ts,attempts) VALUES
-           (zeroblob(700000),5,unixepoch()-10*86400,0),
-           (zeroblob(700000),5,unixepoch()-31*86400,0),
+           (zeroblob(700000),9,unixepoch()-10*86400,0),
+           (zeroblob(700000),4,unixepoch()-31*86400,0),
            (zeroblob(700000),5,unixepoch()-20*86400,0),
-           ('{}',5,1,2);",
+           ('{}',1,1,2);
+         INSERT INTO agent_usage_throttle VALUES ('example', 1);
+         PRAGMA wal_checkpoint(TRUNCATE);",
     )
     .unwrap();
+    let disk = || {
+        fs::metadata(&path).unwrap().len()
+            + fs::metadata(dir.path().join("metrics.db-wal")).map_or(0, |f| f.len())
+    };
+    let before = disk();
     let repo = TestRepo::new_with_daemon_env(&[
         ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
         ("GIT_AI_API_BASE_URL", git_ai::config::DEFAULT_API_BASE_URL),
         ("GIT_AI_METRICS_RETENTION_DAYS", "30"),
         ("GIT_AI_METRICS_MAX_SIZE_MB", "1"),
     ]);
-    repo.git_ai(&["config", "set", "metrics_discard_unsent_sessions", "true"])
+    repo.git_ai(&["config", "set", "metrics_discard_unsent_events", "true"])
         .unwrap();
     fs::write(repo.path().join("f"), "one\n").unwrap();
     repo.stage_all_and_commit("Record a metric").unwrap();
@@ -242,19 +286,20 @@ fn metrics_db_opted_in_signed_out_users_reuse_space_while_tracking() {
                 |r| r.get(0),
             )
             .unwrap();
-        if ids == "3,4" {
+        if ids == "3,4" && disk() < before / 2 {
             break;
         }
         assert!(Instant::now() < deadline, "cleanup stalled: {ids}");
         std::thread::sleep(Duration::from_millis(200));
     }
-    let pages = || {
-        db.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
-            .unwrap()
-    };
-    let before = pages();
-    db.execute_batch("INSERT INTO metrics(event_json,event_kind,event_ts) VALUES (zeroblob(700000),5,unixepoch())").unwrap();
-    assert_eq!(pages(), before);
+    let last: i64 = db
+        .query_row(
+            "SELECT last_sent_ts FROM agent_usage_throttle WHERE prompt_id='example'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last, 1);
     repo.sync_daemon();
 }
 

@@ -197,9 +197,18 @@ Git AI analyzes the final state of the code after the operation completes and co
 Yes. Git AI is free and open source, works locally, and requires no login or team setup.
 
 #### How can I shrink my local metrics database?
-Run `git-ai metrics-db status`. To keep a shorter history of uploaded events, set `git-ai config set metrics_retention_days 7` or `GIT_AI_METRICS_RETENTION_DAYS=7`. Optionally set `git-ai config set metrics_max_size_mb 1024` for a **soft** 1 GiB target. Background cleanup makes space reusable, not necessarily smaller on disk.
+Run `git-ai metrics-db status` to check your policy and disk use. By default, uploaded events expire after 365 days, and **unsynced events are kept regardless of age**. To keep a week of uploaded history with a **soft** 1 GiB target:
 
-To return space to the filesystem, back up first and run these commands while your repositories are idle. Tracking is paused until you restart the service.
+```sh
+git-ai config set metrics_retention_days 7
+git-ai config set metrics_max_size_mb 1024
+```
+
+Both limits apply to every metric event type, including sessions, commits, checkpoints and token usage. Deletion can reduce local usage history and attribution recovery, but does not change committed Git notes. Protected events can exceed the target.
+
+Without an account, most events may never be uploaded. To apply the limits to unsynced events while signed out, opt in with `git-ai config set metrics_discard_unsent_events true`. **Deleted events are gone from local history and future uploads.**
+
+New databases return free pages to disk automatically in small background steps. If status says your database needs a one-time rebuild, back up first and run these commands when repositories are idle. Tracking is paused until restart.
 
 ```sh
 git-ai bg shutdown
@@ -207,7 +216,7 @@ git-ai metrics-db compact
 git-ai bg start
 ```
 
-If you use Git AI without an account, most events may never have been uploaded. For ongoing cleanup of unsent session events, opt in with `git-ai config set metrics_discard_unsent_sessions true`. To discard them during offline compaction, you must separately replace the middle command with `git-ai metrics-db compact --discard-unsent-sessions`. **Those events will be gone from local history and future uploads.** See `git-ai metrics-db --help` for protected records, disk requirements and the existing one-year expiry.
+Offline compaction always keeps unsynced events unless you pass `--discard-unsent-events` that time. A full disk can prevent cleanup and lose new events. Free space first; a rebuild may need twice the database size in free space. See `git-ai metrics-db --help` for timing, environment overrides and safeguards.
 
 #### Is there a performance impact?
 No. Git AI does not use Git hooks and it does not wrap Git, so you won't see any overhead on your Git commands.

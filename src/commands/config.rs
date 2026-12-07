@@ -128,7 +128,7 @@ fn print_config_help() {
     println!("  metrics_retention_days      Metric history window (1-365 days; default 365)");
     println!("  metrics_max_size_mb         Soft live metrics target in MiB (default off)");
     println!(
-        "  metrics_discard_unsent_sessions   Purge local sessions while signed out (default false)"
+        "  metrics_discard_unsent_events   Discard unsent metrics while signed out (default false)"
     );
     println!("    See git-ai metrics-db --help for offline space recovery and unsent events.");
     println!("  daemon_memory_limit_mb               Daemon peak-RSS limit in MiB");
@@ -321,8 +321,8 @@ fn show_all_config() -> Result<(), String> {
     );
 
     effective_config.insert(
-        "metrics_discard_unsent_sessions".to_string(),
-        file_config.metrics_discard_unsent_sessions()?.into(),
+        "metrics_discard_unsent_events".to_string(),
+        file_config.metrics_discard_unsent_events()?.into(),
     );
     effective_config.insert(
         "metrics_max_size_mb".to_string(),
@@ -519,9 +519,7 @@ fn get_config_value(key: &str) -> Result<(), String> {
                     .unwrap_or_default(),
             )
             .unwrap(),
-            "metrics_discard_unsent_sessions" => {
-                file_config.metrics_discard_unsent_sessions()?.into()
-            }
+            "metrics_discard_unsent_events" => file_config.metrics_discard_unsent_events()?.into(),
             "metrics_max_size_mb" => file_config.metrics_max_size_mb()?.into(),
             "metrics_retention_days" => file_config.metrics_retention_days()?.into(),
             "telemetry_oss_disabled" => Value::Bool(runtime_config.is_telemetry_oss_disabled()),
@@ -757,16 +755,16 @@ fn set_config_value(key: &str, value: &str, add_mode: bool) -> Result<(), String
                 crate::config::save_file_config(&file_config)?;
                 log_array_changes(&added, add_mode);
             }
-            "metrics_discard_unsent_sessions" => {
+            "metrics_discard_unsent_events" => {
                 let enabled = value
                     .parse::<bool>()
                     .map_err(|_| format!("{key} must be true or false"))?;
-                file_config.metrics_discard_unsent_sessions = Some(enabled.into());
+                file_config.metrics_discard_unsent_events = Some(enabled.into());
                 crate::config::save_file_config(&file_config)?;
                 println!("[{key}]: {enabled}");
                 if enabled {
                     println!(
-                        "While signed out, older unsent sessions can be permanently lost, even for future uploads."
+                        "While signed out, older unsent events can be permanently lost, even for future uploads."
                     );
                 }
             }
@@ -1210,13 +1208,11 @@ fn unset_config_value(key: &str) -> Result<(), String> {
                     log_array_removals(&items);
                 }
             }
-            "metrics_max_size_mb"
-            | "metrics_retention_days"
-            | "metrics_discard_unsent_sessions" => {
+            "metrics_max_size_mb" | "metrics_retention_days" | "metrics_discard_unsent_events" => {
                 match key {
                     "metrics_retention_days" => file_config.metrics_retention_days = None,
                     "metrics_max_size_mb" => file_config.metrics_max_size_mb = None,
-                    _ => file_config.metrics_discard_unsent_sessions = None,
+                    _ => file_config.metrics_discard_unsent_events = None,
                 }
                 crate::config::save_file_config(&file_config)?;
                 println!("Reset {key}");
