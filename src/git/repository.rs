@@ -559,26 +559,26 @@ impl<'a> Commit<'a> {
 
     // Return an iterator over the parents of this commit.
     pub fn parents(&self) -> Parents<'a> {
-        // Use `git show -s --format=%P <oid>` to get whitespace-separated parent OIDs
-        let mut args = self.repo.global_args_for_exec();
-        args.push("show".to_string());
-        args.push("-s".to_string());
-        args.push("--format=%P".to_string());
-        args.push(self.oid.clone());
-
-        let parent_oids: Vec<String> = match exec_git(&args) {
-            Ok(output) => {
-                let stdout = String::from_utf8(output.stdout).unwrap_or_default();
-                stdout.split_whitespace().map(|s| s.to_string()).collect()
-            }
-            Err(_) => Vec::new(),
-        };
-
-        Parents {
+        let mut parents = Parents {
             repo: self.repo,
-            parent_oids,
+            parent_oids: Vec::new(),
             index: 0,
+        };
+        // Git 2.22 predates --end-of-options.
+        if self.oid.starts_with('-') {
+            return parents;
         }
+        // Unlike show -s, rev-list need not compute a tree diff.
+        let mut args = self.repo.global_args_for_exec();
+        args.extend(["rev-list", "--parents", "-1", &self.oid, "--"].map(String::from));
+        if let Ok(output) = exec_git(&args) {
+            parents.parent_oids = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .skip(1) // the commit itself
+                .map(str::to_owned)
+                .collect();
+        }
+        parents
     }
 
     // Get the number of parents of this commit.
@@ -2695,7 +2695,7 @@ fn spawn_probe_log(effective_args: &[String]) {
     };
     let sub = effective_args
         .iter()
-        .find(|a| !a.starts_with('-') && !a.contains('=') && !a.contains('/') && !a.contains('\\'))
+        .find(|a| !a.is_empty() && !a.starts_with('-') && !a.contains(['=', '/', '\\']))
         .cloned()
         .unwrap_or_default();
     if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -2859,7 +2859,7 @@ pub fn exec_git_stdin(args: &[String], stdin_data: &[u8]) -> Result<Output, GitA
 /// prevents it from consuming more stdin, which would block our write_all.
 type StdinWriterHandle = std::thread::JoinHandle<std::io::Result<()>>;
 
-fn spawn_git_piped(effective_args: &[String]) -> Result<Child, GitAiError> {
+fn spawn_git_piped(effective_args: &[String], envs: &[(&str, &str)]) -> Result<Child, GitAiError> {
     spawn_probe_log(effective_args);
     let mut cmd = Command::new(config::Config::get().git_cmd());
     cmd.args(effective_args)
@@ -2867,6 +2867,7 @@ fn spawn_git_piped(effective_args: &[String]) -> Result<Child, GitAiError> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     apply_internal_git_machine_env(&mut cmd);
+    cmd.envs(envs.iter().copied());
 
     #[cfg(windows)]
     {
@@ -2881,8 +2882,9 @@ fn spawn_git_piped(effective_args: &[String]) -> Result<Child, GitAiError> {
 fn spawn_git_stdin_piped(
     effective_args: &[String],
     stdin_data: &[u8],
+    envs: &[(&str, &str)],
 ) -> Result<(Child, Option<StdinWriterHandle>), GitAiError> {
-    let mut child = spawn_git_piped(effective_args)?;
+    let mut child = spawn_git_piped(effective_args, envs)?;
     let stdin_handle = child.stdin.take().map(|mut stdin| {
         let data = stdin_data.to_vec();
         std::thread::spawn(move || {
@@ -2907,7 +2909,7 @@ pub(crate) fn exec_git_with_stdin_writer(
         &args_with_disabled_hooks_if_needed(args),
         InternalGitProfile::General,
     );
-    let mut child = spawn_git_piped(&effective_args)?;
+    let mut child = spawn_git_piped(&effective_args, &[])?;
     let stdin = child.stdin.take().expect("git child stdin is piped");
 
     let (output, stdin_result) = std::thread::scope(|scope| {
@@ -2954,13 +2956,32 @@ pub fn exec_git_stdin_streaming(
     stdin_data: &[u8],
     mut on_line: impl FnMut(&str),
 ) -> Result<(), GitAiError> {
+    exec_git_stdin_records(args, stdin_data, b'\n', &[], |line| {
+        on_line(&String::from_utf8_lossy(line))
+    })
+}
+
+/// Stream delimited records without the terminator. Only LF accepts CRLF.
+pub(crate) fn exec_git_stdin_records(
+    args: &[String],
+    stdin_data: &[u8],
+    delimiter: u8,
+    envs: &[(&str, &str)],
+    mut on_record: impl FnMut(&[u8]),
+) -> Result<(), GitAiError> {
     use std::io::BufRead;
 
     let effective_args = args_with_internal_git_profile(
         &args_with_disabled_hooks_if_needed(args),
         InternalGitProfile::General,
     );
-    let (mut child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data)?;
+    let (mut child, stdin_handle) = if stdin_data.is_empty() {
+        let mut child = spawn_git_piped(&effective_args, envs)?;
+        drop(child.stdin.take());
+        (child, None)
+    } else {
+        spawn_git_stdin_piped(&effective_args, stdin_data, envs)?
+    };
 
     // Drain stderr concurrently so the child can never block on a full stderr
     // pipe while we are still reading stdout.
@@ -2978,16 +2999,16 @@ pub fn exec_git_stdin_streaming(
     let mut buf: Vec<u8> = Vec::new();
     let read_result = loop {
         buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
+        match reader.read_until(delimiter, &mut buf) {
             Ok(0) => break Ok(()),
             Ok(_) => {
-                if buf.last() == Some(&b'\n') {
+                if buf.last() == Some(&delimiter) {
                     buf.pop();
-                    if buf.last() == Some(&b'\r') {
+                    if delimiter == b'\n' && buf.last() == Some(&b'\r') {
                         buf.pop();
                     }
                 }
-                on_line(&String::from_utf8_lossy(&buf));
+                on_record(&buf);
             }
             Err(e) => break Err(e),
         }
@@ -3030,7 +3051,7 @@ pub fn exec_git_stdin_with_profile(
     // TODO Make sure to handle process signals, etc.
     let effective_args =
         args_with_internal_git_profile(&args_with_disabled_hooks_if_needed(args), profile);
-    let (child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data)?;
+    let (child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data, &[])?;
 
     let output = child.wait_with_output().map_err(GitAiError::IoError)?;
 

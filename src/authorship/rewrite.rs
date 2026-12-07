@@ -396,7 +396,13 @@ pub(crate) fn handle_rewrite_event_with_metrics(
             ref source_head,
             ref squash_commit,
             ref onto,
-        } => handle_squash_merge(repo, source_head, squash_commit, onto),
+        } => handle_squash_merge(
+            repo,
+            source_head,
+            squash_commit,
+            onto,
+            MissingRenameProof::KeepIndependent,
+        ),
         RewriteEvent::NonFastForward {
             ref old_tip,
             ref new_tip,
@@ -475,32 +481,43 @@ pub(crate) fn handle_non_fast_forward_rewrite_with_operation(
     ))
 }
 
-fn handle_squash_merge(
+pub(crate) enum MissingRenameProof {
+    KeepIndependent,
+    FailForRetry,
+}
+
+pub(crate) fn handle_squash_merge(
     repo: &Repository,
     source_head: &str,
     squash_commit: &str,
     onto: &str,
+    missing: MissingRenameProof,
 ) -> Result<RewriteOutcome, GitAiError> {
-    use crate::authorship::hunk_shift::apply_hunk_shifts_to_file_attestation;
-
-    let target_notes = notes_api::read_notes_batch(repo, &[squash_commit.to_string()])?;
-    let existing_target_log = target_notes
-        .get(squash_commit)
-        .and_then(|raw| AuthorshipLog::deserialize_from_string(raw).ok())
-        .filter(|log| !log.attestations.is_empty());
-
-    let base = find_merge_base(repo, source_head, onto).unwrap_or_else(|| onto.to_string());
-    let source_commits = list_commits_in_range(repo, &base, source_head);
-    let sources = if source_commits.is_empty() {
-        vec![source_head.to_string()]
-    } else {
-        source_commits
-    };
+    // Git 2.22 has no --end-of-options. Reject options before passing any
+    // revisions to Git, including the parent diff below.
+    if [source_head, squash_commit, onto]
+        .iter()
+        .any(|rev| rev.starts_with('-'))
+    {
+        return Err(GitAiError::Generic("Invalid squash revision".into()));
+    }
+    // Exclude all history already reachable from the destination, even with
+    // multiple merge bases, without a separate merge-base process.
+    let mut sources = list_commits_in_range(repo, onto, source_head);
+    if sources.is_empty() {
+        sources.push(source_head.to_owned());
+    }
 
     crate::git::sync_authorship::fetch_missing_notes_for_commits_best_effort(repo, &sources);
 
-    // Batch-read all source notes in O(1) git calls
+    // Read the destination alongside the sources without replaying it as an input.
+    sources.push(squash_commit.to_owned());
     let source_notes_map = notes_api::read_notes_batch(repo, &sources)?;
+    sources.pop();
+    let existing_target_log = source_notes_map
+        .get(squash_commit)
+        .and_then(|raw| AuthorshipLog::deserialize_from_string(raw).ok())
+        .filter(|log| !log.attestations.is_empty());
 
     // Collect which source commits have parseable notes and need intermediate diffs
     struct SourceNote {
@@ -530,6 +547,7 @@ fn handle_squash_merge(
         source_notes.push(SourceNote { log, diff_idx });
     }
 
+    drop(source_notes_map);
     if source_notes.is_empty() {
         if let Some(existing_log) = existing_target_log.as_ref()
             && !repo.storage.has_working_log(onto)
@@ -547,33 +565,21 @@ fn handle_squash_merge(
     diff_pairs.push((source_head.to_string(), squash_commit.to_string()));
 
     // Single batched diff-tree call for ALL intermediate shifts + final shift
-    let diff_results = compute_diff_trees_batch(repo, &diff_pairs)?;
+    let mut diff_results = compute_diff_trees_batch(repo, &diff_pairs)?;
+    drop(diff_pairs);
+    for diff in &mut diff_results {
+        prepare_squash_renames(diff);
+    }
+    let mut remapped = HashSet::new();
 
-    // Phase 1: Shift intermediate notes to source_head's coordinate space and merge
+    // Shift intermediate notes to source_head's coordinate space and merge.
+    let final_diff = &diff_results[final_diff_idx];
+    let edits = (!final_diff.hunks_by_file.is_empty()).then_some(final_diff);
     let mut merged_log: Option<AuthorshipLog> = None;
-
     for note in source_notes {
         let mut log = note.log;
-
         if let Some(idx) = note.diff_idx {
-            let diff_to_tip = &diff_results[idx];
-            for (old_path, new_path) in &diff_to_tip.renames {
-                for attestation in &mut log.attestations {
-                    if attestation.file_path == *old_path {
-                        attestation.file_path = new_path.clone();
-                    }
-                }
-            }
-            if !diff_to_tip.hunks_by_file.is_empty() {
-                log.attestations = log
-                    .attestations
-                    .iter()
-                    .filter_map(|fa| match diff_to_tip.hunks_by_file.get(&fa.file_path) {
-                        Some(hunks) => apply_hunk_shifts_to_file_attestation(fa, hunks),
-                        None => Some(fa.clone()),
-                    })
-                    .collect();
-            }
+            shift_squash_log(&mut log, &diff_results[idx], edits, &mut remapped);
         }
 
         match merged_log.as_mut() {
@@ -586,28 +592,16 @@ fn handle_squash_merge(
         return Ok(RewriteOutcome::empty());
     };
 
-    // Phase 2: Shift merged log from source_head to squash_commit
-    let diff_result = &diff_results[final_diff_idx];
+    shift_squash_log(&mut final_log, final_diff, None, &mut remapped);
 
-    for (old_path, new_path) in &diff_result.renames {
-        for attestation in &mut final_log.attestations {
-            if attestation.file_path == *old_path {
-                attestation.file_path = new_path.clone();
-            }
-        }
+    // A deleted file can look like a rename to unrelated incoming content.
+    // Check actual remaps against the squash's real parent, after all shifts
+    // and before merging any explicit conflict-resolution authorship.
+    if !remapped.is_empty() && !final_log.attestations.is_empty() {
+        retain_squash_renames(repo, squash_commit, &mut final_log, remapped, missing)?;
     }
-
-    if !diff_result.hunks_by_file.is_empty() {
-        final_log.attestations = final_log
-            .attestations
-            .iter()
-            .filter_map(|fa| match diff_result.hunks_by_file.get(&fa.file_path) {
-                Some(hunks) => apply_hunk_shifts_to_file_attestation(fa, hunks),
-                None => Some(fa.clone()),
-            })
-            .collect();
-    }
-
+    drop(diff_results);
+    retain_squash_sessions(&mut final_log);
     final_log.metadata.base_commit_sha = squash_commit.to_string();
 
     let shifted_log = match existing_target_log {
@@ -629,6 +623,226 @@ fn handle_squash_merge(
         let note = write_authorship_log_for_metrics(repo, squash_commit, &shifted_log)?;
         Ok(squash_metric_outcome(squash_commit, &sources, onto, note))
     }
+}
+
+fn prepare_squash_renames(diff: &mut DiffTreeResult) {
+    for (from, to) in &mut diff.renames {
+        for path in [from, to] {
+            if path.starts_with('"') {
+                *path = crate::utils::unescape_git_path(path);
+            }
+        }
+    }
+    diff.renames.sort_unstable();
+}
+
+fn shift_squash_log<'a>(
+    log: &mut AuthorshipLog,
+    diff: &'a DiffTreeResult,
+    later: Option<&DiffTreeResult>,
+    remapped: &mut HashSet<&'a str>,
+) {
+    use crate::authorship::hunk_shift::{
+        apply_hunk_shifts_to_attestation_entries, has_preserved_line,
+    };
+
+    if diff.renames.is_empty() && diff.hunks_by_file.is_empty() {
+        return;
+    }
+    // Look up each original path once. A rename must not cascade through a
+    // second rename within the same tree pair.
+    log.attestations.retain_mut(|file| {
+        let mut renamed = None;
+        if let Ok(idx) = diff
+            .renames
+            .binary_search_by(|(from, _)| from.cmp(&file.file_path))
+        {
+            let to = &diff.renames[idx].1;
+            // Never let an ambiguous C escape or an unrepresentable
+            // destination inject another path into the line-based note.
+            if to == "---"
+                || to.contains(['\n', '\r', '\u{fffd}', '\\'])
+                || (!to.contains([' ', '\t'])
+                    && (to.trim_end() != to || (to.starts_with('"') && to.ends_with('"'))))
+            {
+                return false;
+            }
+            file.file_path.clone_from(to);
+            renamed = Some(to.as_str());
+        }
+        if let Some(hunks) = diff.hunks_by_file.get(&file.file_path) {
+            file.entries = apply_hunk_shifts_to_attestation_entries(&file.entries, hunks);
+        }
+        if file.entries.is_empty() {
+            return false;
+        }
+        // Another note can credit this path directly, even with the same
+        // turn ID. Before merging, check whether *this rename's* lines live
+        // through any remaining edits. Final renames are checked in turn.
+        if let Some(to) = renamed
+            && later
+                .and_then(|d| d.hunks_by_file.get(to))
+                .is_none_or(|hunks| {
+                    !remapped.contains(to) && has_preserved_line(&file.entries, hunks)
+                })
+        {
+            remapped.insert(to);
+        }
+        true
+    });
+}
+
+fn retain_squash_renames(
+    repo: &Repository,
+    squash_commit: &str,
+    log: &mut AuthorshipLog,
+    mut pending: HashSet<&str>,
+    missing: MissingRenameProof,
+) -> Result<(), GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    // A shallow boundary can hide a locally available parent. Inspect the
+    // actual commit delta, never the possibly stale event base or --root.
+    args.extend(["--shallow-file", ""].map(String::from));
+    args.push("--no-literal-pathspecs".into());
+    args.extend(
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--raw",
+            "--no-abbrev",
+            "--diff-filter=d",
+            "-r",
+            "-z",
+            squash_commit,
+            "--",
+        ]
+        .map(String::from),
+    );
+    // Small sets can use exact paths. For larger sets group by the first
+    // byte after their common directory, then trim each group to its shared
+    // prefix. Never put user-supplied wildcard syntax in a glob.
+    if pending.len() <= 8 && pending.iter().all(|p| p.len() <= 512) {
+        args.extend(pending.iter().map(|p| format!(":(top,literal){p}")));
+    } else {
+        let first = pending.iter().min().unwrap();
+        let last = pending.iter().max().unwrap();
+        let root = first
+            .rmatch_indices('/')
+            .map(|(i, _)| &first[..=i])
+            .find(|dir| {
+                dir.len() <= 240
+                    && last.starts_with(dir)
+                    && dir.is_ascii()
+                    && !dir.contains(['*', '?', '[', '\\'])
+            })
+            .unwrap_or("");
+        let mut prefixes = std::collections::BTreeMap::new();
+        for &path in &pending {
+            let Some(&initial) = path.as_bytes().get(root.len()) else {
+                continue;
+            };
+            let prefix = prefixes.entry(initial).or_insert(path);
+            let len = prefix
+                .bytes()
+                .zip(path.bytes())
+                .take(240)
+                .take_while(|&(a, b)| a == b && a.is_ascii() && !b"*?[\\".contains(&a))
+                .count();
+            *prefix = &path[..len];
+        }
+        // Bound both argv size and Git's per-path matching work. If a prefix
+        // cannot safely represent all its members, fall back to a wider scan.
+        if prefixes.len() <= 8 && prefixes.values().all(|p| !p.is_empty()) {
+            for p in prefixes.values() {
+                args.push(format!(":(top,glob){p}*"));
+                args.push(format!(":(top,glob){p}*/**"));
+            }
+        } else if prefixes.keys().all(u8::is_ascii_alphanumeric) {
+            // icase folds names to lowercase but not bracket classes.
+            let letters: String = prefixes
+                .keys()
+                .flat_map(|&c| [c as char, c.to_ascii_lowercase() as char])
+                .collect();
+            args.push(format!(":(top,glob){root}[{letters}]*"));
+            args.push(format!(":(top,glob){root}[{letters}]*/**"));
+        }
+    }
+    // With renames disabled, each raw record is a header and one exact path.
+    // A mode-only change has identical blob IDs and cannot add credited lines.
+    let mut changed = None;
+    let mut saw_output = false;
+    // Do not fetch missing objects. Deny all transports as a fallback for
+    // older Git (a colon-only allowlist stays nonempty on Windows).
+    let env = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", ":")];
+    let result = crate::git::repository::exec_git_stdin_records(&args, &[], 0, &env, |record| {
+        saw_output = true;
+        if let Some(keep) = changed.take() {
+            if keep && let Ok(path) = std::str::from_utf8(record) {
+                pending.remove(path);
+            }
+        } else {
+            let mut fields = record.split(|&b| b == b' ');
+            let regular_file = matches!(fields.nth(1), Some(b"100644" | b"100755"));
+            let old_blob = fields.next();
+            let new_blob = fields.next();
+            changed = Some(regular_file && new_blob.is_some() && old_blob != new_blob);
+        }
+    });
+    if let Err(err) = result {
+        // A missing shallow parent or promised tree proves no remaps.
+        // Never publish a partially read diff.
+        let unavailable = matches!(&err, GitAiError::GitCliError { stderr, .. }
+            if stderr.contains(" from promisor remote")
+                || stderr.contains("unable to read tree ")
+                || (stderr.contains("unable to parse commit ")
+                    && repo.common_dir().join("shallow").is_file()));
+        if saw_output || !unavailable {
+            return Err(err);
+        }
+        // An intermediate rename may have been deleted by a later shift.
+        if matches!(missing, MissingRenameProof::FailForRetry) {
+            if !log
+                .attestations
+                .iter()
+                .any(|file| pending.contains(file.file_path.as_str()))
+            {
+                return Ok(());
+            }
+            return Err(GitAiError::Generic(
+                "Cannot verify squash renames; fetch the landing parent and its trees, then retry."
+                    .into(),
+            ));
+        }
+    }
+    if pending.len() == 1 {
+        let rejected = *pending.iter().next().unwrap();
+        log.attestations.retain(|file| file.file_path != rejected);
+    } else if !pending.is_empty() {
+        log.attestations
+            .retain(|file| !pending.contains(file.file_path.as_str()));
+    }
+    Ok(())
+}
+
+fn retain_squash_sessions(log: &mut AuthorshipLog) {
+    if log.metadata.sessions.is_empty() {
+        return;
+    }
+    // Session records describe credited lines, unlike legacy prompts which
+    // can also contain non-landing usage. Check references across all files.
+    let mut sessions = HashSet::new();
+    // A single turn can touch thousands of consecutive files.
+    let mut previous = "";
+    for entry in log.attestations.iter().flat_map(|file| &file.entries) {
+        if !entry.line_ranges.is_empty() && entry.hash.starts_with("s_") && entry.hash != previous {
+            previous = &entry.hash;
+            sessions.insert(previous.split("::").next().unwrap());
+        }
+    }
+    log.metadata
+        .sessions
+        .retain(|id, _| sessions.contains(id.as_str()));
 }
 
 fn squash_metric_outcome(
@@ -1457,6 +1671,12 @@ impl DiffTreeChunkParser {
             if let Some(from_path) = self.current_rename_from.take() {
                 self.renames.push((from_path, to_path.to_string()));
             }
+        } else if self.active_hunk_new_line.is_none()
+            && let Some(path) = line.strip_prefix("+++ b/")
+            && path.contains(" b/")
+        {
+            // " b/" can also occur inside an unquoted filename.
+            self.current_file = Some(path.trim_end_matches('\t').to_owned());
         } else if line.starts_with("@@")
             && let Some(ref file) = self.current_file
             && let Some(hunk) = parse_hunk_header(line)
@@ -1508,6 +1728,13 @@ fn parse_diff_tree_output(output: &str) -> DiffTreeResult {
 }
 
 fn extract_b_path(diff_header: &str) -> Option<String> {
+    if diff_header.ends_with('"')
+        && let Some(pos) = diff_header.rfind(" \"b/")
+    {
+        let mut path = crate::utils::unescape_git_path(&diff_header[pos + 1..]);
+        path.drain(..2); // b/
+        return Some(path);
+    }
     // Format: "a/path b/path" or "a/path with spaces b/path with spaces"
     // The b/ path starts after the last occurrence of " b/"
     let marker = " b/";
@@ -1638,6 +1865,25 @@ index abc123..def456 100644
         assert_eq!(hunks[0].old_count, 2);
         assert_eq!(hunks[0].new_start, 5);
         assert_eq!(hunks[0].new_count, 3);
+    }
+
+    #[test]
+    fn test_parse_diff_tree_quoted_rename_and_hunk_use_the_same_path() {
+        let output = r#"diff --git "a/\316\261" "b/\316\262"
+rename from "\316\261"
+rename to "\316\262"
+@@ -0,0 +1 @@
++header
+diff --git a/a b/inner b/a b/inner
++++ b/a b/inner
+@@ -0,0 +1 @@
++header
+"#;
+        let mut diff = parse_diff_tree_output(output);
+        prepare_squash_renames(&mut diff);
+        assert_eq!(diff.renames, [("α".into(), "β".into())]);
+        assert_eq!(diff.hunks_by_file["β"][0].new_count, 1);
+        assert_eq!(diff.hunks_by_file["a b/inner"][0].new_count, 1);
     }
 
     #[test]
@@ -2316,6 +2562,44 @@ diff --git a/c.txt b/c.txt
             },
         );
         log
+    }
+
+    #[test]
+    fn squash_drops_only_unrepresentable_renames() {
+        for path in ["---", "\"", "\"x\"", "bad\nfake", "bad\r", "�", "\\a"] {
+            let mut log = authorship_log_for_streaming_merge_test(1);
+            let mut other = log.attestations[0].clone();
+            other.file_path = "other".into();
+            let original = log.attestations[0].file_path.clone();
+            log.attestations.push(other);
+            let diff = DiffTreeResult {
+                renames: vec![(original, path.to_owned())],
+                ..Default::default()
+            };
+            shift_squash_log(&mut log, &diff, None, &mut HashSet::new());
+            assert_eq!(log.attestations.len(), 1, "{path:?}");
+            assert_eq!(log.attestations[0].file_path, "other");
+        }
+    }
+
+    #[test]
+    fn squash_prunes_only_sessions_that_lose_their_last_path() {
+        let mut log = authorship_log_for_streaming_merge_test(1);
+        let mut entry = log.attestations[0].entries[0].clone();
+        log.attestations[0].entries[0].hash = "h_1".into();
+        entry.hash = "s_1::t_first".into();
+        log.get_or_create_file("incoming").add_entry(entry.clone());
+        entry.hash = "s_1::t_other".into();
+        log.get_or_create_file("shared").add_entry(entry);
+
+        log.attestations.retain(|file| file.file_path != "incoming");
+        retain_squash_sessions(&mut log);
+        assert!(log.metadata.sessions.contains_key("s_1"));
+        log.attestations.retain(|file| file.file_path != "shared");
+        retain_squash_sessions(&mut log);
+        assert!(log.metadata.sessions.is_empty());
+        assert_eq!(log.attestations[0].entries[0].hash, "h_1");
+        assert_eq!(log.metadata.prompts.len(), 1);
     }
 
     #[test]
