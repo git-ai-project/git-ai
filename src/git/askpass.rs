@@ -86,8 +86,7 @@ fn answer(git: OsString, prompt: OsString) -> Result<Vec<u8>, &'static str> {
                 cmd.arg("--").arg(&program);
             }
             cmd.arg(prompt).env_remove(GIT).env_remove(ORIGINAL);
-            let (status, bytes) = run(&mut cmd, deadline)?;
-            return status.success().then_some(bytes).ok_or(UNAVAILABLE);
+            return checked_answer(run(&mut cmd, deadline)?, deadline);
         }
     }
 
@@ -153,7 +152,18 @@ fn answer(git: OsString, prompt: OsString) -> Result<Vec<u8>, &'static str> {
     // Only remove the directory we created exclusively. remove_dir_all
     // does not follow symlinks. Never release an answer on cleanup failure.
     std::fs::remove_dir_all(&scratch).map_err(|_| UNAVAILABLE)?;
-    let (status, bytes) = result?;
+    checked_answer(result?, deadline)
+}
+
+fn checked_answer(
+    (status, bytes): (ExitStatus, Vec<u8>),
+    deadline: Instant,
+) -> Result<Vec<u8>, &'static str> {
+    // Cleanup must finish even on timeout, but it can consume the remaining
+    // prompt budget. Never forward a late answer to Git.
+    if Instant::now() >= deadline {
+        return Err(TIMEOUT_MARKER);
+    }
     status.success().then_some(bytes).ok_or(UNAVAILABLE)
 }
 
@@ -169,7 +179,33 @@ fn run(cmd: &mut Command, deadline: Instant) -> Result<(ExitStatus, Vec<u8>), &'
     if Instant::now() >= deadline {
         return Err(TIMEOUT_MARKER);
     }
-    let mut child = cmd.spawn().map_err(|_| UNAVAILABLE)?;
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        // Like Git, retry executable scripts without a shebang. Use a fixed
+        // command so neither the helper path nor the prompt is shell syntax.
+        // exec repeats PATH lookup and still enforces execute permission.
+        #[cfg(unix)]
+        Err(e)
+            if e.raw_os_error() == Some(libc::ENOEXEC)
+                && cmd.get_program() != "/bin/sh"
+                && !cmd.get_program().as_encoded_bytes().starts_with(b"-") =>
+        {
+            let mut shell = Command::new("/bin/sh");
+            shell
+                .args(["-c", r#"exec "$@""#, "sh"])
+                .arg(cmd.get_program())
+                .args(cmd.get_args());
+            for (key, value) in cmd.get_envs() {
+                if let Some(value) = value {
+                    shell.env(key, value);
+                } else {
+                    shell.env_remove(key);
+                }
+            }
+            return run(&mut shell, deadline);
+        }
+        Err(_) => return Err(UNAVAILABLE),
+    };
     let pipe = child.stdout.take().expect("piped stdout");
     // A descendant may keep stdout open after the helper exits. Bound both
     // the read and the wait; don't reap until EOF so the group ID stays ours.
@@ -207,6 +243,12 @@ fn run(cmd: &mut Command, deadline: Instant) -> Result<(ExitStatus, Vec<u8>), &'
         let _ = child.wait();
     }
     result
+}
+
+#[test]
+fn slow_cleanup_cannot_release_an_answer() {
+    let answer = (ExitStatus::default(), b"fixture".to_vec());
+    assert_eq!(checked_answer(answer, Instant::now()), Err(TIMEOUT_MARKER));
 }
 
 #[cfg(windows)]

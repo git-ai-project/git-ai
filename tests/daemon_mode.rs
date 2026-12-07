@@ -145,6 +145,36 @@ fn push_instead_of_literal_url_survives_unavailable_fetch_credentials() {
 }
 
 #[test]
+fn daemon_notes_fetch_initializes_and_merges_without_ref_probes() {
+    let temp = tempfile::tempdir().unwrap();
+    let spawns = temp.path().join("spawns");
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        ("GIT_AI_SPAWN_LOG", spawns.to_str().unwrap()),
+    ]);
+    let remote = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["AI line".ai()]);
+    repo.stage_all_and_commit("base").unwrap();
+    file.assert_committed_lines(lines!["AI line".ai()]);
+    repo.git_og(&["remote", "add", "origin", remote.path().to_str().unwrap()])
+        .unwrap();
+    repo.git_og(&["push", "origin", "HEAD:refs/heads/main", "refs/notes/ai"])
+        .unwrap();
+    repo.git_og(&["update-ref", "-d", "refs/notes/ai"]).unwrap();
+    for _ in 0..2 {
+        fs::write(&spawns, "").unwrap();
+        repo.git(&["pull", "--ff-only", "origin", "main"]).unwrap();
+        repo.sync_daemon();
+        let commands = fs::read_to_string(&spawns).unwrap();
+        assert!(commands.lines().any(|cmd| cmd == "fetch"));
+        assert!(!commands.lines().any(|cmd| cmd == "show-ref"));
+        repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).unwrap();
+        file.assert_committed_lines(lines!["AI line".ai()]);
+    }
+}
+
+#[test]
 fn failed_notes_fetch_moves_pending_working_log_after_fast_forward_pull() {
     let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_NOTES_BACKEND_KIND", "git_notes")]);
     repo.git(&["commit", "--allow-empty", "-m", "base"])
@@ -194,6 +224,79 @@ fn failed_notes_fetch_moves_pending_working_log_after_fast_forward_pull() {
 }
 
 #[test]
+fn stalled_notes_transfers_do_not_starve_unrelated_checkpoints() {
+    let daemon = TestRepo::new_with_daemon_env(&[
+        ("GIT_ALLOW_PROTOCOL", "file:http"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+    ]);
+    let harness = WorkdirRaceHarness::new(&daemon, daemon.daemon_trace_socket_path());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let remote = format!("http://{}/repo", listener.local_addr().unwrap());
+    let mut repos = [0, 1, 2].map(|_| {
+        let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+        repo.git_og(&["commit", "--allow-empty", "-m", "base"])
+            .unwrap();
+        repo.git_og(&["remote", "add", "origin", &remote]).unwrap();
+        repo
+    });
+    // Rotate the idle family through every position in the daemon's hash map.
+    // A two-slot shared drain can otherwise get lucky and visit it first.
+    for round in 1..=3 {
+        for repo in &repos[..2] {
+            let redirect = format!("url.{}.insteadOf={remote}", repo.path().display());
+            harness.run_traced_git(repo.path(), &["-c", &redirect, "pull", "origin", "HEAD"]);
+        }
+        let stalled = [accept_notes_fetch(&listener), accept_notes_fetch(&listener)];
+        for repo in &repos {
+            fs::write(repo.path().join("tracked.txt"), "AI line\n".repeat(round)).unwrap();
+            harness.run_delegated_checkpoint(repo.path(), "tracked.txt");
+        }
+        // Don't send another Git command or a sync: either could wake the
+        // idle family and hide a checkpoint stuck behind the two transfers.
+        let start = std::time::Instant::now();
+        loop {
+            let status = daemon.daemon_status();
+            if status["checkpoint_receipt_seq_processed"] == json!(round * 3)
+                && status["checkpoints_outstanding"] == json!(2)
+                && status["sequencer_entries_checkpoints"] == json!(2)
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "unrelated checkpoint did not finish during stalled transfers: {status}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        drop(stalled);
+        daemon.sync_daemon();
+        repos.rotate_left(1);
+    }
+    for repo in &repos {
+        harness.run_traced_git(repo.path(), &["add", "tracked.txt"]);
+        harness.run_traced_git(repo.path(), &["commit", "-m", "local"]);
+        daemon.sync_daemon();
+        repo.filename("tracked.txt").assert_committed_lines(lines![
+            "AI line".ai(),
+            "AI line".ai(),
+            "AI line".ai()
+        ]);
+    }
+}
+
+fn accept_notes_fetch(listener: &TcpListener) -> TcpStream {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok((stream, _)) = listener.accept() {
+            return stream;
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
 fn stalled_notes_transfers_leave_local_attribution_workers_available() {
     let healthy = TestRepo::new_with_daemon_env(&[
         ("GIT_ALLOW_PROTOCOL", "file:http"),
@@ -216,17 +319,7 @@ fn stalled_notes_transfers_leave_local_attribution_workers_available() {
         repo
     });
 
-    let accept = || {
-        let start = std::time::Instant::now();
-        loop {
-            if let Ok((stream, _)) = listener.accept() {
-                break stream;
-            }
-            assert!(start.elapsed() < Duration::from_secs(10));
-            thread::sleep(Duration::from_millis(10));
-        }
-    };
-    let stalled = [accept(), accept()];
+    let stalled = [accept_notes_fetch(&listener), accept_notes_fetch(&listener)];
     harness.run_traced_git(healthy.path(), &["add", "-A"]);
     harness.run_traced_git(healthy.path(), &["commit", "-m", "local"]);
     let start = std::time::Instant::now();
@@ -242,7 +335,7 @@ fn stalled_notes_transfers_leave_local_attribution_workers_available() {
     }
     assert!(listener.accept().is_err(), "notes worker count exceeded");
     drop(stalled);
-    drop(accept()); // The third family was queued, not dropped.
+    drop(accept_notes_fetch(&listener)); // The third family was queued, not dropped.
     drop(listener);
     file.assert_committed_lines(lines!["AI line".ai()]);
     drop(repos);
@@ -9227,6 +9320,25 @@ fn daemon_askpass_bridge_preserves_precedence_and_discards_failed_output() {
     let output = cmd.env(key, broken).output().unwrap();
     assert!(!output.status.success() && output.stdout.is_empty());
     assert!(output.stderr == b"git-ai: background credentials unavailable\n");
+
+    // Git accepts executable scripts without a shebang. Pass the path and
+    // prompt literally; a non-executable file must still be rejected.
+    let plain = helper("plain $(touch injected)", "");
+    fs::write(&plain, r#"printf '%s' "$1""#).unwrap();
+    let prompt = "Password for 'http://fixture/$(touch injected)': ";
+    let mut script = Command::new(get_binary_path());
+    configure_test_home_env(&mut script, repo.test_home_path());
+    script
+        .current_dir(repo.path())
+        .env("GIT_AI_BACKGROUND_ASKPASS_GIT", real_git_executable())
+        .env(key, &plain)
+        .arg(prompt);
+    let output = script.output().unwrap();
+    assert!(output.status.success() && output.stdout == prompt.as_bytes());
+    assert!(!repo.path().join("injected").exists());
+    fs::set_permissions(&plain, fs::Permissions::from_mode(0o600)).unwrap();
+    let output = script.output().unwrap();
+    assert!(!output.status.success() && output.stdout.is_empty());
 
     // EOF alone isn't success, nor is an exited parent with an open pipe.
     for script in ["echo fixture; exec >&-; sleep 5", "sleep 5 & echo fixture"] {

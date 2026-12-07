@@ -3872,17 +3872,21 @@ impl ActorDaemonCoordinator {
             .await
     }
 
+    fn queued_families(&self) -> Result<Vec<String>, GitAiError> {
+        let map = self
+            .family_sequencers_by_family
+            .lock()
+            .map_err(|_| GitAiError::Generic("family sequencer map lock poisoned".to_string()))?;
+        Ok(map
+            .iter()
+            .filter(|(_, state)| !state.entries.is_empty())
+            .map(|(family, _)| family.clone())
+            .collect())
+    }
+
+    /// Only explicit completion barriers (sync and graceful shutdown) wait for drains.
     async fn drain_all_ready_family_sequencers(self: &Arc<Self>) -> Result<(), GitAiError> {
-        let families = {
-            let map = self.family_sequencers_by_family.lock().map_err(|_| {
-                GitAiError::Generic("family sequencer map lock poisoned".to_string())
-            })?;
-            map.iter()
-                .filter(|(_, state)| !state.entries.is_empty())
-                .map(|(family, _)| family.clone())
-                .collect::<Vec<_>>()
-        };
-        let outcomes = stream::iter(families)
+        let outcomes = stream::iter(self.queued_families()?)
             .map(|family| async move {
                 let outcome = self.drain_ready_family_sequencer_entries(&family).await;
                 (family, outcome)
@@ -5090,14 +5094,16 @@ impl ActorDaemonCoordinator {
     fn schedule_all_ready_family_drains(self: &Arc<Self>) {
         let coordinator = Arc::clone(self);
         tokio::spawn(async move {
-            if let Err(error) = coordinator.drain_all_ready_family_sequencers().await {
-                tracing::error!(
-                    component = "daemon",
-                    phase = "checkpoint_processing",
-                    reason = "family_drain_failed",
-                    %error,
-                    "failed draining family sequencers after checkpoint admission"
-                );
+            // Never wait for another family's execution lock on a wake-up.
+            // Two stalled transfers with queued checkpoints could otherwise
+            // occupy every drain slot before we even visited an idle family.
+            match coordinator.queued_families() {
+                Ok(families) => {
+                    for family in families {
+                        coordinator.schedule_family_drain(family);
+                    }
+                }
+                Err(error) => tracing::error!(%error, "failed scheduling family drains"),
             }
         });
     }
@@ -8170,8 +8176,12 @@ impl ActorDaemonCoordinator {
         }
         if trace_payload_worktree_hint(&payload).is_some() {
             // Until a root's worktree is known it fences every family; now
-            // that its scope has narrowed to one, the others may proceed.
-            self.schedule_all_ready_family_drains();
+            // that its scope has narrowed, wake parked drains off the serial
+            // ingest worker. Each enrolled before checking its fence.
+            let coordinator = Arc::clone(self);
+            tokio::spawn(async move {
+                coordinator.trace_root_fence_notify.notify_waiters();
+            });
         }
 
         let terminal = is_terminal_root_trace_event(

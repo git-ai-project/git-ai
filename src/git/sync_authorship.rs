@@ -261,13 +261,13 @@ fn fetch_notes(
         return Err(redact_notes_error(error));
     }
 
-    let local_notes_ref = "refs/notes/ai";
-    if ref_exists(repository, &tracking_ref) {
+    // A successful fetch installed the tracking ref. Git's notes merge
+    // initializes a missing local ref too, so the common path needs no
+    // show-ref subprocesses. Retain the mixed-fanout fallback on failure.
+    if merge_notes_from_ref(repository, &tracking_ref).is_err() {
+        let local_notes_ref = "refs/notes/ai";
         if ref_exists(repository, local_notes_ref) {
-            if merge_notes_from_ref(repository, &tracking_ref).is_err() {
-                // Git notes merge can fail on mixed-fanout notes trees.
-                fallback_merge_notes_ours(repository, &tracking_ref).map_err(redact_notes_error)?;
-            }
+            fallback_merge_notes_ours(repository, &tracking_ref).map_err(redact_notes_error)?;
         } else {
             copy_ref(repository, &tracking_ref, local_notes_ref).map_err(redact_notes_error)?;
         }
