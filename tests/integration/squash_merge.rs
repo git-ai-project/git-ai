@@ -721,6 +721,73 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename(
 }
 
 #[rstest::rstest]
+#[case::present(true)]
+#[case::missing(false)]
+fn squash_rename_at_shallow_boundary(#[case] have_parent: bool) {
+    use git_ai::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+    use git_ai::git::repository::find_repository_in_path;
+
+    let repo = TestRepo::new();
+    repo.git_og(&["commit", "--allow-empty", "-m", "base"])
+        .unwrap();
+    repo.git_og(&["branch", "-M", "main"]).unwrap();
+    let stale = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    repo.filename("old")
+        .set_contents(crate::lines!["code".ai()]);
+    repo.filename("deleted")
+        .set_contents(crate::lines!["@AGENTS.md".ai()]);
+    repo.filename("other")
+        .set_contents(crate::lines!["keep".ai()]);
+    let head = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+
+    let deleted = std::fs::read(repo.path().join("deleted")).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    std::fs::write(repo.path().join("incoming"), deleted).unwrap();
+    repo.git_og(&["add", "incoming"]).unwrap();
+    repo.git_og(&["commit", "-m", "advance main"]).unwrap();
+    let parent = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["rm", "-f", "deleted"]).unwrap();
+    repo.git_og(&["mv", "old", "new"]).unwrap();
+    repo.git_og(&["commit", "-m", "squash"]).unwrap();
+    let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let diff = repo
+        .git_og(&["diff", "-M", "--name-status", &head, squash.trim()])
+        .unwrap();
+    assert!(diff.contains("R100\tdeleted\tincoming"), "{diff}");
+    let git_repo = find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
+    let dir = git_repo.common_dir();
+    std::fs::write(dir.join("shallow"), &squash).unwrap();
+    std::fs::write(dir.join("shallow.lock"), "busy").unwrap();
+    if !have_parent {
+        let (bucket, object) = parent.trim().split_at(2);
+        let path = dir.join("objects").join(bucket).join(object);
+        std::fs::rename(&path, path.with_extension("unavailable")).unwrap();
+    }
+    handle_rewrite_event(
+        &git_repo,
+        RewriteEvent::SquashMerge {
+            source_head: head,
+            squash_commit: squash.trim().into(),
+            onto: stale.trim().into(),
+        },
+    )
+    .unwrap();
+
+    let note = repo.read_authorship_note(squash.trim()).unwrap();
+    let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    let credits = |path: &str| log.attestations.iter().any(|a| a.file_path == path);
+    assert!(credits("other"));
+    assert!(!credits("incoming"));
+    assert_eq!(credits("new"), have_parent);
+    assert_eq!(log.metadata.sessions.len(), 1 + usize::from(have_parent));
+    let marker = std::fs::read_to_string(dir.join("shallow")).unwrap();
+    assert_eq!(marker, squash);
+    assert_eq!(std::fs::read(dir.join("shallow.lock")).unwrap(), b"busy");
+}
+
+#[rstest::rstest]
 #[case::renamed("incoming", false)]
 #[case::removed("unrelated", false)]
 #[case::shared("incoming", true)]

@@ -666,6 +666,9 @@ fn retain_squash_renames(
     mut pending: HashSet<&str>,
 ) -> Result<(), GitAiError> {
     let mut args = repo.global_args_for_exec();
+    // A shallow boundary can hide a locally available parent. Inspect the
+    // actual commit delta, never the possibly stale event base or --root.
+    args.extend(["--shallow-file", ""].map(String::from));
     args.push("--no-literal-pathspecs".into());
     args.extend(
         [
@@ -734,7 +737,12 @@ fn retain_squash_renames(
     // With renames disabled, each raw record is a header and one exact path.
     // A mode-only change has identical blob IDs and cannot add credited lines.
     let mut changed = None;
-    crate::git::repository::exec_git_stdin_records(&args, &[], 0, |record| {
+    let mut saw_output = false;
+    // Do not fetch missing objects. Deny all transports as a fallback for
+    // older Git (a colon-only allowlist stays nonempty on Windows).
+    let env = [("GIT_NO_LAZY_FETCH", "1"), ("GIT_ALLOW_PROTOCOL", ":")];
+    let result = crate::git::repository::exec_git_stdin_records(&args, &[], 0, &env, |record| {
+        saw_output = true;
         if let Some(keep) = changed.take() {
             if keep && let Ok(path) = std::str::from_utf8(record) {
                 pending.remove(path);
@@ -746,7 +754,18 @@ fn retain_squash_renames(
             let new_blob = fields.next();
             changed = Some(regular_file && new_blob.is_some() && old_blob != new_blob);
         }
-    })?;
+    });
+    if let Err(err) = result {
+        // A missing shallow parent or promised tree proves no remaps. Keep
+        // independent paths, but never publish a partially read diff.
+        let unavailable = matches!(&err, GitAiError::GitCliError { stderr, .. }
+            if stderr.contains(" from promisor remote")
+                || (stderr.contains("unable to parse commit ")
+                    && repo.common_dir().join("shallow").is_file()));
+        if saw_output || !unavailable {
+            return Err(err);
+        }
+    }
     if pending.len() == 1 {
         let rejected = *pending.iter().next().unwrap();
         log.attestations.retain(|file| file.file_path != rejected);
