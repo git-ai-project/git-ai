@@ -36,6 +36,7 @@ fn is_superuser_exempt_command(args: &[String]) -> bool {
 }
 
 fn main() {
+    git_ai::git::askpass::dispatch();
     // Get the binary name that was called
     let binary_name = std::env::args_os()
         .next()
