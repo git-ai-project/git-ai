@@ -148,11 +148,7 @@ pub(crate) fn stable_patch_ids_with_context(
     let mut patch_args = repo.global_args_for_exec();
     // Fail closed on older Git: an unknown config key would silently allow
     // whitespace-folded evidence for CI merge classification.
-    let mode = if stream && context == Some(0) {
-        "--verbatim"
-    } else {
-        "--stable"
-    };
+    let mode = if stream { "--verbatim" } else { "--stable" };
     patch_args.extend(["patch-id".into(), mode.into()]);
     let patch_output = if stream {
         match crate::git::repository::exec_git_pipeline(
@@ -293,10 +289,13 @@ mod tests {
         let sync = super::stable_patch_ids_with_context(repo, &commits, None, true).unwrap();
         if supports_verbatim {
             assert_ne!(merge[&commits[1]], merge[&commits[3]]);
+            assert_ne!(sync[&commits[1]], sync[&commits[3]]);
         } else {
             assert!(merge.is_empty());
+            assert!(sync.is_empty());
         }
-        assert_eq!(sync[&commits[1]], sync[&commits[3]]);
+        let ordinary = stable_patch_ids_for_commits(repo, &commits).unwrap();
+        assert_eq!(ordinary[&commits[1]], ordinary[&commits[3]]);
     }
 
     /// Helper that simulates pass-2 positional pairing without patch-id (for unit testing).

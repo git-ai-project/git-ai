@@ -620,6 +620,7 @@ fn check_overlapping_rebase(probe: Option<MergeProbe>) {
 
     repo.git_og(&["config", "log.abbrevCommit", "true"])
         .unwrap();
+    let driver = matches!(probe, Some(MergeProbe::Driver));
     let base_sha = if let Some(probe) = probe {
         let attribute = match probe {
             MergeProbe::Driver => {
@@ -653,6 +654,27 @@ fn check_overlapping_rebase(probe: Option<MergeProbe>) {
     } else {
         base_sha
     };
+    if driver {
+        // A patch ID alone cannot prove a replay. Never run a configured
+        // driver or claim an earlier commit without proof, even here.
+        let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+        let output = run_ci_local_merge(&repo, &new_sha2, &feature_sha2, &base_sha);
+        assert!(!repo.path().join("driver-ran").exists());
+        assert!(output.contains("cannot safely replay"), "{output}");
+        assert!(repo.read_authorship_note(&new_sha1).is_none());
+        // Squash reconstruction can carry entries for both paths, but
+        // must not relabel the earlier commit in blame.
+        file_a.assert_lines_and_blame(crate::lines![
+            "main-only",
+            "unchanged",
+            "ai content".unattributed_human()
+        ]);
+        file_b.assert_lines_and_blame(crate::lines!["ai content in file_b".ai()]);
+        repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
+            .unwrap();
+        repo.git_og(&["config", "--unset", "merge.probe.driver"])
+            .unwrap();
+    }
     let output = run_ci_local_merge(&repo, &new_sha2, &feature_sha2, &base_sha);
     assert!(!repo.path().join("driver-ran").exists());
     assert!(output.contains("Detected rebase merge"), "{output}");
@@ -749,6 +771,918 @@ fn test_ci_local_sync_skips_when_current_rebased_commit_already_has_note() {
         Some(existing_note),
         "CI sync must not overwrite a current commit note that already exists"
     );
+}
+
+fn github_sync(repo: &TestRepo, base: &str, before: &str, after: &str) -> (String, String) {
+    github_event(repo, base, after, Some(before), None)
+}
+
+fn github_event(
+    repo: &TestRepo,
+    base: &str,
+    after: &str,
+    before: Option<&str>,
+    merged: Option<&str>,
+) -> (String, String) {
+    github_event_at(repo, base, after, before, merged, None)
+}
+
+fn github_event_at(
+    repo: &TestRepo,
+    base: &str,
+    after: &str,
+    before: Option<&str>,
+    merged: Option<&str>,
+    merged_at: Option<&str>,
+) -> (String, String) {
+    github_event_from(repo, base, after, before, merged, merged_at, repo.path())
+}
+
+fn github_event_from(
+    repo: &TestRepo,
+    base: &str,
+    after: &str,
+    before: Option<&str>,
+    merged: Option<&str>,
+    merged_at: Option<&str>,
+    source: &std::path::Path,
+) -> (String, String) {
+    // Use only this test repository for the Actions clone, PR fetch and notes push.
+    repo.git_og(&["update-ref", "refs/pull/42/head", after])
+        .unwrap();
+    if let Some(before) = before {
+        repo.git_og(&["update-ref", "refs/pull/42/before", before])
+            .unwrap();
+    }
+    let url = url::Url::from_directory_path(repo.path()).unwrap();
+    let remote = serde_json::json!({ "clone_url": url.as_str() });
+    let source_url = url::Url::from_directory_path(source).unwrap();
+    let event = serde_json::json!({
+        "action": if merged.is_some() { "closed" } else { "synchronize" },
+        "before": before, "after": after,
+        "pull_request": {
+            "number": 42, "merged": merged.is_some(), "merge_commit_sha": merged,
+            "merged_at": merged_at,
+            "base": { "ref": "main", "sha": base, "repo": remote },
+            "head": { "ref": "feature", "sha": after, "repo": {"clone_url": source_url.as_str()} }
+        }
+    });
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    serde_json::to_writer(&mut file, &event).unwrap();
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let output = repo
+        .git_ai_command_without_pre_sync_for_test(
+            &["ci", "github", "run"],
+            &[
+                ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_EVENT_PATH", file.path().to_str().unwrap()),
+                ("GIT_AI_SPAWN_LOG", log.path().to_str().unwrap()),
+                ("GIT_AUTHOR_NAME", "Test"),
+                ("GIT_AUTHOR_EMAIL", "test@example.com"),
+                ("GIT_COMMITTER_NAME", "Test"),
+                ("GIT_COMMITTER_EMAIL", "test@example.com"),
+            ],
+        )
+        .env_remove("GITHUB_TOKEN")
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        String::from_utf8(output.stdout).unwrap(),
+        std::fs::read_to_string(log.path()).unwrap(),
+    )
+}
+
+#[test]
+fn test_ci_github_sync_preserves_order_when_repeated_edits_are_reworded() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut flag = repo.filename("base.txt");
+    flag.set_contents(crate::lines!["enabled".human()]);
+    repo.stage_all_and_commit("enable").unwrap();
+    flag.assert_committed_lines(crate::lines!["enabled".human()]);
+    flag.set_contents(crate::lines!["base".human()]);
+    repo.stage_all_and_commit("disable").unwrap();
+    flag.assert_committed_lines(crate::lines!["base".human()]);
+    flag.set_contents(crate::lines!["enabled".ai()]);
+    let before = repo.stage_all_and_commit("enable").unwrap().commit_sha;
+    flag.assert_committed_lines(crate::lines!["enabled".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    repo.git_og(&["rebase", "main"]).unwrap();
+    // Explicit before/after ranges on synchronize aren't subject to
+    // merge-time heuristics, even when the last edit happened much later.
+    repo.git_og_with_env(
+        &["commit", "--amend", "-m", "reworded"],
+        &[("GIT_COMMITTER_DATE", "2030-01-02T00:00:00Z")],
+    )
+    .unwrap();
+    let after = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    // Same edits but a different author might be a replacement, not a rebase.
+    repo.git_og(&[
+        "commit",
+        "--amend",
+        "-m",
+        "reworded",
+        "--author=Editor <editor@example.com>",
+        "--date=2024-01-01T00:00:00Z",
+    ])
+    .unwrap();
+    let replacement = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let (output, _) = github_sync(&repo, base.trim(), &before, replacement.trim());
+    assert!(
+        repo.read_authorship_note(replacement.trim()).is_none(),
+        "{output}"
+    );
+    repo.git_og(&["reset", "--hard", after.trim()]).unwrap();
+    let (output, spawns) = github_sync(&repo, base.trim(), &before, after.trim());
+    assert!(
+        output.contains("GitHub CI: authorship rewritten successfully"),
+        "{output}"
+    );
+    flag.assert_lines_and_blame(crate::lines!["enabled".ai()]);
+    repo.git_og(&["checkout", "--detach", "HEAD~2"]).unwrap();
+    flag.assert_lines_and_blame(crate::lines!["enabled".human()]);
+    assert!(
+        !spawns
+            .lines()
+            .any(|cmd| matches!(cmd, "range-diff" | "merge-tree" | "diff-tree"))
+    );
+}
+
+#[test]
+fn test_ci_github_sync_with_stale_base_never_credits_main() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut first = repo.filename("first.txt");
+    first.set_contents(crate::lines!["first".ai()]);
+    let a = repo.stage_all_and_commit("first").unwrap().commit_sha;
+    first.assert_committed_lines(crate::lines!["first".ai()]);
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo.stage_all_and_commit("last").unwrap().commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let stale = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", &a, "--", "first.txt"]).unwrap();
+    repo.git_og(&["commit", "-m", "independent"]).unwrap();
+    let teammate = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    repo.git_og(&["rebase", "main"]).unwrap(); // drops the duplicate edit
+    let after = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    repo.git_og(&["tag", "main", stale.trim()]).unwrap(); // not the base branch
+    let (output, _) = github_sync(&repo, stale.trim(), &before, after.trim());
+    assert!(
+        repo.read_authorship_note(teammate.trim()).is_none(),
+        "{output}"
+    );
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+}
+
+#[test]
+fn test_ci_github_sync_keeps_only_exact_edits_across_a_conflict() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut first = repo.filename("first.txt");
+    first.set_contents(crate::lines!["first".ai()]);
+    let original_first = repo.stage_all_and_commit("first").unwrap().commit_sha;
+    first.assert_committed_lines(crate::lines!["first".ai()]);
+    let mut conflict = repo.filename("base.txt");
+    conflict.set_contents(crate::lines!["proposed".ai()]);
+    let before = repo.stage_all_and_commit("second").unwrap().commit_sha;
+    conflict.assert_committed_lines(crate::lines!["proposed".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    std::fs::write(repo.path().join("base.txt"), "upstream\n").unwrap();
+    repo.git_og(&["commit", "-am", "advance"]).unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    assert!(repo.git_og(&["rebase", "main"]).is_err());
+    std::fs::write(repo.path().join("base.txt"), "resolved\n").unwrap();
+    repo.git_og(&["add", "base.txt"]).unwrap();
+    repo.git_og_with_env(&["rebase", "--continue"], &[("GIT_EDITOR", "true")])
+        .unwrap();
+    let after = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    // A note from an earlier rewrite can also mention a path its commit
+    // didn't touch. It must not carry this unrelated path onto the new base.
+    let raw = repo.read_authorship_note(&original_first).unwrap();
+    let mut log = AuthorshipLog::deserialize_from_string(&raw).unwrap();
+    let mut extra = log.attestations[0].clone();
+    extra.file_path = "base.txt".into();
+    let stale_id = "s_abcdef0123456789";
+    let record = log.metadata.sessions.values().next().unwrap().clone();
+    log.metadata.sessions.insert(stale_id.into(), record);
+    extra.entries[0].hash = stale_id.into();
+    log.attestations.push(extra);
+    let gitai = GitAiRepository::find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
+    write_note(&gitai, &original_first, &log.serialize_to_string().unwrap()).unwrap();
+
+    // A replacement with a shared edit but different provenance is ambiguous.
+    repo.git_og(&["commit", "--amend", "-m", "replacement"])
+        .unwrap();
+    let replacement = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let (output, _) = github_sync(&repo, base.trim(), &before, replacement.trim());
+    assert!(
+        output.contains("GitHub CI: skipped non-rebase PR sync"),
+        "{output}"
+    );
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+
+    repo.git_og(&["reset", "--hard", after.trim()]).unwrap();
+    let (output, spawns) = github_sync(&repo, base.trim(), &before, after.trim());
+    assert!(
+        output.contains("GitHub CI: authorship rewritten successfully"),
+        "{output}"
+    );
+    first.assert_lines_and_blame(crate::lines!["first".ai()]);
+    let new_first = repo.git_og(&["rev-parse", "HEAD^"]).unwrap();
+    assert_eq!(authorship_files(&repo, new_first.trim()), ["first.txt"]);
+    assert!(
+        !repo
+            .read_authorship_note(new_first.trim())
+            .unwrap()
+            .contains(stale_id)
+    );
+    assert!(repo.read_authorship_note(after.trim()).is_none());
+    conflict.assert_lines_and_blame(crate::lines!["resolved".unattributed_human()]);
+    assert!(
+        !spawns
+            .lines()
+            .any(|cmd| matches!(cmd, "range-diff" | "merge-tree" | "diff-tree"))
+    );
+
+    // A later rebase merge sees the adjusted PR as its input. Its unnoted
+    // tip must not hide the earlier AI credit recovered on synchronize.
+    repo.git_og_with_env(
+        &["rebase", "--force-rebase", "main"],
+        &[("GIT_COMMITTER_NAME", "Integrator")],
+    )
+    .unwrap();
+    let merged = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    assert_ne!(merged, after);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    repo.git_og(&["branch", "-d", "feature"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "next PR"])
+        .unwrap();
+    // A closed event may already name the merged tip as its base.
+    let (output, _) = github_event(
+        &repo,
+        merged.trim(),
+        after.trim(),
+        None,
+        Some(merged.trim()),
+    );
+    assert_ci_rewrite_succeeded(&output);
+    assert!(repo.read_authorship_note("HEAD").is_none());
+    first.assert_lines_and_blame(crate::lines!["first".ai()]);
+    conflict.assert_lines_and_blame(crate::lines!["resolved".unattributed_human()]);
+}
+
+#[test]
+fn test_ci_github_closed_stale_fork_cannot_claim_shared_main_history() {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut feature = repo.filename("feature.txt");
+    feature.set_contents(crate::lines!["from fork".ai()]);
+    let first = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+    feature.assert_committed_lines(crate::lines!["from fork".ai()]);
+    let note = repo.read_authorship_note(&first).unwrap();
+    repo.git_og(&["notes", "--ref=ai", "remove", &first])
+        .unwrap();
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    std::fs::write(repo.path().join("upstream.txt"), "upstream\n").unwrap();
+    repo.git_og(&["add", "upstream.txt"]).unwrap();
+    repo.git_og(&["commit", "-m", "upstream"]).unwrap();
+    let upstream = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "feature"]).unwrap();
+    repo.git_og(&["merge", "--no-edit", "main"]).unwrap();
+    let before = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+    // Both notes exist only in the fork. Only the first belongs to the PR.
+    let fork = tempfile::tempdir().unwrap();
+    let path = fork.path().to_str().unwrap();
+    repo.git_og(&["clone", ".", path]).unwrap();
+    let fork_repo = GitAiRepository::find_repository_in_path(path).unwrap();
+    write_note(&fork_repo, &first, &note).unwrap();
+    let mut unrelated = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    unrelated.metadata.base_commit_sha = upstream.trim().to_owned();
+    unrelated.attestations[0].file_path = "upstream.txt".into();
+    write_note(
+        &fork_repo,
+        upstream.trim(),
+        &unrelated.serialize_to_string().unwrap(),
+    )
+    .unwrap();
+
+    let merged = squash_feature_with_raw_git(&repo, "squash fork");
+    repo.git_og(&["branch", "-D", "feature"]).unwrap();
+    let (output, _) = github_event_from(
+        &repo,
+        &stale,
+        before.trim(),
+        None,
+        Some(&merged),
+        None,
+        fork.path(),
+    );
+    assert_ci_rewrite_succeeded(&output);
+    assert!(
+        repo.read_authorship_note(upstream.trim()).is_none(),
+        "{output}"
+    );
+    assert_eq!(authorship_files(&repo, &merged), ["feature.txt"]);
+    feature.assert_lines_and_blame(crate::lines!["from fork".ai()]);
+    repo.filename("upstream.txt")
+        .assert_lines_and_blame(crate::lines!["upstream".unattributed_human()]);
+}
+
+#[test]
+fn test_ci_github_closed_matching_patch_at_different_position() {
+    check_ci_github_wrong_hunk(false);
+}
+
+#[test]
+fn test_ci_github_sync_matching_patch_at_different_position() {
+    check_ci_github_wrong_hunk(true);
+}
+
+fn check_ci_github_wrong_hunk(sync: bool) {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    // Equal textual patches even with context, but the edit is in a
+    // different copy of the repeated block.
+    let text = |a, b| format!("x\ny\nz\n{a}\nx\ny\nz\nmiddle\nx\ny\nz\n{b}\nx\ny\nz\n");
+    let path = repo.path().join("repeated.txt");
+    std::fs::write(&path, text("old", "old")).unwrap();
+    let stale = repo
+        .stage_all_and_commit("repeated lines")
+        .unwrap()
+        .commit_sha;
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut same = repo.filename("same.txt");
+    same.set_contents(crate::lines!["same".ai()]);
+    std::fs::write(&path, text("new", "old")).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "repeated.txt"])
+        .unwrap();
+    let first = repo.stage_all_and_commit("change").unwrap().commit_sha;
+    same.assert_committed_lines(crate::lines!["same".ai()]);
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo
+        .stage_all_and_commit_with_env("last", &[("GIT_COMMITTER_DATE", "2026-11-01T12:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    if sync {
+        repo.git_og(&["checkout", "-b", "replacement"]).unwrap();
+    }
+    // The same author, metadata, added file and textual edit on a different line.
+    repo.git_og(&["checkout", &first, "--", "same.txt"])
+        .unwrap();
+    std::fs::write(&path, text("old", "new")).unwrap();
+    repo.git_og(&["add", "repeated.txt"]).unwrap();
+    repo.git_og_with_env(
+        &["commit", "-C", &first],
+        &[("GIT_COMMITTER_DATE", "2026-11-01T23:59:57Z")],
+    )
+    .unwrap();
+    let upstream = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["restore", "--staged", "--worktree", "repeated.txt"])
+        .unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    repo.git_og_with_env(
+        &["commit", "-C", &before],
+        &[("GIT_COMMITTER_DATE", landed)],
+    )
+    .unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["branch", "-D", "feature"]).unwrap();
+    let (output, _) = if sync {
+        github_sync(&repo, base.trim(), &before, tip.trim())
+    } else {
+        github_event_at(&repo, &stale, &before, None, Some(tip.trim()), Some(landed))
+    };
+    assert!(
+        repo.read_authorship_note(upstream.trim()).is_none(),
+        "{output}"
+    );
+    same.assert_lines_and_blame(crate::lines!["same".unattributed_human()]);
+    last.assert_lines_and_blame(crate::lines!["last".ai()]);
+}
+
+#[test]
+fn test_ci_github_closed_does_not_claim_an_earlier_cherry_pick() {
+    check_ci_github_closed_after_cherry_pick(false, None, true);
+}
+
+#[test]
+fn test_ci_github_closed_same_actor_picked_before_squash() {
+    let early = Some("2026-11-01T00:00:00Z");
+    check_ci_github_closed_after_cherry_pick(false, early, true);
+    // Exactly N-1 upstream commits can also put the reported base right
+    // at the boundary of the candidate range.
+    check_ci_github_closed_after_cherry_pick(false, early, false);
+}
+
+#[test]
+fn test_ci_github_closed_same_actor_picked_after_pr_tip() {
+    // Both are after the PR was complete; one is just over a minute
+    // before the provider's merge, and one is six hours before.
+    check_ci_github_closed_after_cherry_pick(false, Some("2026-11-01T23:58:59Z"), true);
+    check_ci_github_closed_after_cherry_pick(false, Some("2026-11-01T18:00:00Z"), false);
+    check_ci_github_closed_after_cherry_pick(false, Some("2026-11-02T00:01:01Z"), true);
+}
+
+#[test]
+fn test_ci_github_closed_does_not_flatten_a_merge_into_an_empty_edit() {
+    check_ci_github_closed_after_cherry_pick(true, None, true);
+}
+
+fn check_ci_github_closed_after_cherry_pick(
+    nonlinear: bool,
+    picked_at: Option<&str>,
+    advance: bool,
+) {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut first = repo.filename("first.txt");
+    first.set_contents(crate::lines!["first".ai()]);
+    let a = repo
+        .stage_all_and_commit_with_env("first", &[("GIT_COMMITTER_DATE", "2026-10-31T00:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    first.assert_committed_lines(crate::lines!["first".ai()]);
+    if nonlinear {
+        // The PR incorporates the history but not the actual side-branch edit.
+        repo.git_og(&["reset", "--hard", &stale]).unwrap();
+        repo.git_og(&["merge", "--no-ff", "-s", "ours", "-m", "ours", &a])
+            .unwrap();
+    }
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let b = repo
+        .stage_all_and_commit_with_env("last", &[("GIT_COMMITTER_DATE", "2026-11-01T12:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    if advance {
+        repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+            .unwrap();
+    }
+    if nonlinear {
+        repo.git_og(&["cherry-pick", &a]).unwrap();
+    } else if let Some(time) = picked_at {
+        repo.git_og_with_env(&["cherry-pick", &a], &[("GIT_COMMITTER_DATE", time)])
+            .unwrap();
+    } else {
+        repo.git_og_with_env(&["cherry-pick", &a], &[("GIT_COMMITTER_NAME", "Other")])
+            .unwrap();
+    }
+    let picked = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    if nonlinear {
+        repo.git_og(&["commit", "--allow-empty", "-C", "feature^"])
+            .unwrap();
+    }
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    repo.git_og_with_env(&["commit", "-C", &b], &[("GIT_COMMITTER_DATE", landed)])
+        .unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["branch", "-D", "feature"]).unwrap();
+    if !advance && picked_at == Some("2026-11-01T00:00:00Z") {
+        // Even without provider time, a pick older than the finished PR
+        // cannot belong to the rebase, despite alignment with the base.
+        let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+        for timestamp in [None, Some("not a clock")] {
+            let (output, _) = github_event_at(&repo, &stale, &b, None, Some(tip.trim()), timestamp);
+            assert!(
+                repo.read_authorship_note(picked.trim()).is_none(),
+                "{output}"
+            );
+            repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
+                .unwrap();
+        }
+    }
+    let (output, _) = github_event_at(&repo, &stale, &b, None, Some(tip.trim()), Some(landed));
+    assert!(output.contains("Detected squash merge"), "{output}");
+    assert!(repo.read_authorship_note(picked.trim()).is_none());
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+    last.assert_lines_and_blame(crate::lines!["last".ai()]);
+}
+
+#[test]
+fn test_ci_github_closed_stale_rename_keeps_landing_credit() {
+    check_ci_github_landing(true, "2026-11-02T00:00:00Z");
+}
+
+#[test]
+fn test_ci_github_closed_rebase_spanning_three_seconds() {
+    check_ci_github_landing(false, "2026-11-01T23:59:57Z");
+}
+
+#[test]
+fn test_ci_github_closed_rebase_accepts_one_minute_gap() {
+    check_ci_github_landing(false, "2026-11-01T23:59:00Z");
+}
+
+fn check_ci_github_landing(rename: bool, started: &str) {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut feature = repo.filename("feature.txt");
+    feature.set_contents(crate::lines!["feature".ai()]);
+    let mut settings = repo.filename("base.txt");
+    settings.set_contents(crate::lines!["setting".ai()]);
+    repo.stage_all_and_commit("update settings").unwrap();
+    feature.assert_committed_lines(crate::lines!["feature".ai()]);
+    settings.assert_committed_lines(crate::lines!["setting".ai()]);
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo
+        .stage_all_and_commit_with_env("last", &[("GIT_COMMITTER_DATE", "2026-11-01T12:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    if rename {
+        repo.git_og(&["mv", "base.txt", "config.txt"]).unwrap();
+    }
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    repo.git_og_with_env(
+        &["rebase", "--force-rebase", "main", "feature"],
+        &[("GIT_COMMITTER_DATE", started)],
+    )
+    .unwrap();
+    if !rename {
+        // Model clock ticks between two replayed commits without sleeping.
+        repo.git_og_with_env(
+            &["commit", "--amend", "--no-edit"],
+            &[("GIT_COMMITTER_DATE", landed)],
+        )
+        .unwrap();
+    }
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    repo.git_og(&["branch", "-d", "feature"]).unwrap();
+    let (output, _) = github_event_at(&repo, &stale, &before, None, Some(tip.trim()), Some(landed));
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    feature.assert_lines_and_blame(crate::lines!["feature".ai()]);
+    repo.filename(if rename { "config.txt" } else { "base.txt" })
+        .assert_lines_and_blame(crate::lines!["setting".ai()]);
+    last.assert_lines_and_blame(crate::lines!["last".ai()]);
+}
+
+#[test]
+fn test_ci_github_closed_prior_notes_win_on_ambiguous_same_second_pick() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    let mut settings = repo.filename("base.txt");
+    settings.set_contents(crate::lines!["unchanged settings", "original"]);
+    let stale = repo.stage_all_and_commit("settings").unwrap().commit_sha;
+    settings.assert_committed_lines(crate::lines!["unchanged settings", "original"]);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    settings.set_contents(crate::lines!["unchanged settings", "setting".ai()]);
+    let first = repo
+        .stage_all_and_commit("update settings")
+        .unwrap()
+        .commit_sha;
+    settings.assert_committed_lines(crate::lines!["unchanged settings", "setting".ai()]);
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo
+        .stage_all_and_commit_with_env("last", &[("GIT_COMMITTER_DATE", "2026-11-01T12:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["mv", "base.txt", "config.txt"]).unwrap();
+    repo.git_og(&["commit", "-m", "rename settings"]).unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    let time = &[("GIT_COMMITTER_DATE", landed)];
+    repo.git_og_with_env(&["cherry-pick", &first], time)
+        .unwrap();
+    let upstream = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    // Same actor, edits and clock tick: the object graph alone cannot tell
+    // these apart. Existing attribution on the upstream commit must win.
+    let mut log = AuthorshipLog::new();
+    log.metadata.base_commit_sha = upstream.trim().to_string();
+    let original = log.serialize_to_string().unwrap();
+    let gitai = GitAiRepository::find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
+    write_note(&gitai, upstream.trim(), &original).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og_with_env(&["commit", "-C", &before], time)
+        .unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["branch", "-D", "feature"]).unwrap();
+    let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+    for timestamp in [None, Some("not a clock"), Some(landed)] {
+        repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
+            .unwrap();
+        let (output, _) =
+            github_event_at(&repo, &stale, &before, None, Some(tip.trim()), timestamp);
+        if timestamp == Some(landed) {
+            assert!(output.contains("Detected rebase merge"), "{output}");
+        } else {
+            assert!(output.contains("Detected squash merge"), "{output}");
+        }
+        assert_eq!(
+            repo.read_authorship_note(upstream.trim()).unwrap().trim(),
+            original
+        );
+        repo.filename("config.txt")
+            .assert_lines_and_blame(crate::lines![
+                "unchanged settings",
+                "setting".unattributed_human()
+            ]);
+        last.assert_lines_and_blame(crate::lines!["last".ai()]);
+    }
+}
+
+#[test]
+fn test_ci_github_closed_dropped_patch_does_not_claim_different_author() {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut first = repo.filename("first.txt");
+    first.set_contents(crate::lines!["first".ai()]);
+    let a = repo.stage_all_and_commit("first").unwrap().commit_sha;
+    first.assert_committed_lines(crate::lines!["first".ai()]);
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo.stage_all_and_commit("last").unwrap().commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["checkout", &a, "--", "first.txt"]).unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    let time = &[("GIT_COMMITTER_DATE", landed)];
+    repo.git_og_with_env(
+        &["commit", "-C", &a, "--author=Teammate <other@example.com>"],
+        time,
+    )
+    .unwrap();
+    let teammate = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og_with_env(&["rebase", "main", "feature"], time)
+        .unwrap();
+    assert_eq!(repo.git_og(&["rev-parse", "HEAD^"]).unwrap(), teammate);
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    repo.git_og(&["branch", "-d", "feature"]).unwrap();
+    let (output, _) = github_event_at(&repo, &stale, &before, None, Some(tip.trim()), Some(landed));
+    assert_ci_rewrite_succeeded(&output);
+    assert!(repo.read_authorship_note(teammate.trim()).is_none());
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+    last.assert_lines_and_blame(crate::lines!["last".ai()]);
+}
+
+#[test]
+fn test_ci_github_dropped_prefix_keeps_unique_survivors_only() {
+    check_dropped_prefix(false, false);
+}
+
+#[test]
+fn test_ci_github_dropped_prefix_needs_unique_exact_edits() {
+    check_dropped_prefix(true, false);
+    check_dropped_prefix(false, true);
+}
+
+fn check_dropped_prefix(repeated: bool, altered: bool) {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut dropped = Vec::new();
+    for name in ["first.txt", "next.txt"] {
+        let mut file = repo.filename(name);
+        file.set_contents(crate::lines![name.ai()]);
+        dropped.push((name, repo.stage_all_and_commit(name).unwrap().commit_sha));
+        file.assert_committed_lines(crate::lines![name.ai()]);
+    }
+    let mut flag = repo.filename("base.txt");
+    for text in if repeated {
+        &["on", "base", "on"][..]
+    } else {
+        &["on"][..]
+    } {
+        flag.set_contents(crate::lines![(*text).ai()]);
+        repo.stage_all_and_commit(text).unwrap();
+        flag.assert_committed_lines(crate::lines![(*text).ai()]);
+    }
+    let mut last = repo.filename("last.txt");
+    last.set_contents(crate::lines!["last".ai()]);
+    let before = repo
+        .stage_all_and_commit_with_env("last", &[("GIT_COMMITTER_DATE", "2026-11-01T12:00:00Z")])
+        .unwrap()
+        .commit_sha;
+    last.assert_committed_lines(crate::lines!["last".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    let landed = "2026-11-02T00:00:00Z";
+    let time = &[("GIT_COMMITTER_DATE", landed)];
+    let mut upstream = Vec::new();
+    for (name, id) in &dropped {
+        repo.git_og(&["checkout", id, "--", name]).unwrap();
+        if altered {
+            std::fs::write(repo.path().join(name), "different\n").unwrap();
+            repo.git_og(&["add", name]).unwrap();
+        }
+        repo.git_og_with_env(
+            &["commit", "-C", id, "--author=Teammate <other@example.com>"],
+            time,
+        )
+        .unwrap();
+        upstream.push(
+            repo.git_og(&["rev-parse", "HEAD"])
+                .unwrap()
+                .trim()
+                .to_owned(),
+        );
+    }
+    if altered {
+        repo.git_og_with_env(
+            &["rebase", "--onto", "main", &dropped[1].1, "feature"],
+            time,
+        )
+        .unwrap();
+    } else {
+        repo.git_og_with_env(&["rebase", "main", "feature"], time)
+            .unwrap();
+    }
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let earlier = repo.git_og(&["rev-parse", "HEAD^"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    repo.git_og(&["branch", "-d", "feature"]).unwrap();
+    let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+    for base in [&stale, &upstream[1]] {
+        repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
+            .unwrap();
+        let (output, _) =
+            github_event_at(&repo, base, &before, None, Some(tip.trim()), Some(landed));
+        for id in &upstream {
+            assert!(repo.read_authorship_note(id).is_none(), "{output}");
+        }
+        last.assert_lines_and_blame(crate::lines!["last".ai()]);
+        if repeated || altered {
+            assert!(
+                repo.read_authorship_note(earlier.trim()).is_none(),
+                "{output}"
+            );
+        } else {
+            assert!(output.contains("Detected rebase merge"), "{output}");
+            assert_eq!(authorship_files(&repo, tip.trim()), ["last.txt"]);
+            flag.assert_lines_and_blame(crate::lines!["on".ai()]);
+            for (name, _) in &dropped {
+                repo.filename(name)
+                    .assert_lines_and_blame(crate::lines![(*name).unattributed_human()]);
+            }
+        }
+    }
+}
+
+#[test]
+fn test_ci_github_sync_does_not_transfer_whitespace_folded_edits() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut file = repo.filename("string.txt");
+    file.set_contents(crate::lines!["a b".ai()]);
+    let before = repo.stage_all_and_commit("string").unwrap().commit_sha;
+    file.assert_committed_lines(crate::lines!["a b".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    std::fs::write(repo.path().join("string.txt"), "ab\n").unwrap();
+    repo.git_og(&["commit", "--amend", "--no-edit", "-a"])
+        .unwrap();
+    let after = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let (output, _) = github_sync(&repo, base.trim(), &before, after.trim());
+    assert!(output.contains("skipped non-rebase PR sync"), "{output}");
+    assert!(repo.read_authorship_note(after.trim()).is_none());
+    file.assert_lines_and_blame(crate::lines!["ab".unattributed_human()]);
+}
+
+#[test]
+fn test_ci_sync_of_identical_edits_does_not_fetch_missing_blobs() {
+    check_partial_clone_sync(false);
+}
+
+#[test]
+fn test_ci_sync_of_different_edits_does_not_fetch_missing_blobs() {
+    check_partial_clone_sync(true);
+}
+
+fn check_partial_clone_sync(different: bool) {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut file = repo.filename("café.txt");
+    file.set_contents(crate::lines!["edit".ai()]);
+    let old = repo.stage_all_and_commit("edit").unwrap().commit_sha;
+    file.assert_committed_lines(crate::lines!["edit".ai()]);
+    repo.git_og(&["branch", "before"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    if different {
+        std::fs::write(repo.path().join("café.txt"), "replacement\n").unwrap();
+        repo.git_og(&["commit", "--amend", "--no-edit", "-a"])
+            .unwrap();
+    }
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let clone = tempfile::tempdir().unwrap();
+    let dst = clone.path().to_str().unwrap();
+    let url = url::Url::from_directory_path(repo.path()).unwrap();
+    repo.git_og(&["config", "uploadpack.allowFilter", "true"])
+        .unwrap();
+    repo.git_og(&[
+        "clone",
+        "--no-checkout",
+        "--filter=blob:none",
+        url.as_str(),
+        dst,
+    ])
+    .unwrap();
+    repo.git_og(&["-C", dst, "fetch", "origin", "refs/notes/ai:refs/notes/ai"])
+        .unwrap();
+    let inventory = || {
+        repo.git_og(&[
+            "-C",
+            dst,
+            "rev-list",
+            "--objects",
+            "--missing=print",
+            "HEAD",
+        ])
+        .unwrap()
+    };
+    let before = inventory();
+    assert!(before.lines().any(|l| l.starts_with('?')));
+    let args = [
+        "ci",
+        "local",
+        "sync",
+        "--previous-head-sha",
+        &old,
+        "--head-sha",
+        tip.trim(),
+        "--base-ref",
+        "origin/main",
+        "--skip-fetch-notes",
+        "--skip-push",
+    ];
+    let output = repo
+        .git_ai_command_without_pre_sync_for_test(&args, &[])
+        .current_dir(dst)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(before, inventory());
+    if different {
+        assert!(String::from_utf8_lossy(&output.stdout).contains("skipped non-rebase PR sync"));
+        return;
+    }
+    let note = repo
+        .git_og(&["-C", dst, "notes", "--ref=ai", "show", "HEAD"])
+        .unwrap();
+    let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    assert_eq!(log.attestations[0].file_path, "café.txt");
 }
 
 #[test]

@@ -2963,6 +2963,29 @@ pub fn exec_git_stdin_streaming(
 ) -> Result<(), GitAiError> {
     use std::io::BufRead;
 
+    exec_git_stdin_with_reader(args, stdin_data, |reader| {
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf)? != 0 {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            on_line(&String::from_utf8_lossy(&buf));
+            buf.clear();
+        }
+        Ok(())
+    })
+}
+
+/// Stream binary records without line conversion. The callback must consume
+/// stdout to EOF on success, so the producer cannot block in write().
+pub(crate) fn exec_git_stdin_with_reader<T>(
+    args: &[String],
+    stdin_data: &[u8],
+    read: impl FnOnce(&mut std::io::BufReader<std::process::ChildStdout>) -> std::io::Result<T>,
+) -> Result<T, GitAiError> {
     let effective_args = args_with_internal_git_profile(
         &args_with_disabled_hooks_if_needed(args),
         InternalGitProfile::General,
@@ -2982,28 +3005,14 @@ pub fn exec_git_stdin_streaming(
 
     let stdout = child.stdout.take().expect("child stdout is piped");
     let mut reader = std::io::BufReader::new(stdout);
-    let mut buf: Vec<u8> = Vec::new();
-    let read_result = loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(_) => {
-                if buf.last() == Some(&b'\n') {
-                    buf.pop();
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
-                }
-                on_line(&String::from_utf8_lossy(&buf));
-            }
-            Err(e) => break Err(e),
+    let result = match read(&mut reader) {
+        Ok(result) => result,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitAiError::IoError(e));
         }
     };
-    if let Err(e) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(GitAiError::IoError(e));
-    }
 
     let status = child.wait().map_err(GitAiError::IoError)?;
 
@@ -3025,7 +3034,7 @@ pub fn exec_git_stdin_streaming(
         });
     }
 
-    Ok(())
+    Ok(result)
 }
 
 /// Helper to execute a git command with data provided on stdin and an explicit profile.
