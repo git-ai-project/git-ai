@@ -107,6 +107,12 @@ struct CodexTotals {
     cached_input_tokens: u64,
     #[serde(
         default,
+        deserialize_with = "lossy_optional_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cache_write_input_tokens: Option<u64>,
+    #[serde(
+        default,
         alias = "completion_tokens",
         alias = "output",
         deserialize_with = "lossy_u64"
@@ -119,12 +125,28 @@ struct CodexTotals {
 }
 
 impl CodexTotals {
+    fn same_cumulative_usage(mut self, mut previous: Self) -> bool {
+        // The write split refines the same response, including when an older
+        // persisted state omitted it. A changed split alone is not new usage.
+        self.cache_write_input_tokens = None;
+        previous.cache_write_input_tokens = None;
+        self == previous
+    }
+
     fn normalized(mut self) -> Self {
         if self.total_tokens == 0 {
             self.total_tokens = self.input_tokens.saturating_add(self.output_tokens);
         }
         self
     }
+}
+
+/// Preserve absence so an old persisted cumulative state has an unknown
+/// write baseline, rather than a fabricated zero baseline.
+fn lossy_optional_u64<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    lossy_u64(deserializer).map(Some)
 }
 
 /// Accept unsigned integers or numeric strings; anything else counts as
@@ -497,18 +519,23 @@ fn make_entry(event: PendingEvent) -> UsageEntry {
         speed,
         speed_inferred,
     } = event;
-    // ccusage clamps cached to input; normalized input excludes cache.
+    // Cache reads and writes are disjoint subsets of Codex input. Keep
+    // malformed breakdowns within the recorded input, prioritizing reads.
     let cached = delta.cached_input_tokens.min(delta.input_tokens);
+    let cache_write = delta
+        .cache_write_input_tokens
+        .unwrap_or_default()
+        .min(delta.input_tokens - cached);
     UsageEntry {
         entry_key: entry_key(ts_ms, &model, &delta),
         message_id: None,
         ts: (ts_ms / 1000).clamp(0, u32::MAX as i64) as u32,
         model,
         tokens: TokenCounts {
-            input: delta.input_tokens - cached,
+            input: delta.input_tokens - cached - cache_write,
             output: delta.output_tokens,
             cache_read: cached,
-            cache_write: 0,
+            cache_write,
             reasoning_output: Some(delta.reasoning_output_tokens),
             total: delta.total_tokens,
         },
@@ -540,7 +567,9 @@ fn usage_delta(
     if total_usage.is_none() && last_usage.is_none() {
         return None;
     }
-    let cumulative_advanced = total_usage.is_none_or(|totals| *prev_totals != Some(totals));
+    let cumulative_advanced = total_usage.is_none_or(|totals| {
+        prev_totals.is_none_or(|previous| !totals.same_cumulative_usage(previous))
+    });
     let delta = last_usage
         .filter(|_| cumulative_advanced)
         .or_else(|| total_usage.map(|totals| subtract_totals(totals, *prev_totals)));
@@ -682,9 +711,10 @@ pub fn config_fallback_speed(config_toml: &str) -> Option<Speed> {
     service_tier_speed(tier).filter(|speed| *speed == Speed::Fast)
 }
 
-/// Content-derived dedup key over the event's full identity (timestamp,
-/// model, all counts), matching ccusage's codex dedup key. A fork that
-/// replays the parent's events verbatim maps them to the same keys
+/// Content-derived dedup key over the event's legacy identity (timestamp,
+/// model, original counts), matching ccusage's codex dedup key. The write
+/// split refines an existing response and must not re-key stored entries.
+/// A fork that replays the parent's events verbatim maps them to the same keys
 /// (deduplicated), while distinct turns from files sharing a rollup session
 /// never collide. Rewritten bursts (Codex re-stamps replayed history to the
 /// fork instant, so keys differ from the parent's) are handled by the replay
@@ -828,12 +858,23 @@ fn timestamp_millis(value: Option<&serde_json::Value>) -> Option<i64> {
 }
 
 fn subtract_totals(current: CodexTotals, previous: Option<CodexTotals>) -> CodexTotals {
+    let cache_write_input_tokens = current.cache_write_input_tokens.and_then(|writes| {
+        match previous {
+            None => Some(writes),
+            // With an unknown baseline, retain the legacy input split for
+            // this delta. The current snapshot establishes the next baseline.
+            Some(previous) => previous
+                .cache_write_input_tokens
+                .map(|before| writes.saturating_sub(before)),
+        }
+    });
     let previous = previous.unwrap_or_default();
     CodexTotals {
         input_tokens: current.input_tokens.saturating_sub(previous.input_tokens),
         cached_input_tokens: current
             .cached_input_tokens
             .saturating_sub(previous.cached_input_tokens),
+        cache_write_input_tokens,
         output_tokens: current.output_tokens.saturating_sub(previous.output_tokens),
         reasoning_output_tokens: current
             .reasoning_output_tokens
@@ -867,6 +908,174 @@ mod tests {
         format!(
             r#"{{"timestamp":"2026-01-01T00:00:00Z","type":"event_msg","payload":{{"type":"thread_settings_applied","thread_settings":{settings}}}}}"#
         )
+    }
+
+    fn cache_write_line(ts: &str, input: u64, cached: u64, writes: u64) -> String {
+        serde_json::json!({
+            "timestamp": ts, "type": "event_msg", "payload": {
+                "type": "token_count", "info": {"total_token_usage": {
+                    "input_tokens": input, "cached_input_tokens": cached,
+                    "cache_write_input_tokens": writes, "output_tokens": 50,
+                    "reasoning_output_tokens": 10, "total_tokens": input + 50
+                }}
+            }
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn cache_writes_are_disjoint_from_other_input_across_incremental_passes() {
+        let first = cache_write_line("2026-01-01T00:00:10Z", 100, 40, 20);
+        let mut extractor = CodexUsageExtractor::default();
+        let entries = extractor.extract_line(&first);
+        assert_eq!(
+            entries[0].tokens,
+            TokenCounts {
+                input: 40,
+                cache_read: 40,
+                cache_write: 20,
+                output: 50,
+                reasoning_output: Some(10),
+                total: 150,
+            }
+        );
+        let mut restored = CodexUsageExtractor::default();
+        assert!(restored.restore_state(&extractor.state_json().unwrap()));
+        assert!(restored.extract_line(&first).is_empty());
+        let next = restored.extract_line(&cache_write_line("2026-01-01T00:00:20Z", 300, 100, 50));
+        assert_eq!(
+            next[0].tokens,
+            TokenCounts {
+                input: 110,
+                cache_read: 60,
+                cache_write: 30,
+                output: 0,
+                reasoning_output: Some(0),
+                total: 200,
+            }
+        );
+    }
+
+    #[test]
+    fn per_response_cache_writes_are_not_replaced_by_cumulative_writes() {
+        let mut line: serde_json::Value =
+            serde_json::from_str(&cache_write_line("2026-01-01T00:00:10Z", 300, 100, 50)).unwrap();
+        line["payload"]["info"]["last_token_usage"] = serde_json::json!({
+            "input_tokens": 100, "cached_input_tokens": 40,
+            "cache_write_input_tokens": "20", "output_tokens": 50,
+            "reasoning_output_tokens": 10, "total_tokens": 150
+        });
+        let mut extractor = CodexUsageExtractor::default();
+        assert!(extractor.restore_state(r#"{"prev_totals":{"input_tokens":200,"cached_input_tokens":60,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":200}}"#));
+        let entries = extractor.extract_line(&line.to_string());
+        assert_eq!(entries[0].tokens.input, 40);
+        assert_eq!(entries[0].tokens.cache_write, 20);
+        assert_eq!(entries[0].tokens.total, 150);
+    }
+
+    #[test]
+    fn cache_writes_are_clamped_to_input_remaining_after_cache_reads() {
+        for (cached, writes, want_input, want_read, want_write) in [
+            (40, 200, 0, 40, 60),
+            (200, 20, 0, 100, 0),
+            (0, 0, 100, 0, 0),
+        ] {
+            let entries = CodexUsageExtractor::default().extract_line(&cache_write_line(
+                "2026-01-01T00:00:10Z",
+                100,
+                cached,
+                writes,
+            ));
+            assert_eq!(entries[0].tokens.input, want_input);
+            assert_eq!(entries[0].tokens.cache_read, want_read);
+            assert_eq!(entries[0].tokens.cache_write, want_write);
+            assert_eq!(entries[0].tokens.total, 150);
+        }
+    }
+
+    #[test]
+    fn cache_write_breakdown_keeps_the_legacy_entry_identity() {
+        let entries = [0, 20].map(|writes| {
+            CodexUsageExtractor::default()
+                .extract_line(&cache_write_line("2026-01-01T00:00:10Z", 100, 40, writes))
+                .remove(0)
+        });
+        assert_eq!(entries[0].entry_key, "codex:811e0f85b19ce75b");
+        assert_eq!(entries[0].entry_key, entries[1].entry_key);
+    }
+
+    #[test]
+    fn parent_prefix_cache_write_breakdown_keeps_the_legacy_replay_identity() {
+        let parent_line = cache_write_line("2026-01-01T00:00:10Z", 100, 40, 20);
+        let different_line = cache_write_line("2026-01-01T00:00:10Z", 100, 40, 30);
+        let parent = collect_parent_prefix(std::io::Cursor::new(&parent_line), i64::MAX).unwrap();
+        let different =
+            collect_parent_prefix(std::io::Cursor::new(&different_line), i64::MAX).unwrap();
+        assert_eq!(
+            parent, different,
+            "cache splits refine the same replay identity"
+        );
+        let mut child = CodexUsageExtractor::default();
+        child.extract_line(forked_child_line());
+        child.provide_parent_prefix(Some(parent));
+        assert!(child.extract_line(&parent_line).is_empty());
+        let own = child.extract_line(&cache_write_line("2026-01-09T02:16:45Z", 300, 100, 50));
+        assert_eq!(own[0].tokens.cache_write, 30);
+        assert_eq!(own[0].tokens.total, 200);
+    }
+
+    #[test]
+    fn old_state_does_not_recount_a_response_when_writes_become_visible() {
+        let old = r#"{"model":"gpt-5.1","prev_totals":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":150},"replay":{"kind":"done"}}"#;
+        let mut extractor = CodexUsageExtractor::default();
+        assert!(extractor.restore_state(old));
+        let persisted = extractor.state_json().unwrap();
+        assert!(extractor.restore_state(&persisted));
+        let mut repeated: serde_json::Value =
+            serde_json::from_str(&cache_write_line("2026-01-01T00:00:20Z", 100, 40, 20)).unwrap();
+        repeated["payload"]["info"]["last_token_usage"] =
+            repeated["payload"]["info"]["total_token_usage"].clone();
+        assert!(extractor.extract_line(&repeated.to_string()).is_empty());
+        // The repeat supplies the missing baseline for subsequent deltas.
+        let next = extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+        assert_eq!(next[0].tokens.cache_write, 30);
+        assert_eq!(next[0].tokens.input, 110);
+    }
+
+    #[test]
+    fn a_corrected_write_split_does_not_recount_the_response() {
+        let mut extractor = CodexUsageExtractor::default();
+        assert_eq!(
+            extractor
+                .extract_line(&cache_write_line("2026-01-01T00:00:10Z", 100, 40, 20))
+                .len(),
+            1
+        );
+        let mut corrected: serde_json::Value =
+            serde_json::from_str(&cache_write_line("2026-01-01T00:00:20Z", 100, 40, 30)).unwrap();
+        corrected["payload"]["info"]["last_token_usage"] =
+            corrected["payload"]["info"]["total_token_usage"].clone();
+        assert!(extractor.extract_line(&corrected.to_string()).is_empty());
+        let next = extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+        assert_eq!(next[0].tokens.cache_write, 20, "use the corrected baseline");
+        assert_eq!(next[0].tokens.input, 120);
+        assert_eq!(next[0].tokens.total, 200);
+    }
+
+    #[test]
+    fn old_state_does_not_assign_historical_writes_to_a_new_cumulative_delta() {
+        let old = r#"{"prev_totals":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":150}}"#;
+        let mut extractor = CodexUsageExtractor::default();
+        assert!(extractor.restore_state(old));
+        let next = extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+        // Without a previous write counter or an explicit last usage, the
+        // write split of this delta is unknown. Preserve the legacy split.
+        assert_eq!(next[0].tokens.cache_write, 0);
+        assert_eq!(next[0].tokens.input, 140);
+        assert_eq!(next[0].tokens.total, 200);
+        let later = extractor.extract_line(&cache_write_line("2026-01-01T00:00:40Z", 400, 140, 70));
+        assert_eq!(later[0].tokens.cache_write, 20);
+        assert_eq!(later[0].tokens.input, 40);
     }
 
     #[test]

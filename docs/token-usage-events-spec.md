@@ -192,6 +192,45 @@ replayed history, and a fork whose transcript ends with its first usage event
 still parked is released by an end-of-file flush once the burst window has
 passed in wall-clock time.
 
+## Codex cache writes
+
+Codex rollout `event_msg` / `token_count` usage includes
+`cache_write_input_tokens` alongside `cached_input_tokens`. Both are subsets
+of raw `input_tokens`. Extraction keeps cache reads, cache writes and remaining
+input disjoint, preserving reported `total_tokens`. Reasoning remains a subset
+of output. Malformed breakdowns are clamped to raw input, with reads taking
+priority over writes.
+
+The protocol and normalization are pinned to OpenAI Codex revision
+[`474d0572d3bd0ae6f75a88d350a17180ca628e74`](https://github.com/openai/codex/blob/474d0572d3bd0ae6f75a88d350a17180ca628e74/codex-rs/protocol/src/protocol.rs#L2627).
+The [Responses usage adapter](https://github.com/openai/codex/blob/474d0572d3bd0ae6f75a88d350a17180ca628e74/codex-rs/codex-api/src/sse/responses.rs#L131)
+maps the provider's `input_tokens_details.cache_write_tokens`, and the
+[statusline normalization](https://github.com/openai/codex/blob/474d0572d3bd0ae6f75a88d350a17180ca628e74/codex-rs/tui/src/chatwidget/statusline_state/usage.rs#L72)
+subtracts both cache classes from raw input.
+
+Cache writes contribute to the full input used to select the long-context
+pricing tier. They use the catalog's published write rate, or the selected
+input rate when no write rate is published. This retains the previous Codex
+input-rate estimate for unpriced writes.
+
+The write split refines an existing response rather than creating a new
+identity. Entry keys and fork-replay signatures retain their legacy fields,
+so re-reading an old transcript cannot create a second entry merely because
+writes are now recognized. Already stored entries are not retroactively
+reclassified. Persisted state from an older extractor has an unknown write
+baseline: a repeated legacy cumulative snapshot stays a repeat, and an
+advanced snapshot without `last_token_usage` preserves the old input split
+for that one delta while establishing the write baseline. An explicit
+`last_token_usage` supplies its own write count directly.
+
+Top-level `token_usage_record` is a separate per-response view, with
+`usage`, `turn_token_usage` and `thread_token_usage`. This extractor continues
+to consume the legacy view only. Summing both views would count a response
+twice. The [Codex response-completion path](https://github.com/openai/codex/blob/474d0572d3bd0ae6f75a88d350a17180ca628e74/codex-rs/core/src/session/turn.rs#L3863)
+still updates legacy usage and [emits `token_count`](https://github.com/openai/codex/blob/474d0572d3bd0ae6f75a88d350a17180ca628e74/codex-rs/core/src/session/turn.rs#L4096)
+alongside response records.
+Support for record-only rollouts is outside this change.
+
 ## Accepted limitations
 
 Reviewed decisions, accepted rather than accidental:
