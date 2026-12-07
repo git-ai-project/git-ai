@@ -2800,12 +2800,46 @@ struct FamilySequencerOrder {
 
 /// Only an immediately following checkpoint for this worktree can
 /// bound the commit. Never wait for a future checkpoint or consult HEAD.
+struct CheckpointBound<'a> {
+    sha: Box<str>,
+    alias: Option<(&'a crate::daemon::domain::NormalizedCommand, PathBuf)>,
+}
+
+impl CheckpointBound<'_> {
+    // Only on the side-effect worker, after dropping all shared locks.
+    fn resolve(self) -> Option<Box<str>> {
+        if let Some((command, alias)) = self.alias {
+            let worktree = command.worktree.as_deref()?;
+            if command.invoked_args.iter().any(|a| a == "--amend")
+                || !worktree.is_absolute()
+                || !alias.is_absolute()
+                || !run_blocking_side_effect(|| {
+                    Some(worktree.canonicalize().ok()? == alias.canonicalize().ok()?)
+                })?
+            {
+                return None;
+            }
+        }
+        Some(self.sha)
+    }
+}
+
+#[cfg(test)]
 fn following_checkpoint_base(
     command: &crate::daemon::domain::NormalizedCommand,
     file: &crate::commands::checkpoint_agent::orchestrator::CheckpointFile,
     head_after_ns: u64,
     received_at_ns: u64,
 ) -> Option<Box<str>> {
+    checkpoint_bound(command, file, head_after_ns, received_at_ns)?.resolve()
+}
+
+fn checkpoint_bound<'a>(
+    command: &'a crate::daemon::domain::NormalizedCommand,
+    file: &crate::commands::checkpoint_agent::orchestrator::CheckpointFile,
+    head_after_ns: u64,
+    received_at_ns: u64,
+) -> Option<CheckpointBound<'a>> {
     use crate::commands::checkpoint_agent::orchestrator::BaseCommit;
 
     if command.primary_command.as_deref() != Some("commit") || command.exit_code != 0 {
@@ -2817,12 +2851,18 @@ fn following_checkpoint_base(
         || command.started_at_ns > command.finished_at_ns
         || command.finished_at_ns >= u128::from(head_after_ns)
         || head_after_ns > received_at_ns
-        || command.worktree.as_deref() != Some(file.repo_work_dir.as_path())
     {
         return None;
     }
     match &file.base_commit {
-        BaseCommit::Sha(sha) if matches!(sha.len(), 40 | 64) => Some(sha.as_str().into()),
+        BaseCommit::Sha(sha) if matches!(sha.len(), 40 | 64) => {
+            let worktree = command.worktree.as_deref()?;
+            Some(CheckpointBound {
+                sha: sha.as_str().into(),
+                alias: (worktree != file.repo_work_dir)
+                    .then(|| (command, file.repo_work_dir.clone())),
+            })
+        }
         _ => None,
     }
 }
@@ -6087,7 +6127,7 @@ impl ActorDaemonCoordinator {
             else {
                 return None;
             };
-            following_checkpoint_base(
+            checkpoint_bound(
                 command,
                 request.files.first()?,
                 request.head_after_ns?.get(),
@@ -6095,7 +6135,7 @@ impl ActorDaemonCoordinator {
             )
         };
         if let Some(next) = next {
-            return bound(next);
+            return bound(next)?.resolve();
         }
         // The next checkpoint can have arrived while this batch was running.
         // Inspect only the admitted queue front, without popping or waiting.
@@ -6128,7 +6168,9 @@ impl ActorDaemonCoordinator {
                 return None;
             }
         }
-        bound(&slot.entry)
+        let candidate = bound(&slot.entry)?;
+        drop(map);
+        candidate.resolve()
     }
 
     async fn drain_ready_family_sequencer_entries_locked(
@@ -12181,6 +12223,34 @@ mod tests {
         cmd.started_at_ns = 1;
         file.repo_work_dir = "/linked-tree".into();
         assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        cmd.worktree = Some(tree.clone());
+        file.repo_work_dir = temp.path().join("other");
+        std::fs::create_dir(&file.repo_work_dir).unwrap();
+        assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
+        #[cfg(unix)]
+        {
+            file.repo_work_dir = temp.path().join("alias");
+            std::os::unix::fs::symlink(&tree, &file.repo_work_dir).unwrap();
+            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_some());
+            cmd.invoked_args.push("--amend".into());
+            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
+            cmd.invoked_args.pop();
+            std::fs::remove_dir(&tree).unwrap();
+            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
+        }
+        #[cfg(windows)]
+        {
+            file.repo_work_dir = tree.canonicalize().unwrap();
+            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_some());
+            file.repo_work_dir = temp.path().join("TREE");
+            assert_eq!(
+                following_checkpoint_base(&cmd, &file, 3, 4).is_some(),
+                file.repo_work_dir.exists()
+            );
+        }
     }
 
     fn test_rebase_command(

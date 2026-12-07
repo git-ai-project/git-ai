@@ -8859,11 +8859,24 @@ fn lagging_reflog_capture_keeps_repeated_subjects_with_their_checkpoints() {
             gate.path().to_str().unwrap(),
         ),
     ]);
+    #[cfg(unix)]
+    let alias = {
+        let root = gate.path().join("alias");
+        std::os::unix::fs::symlink(repo.path(), &root).unwrap();
+        root.join("file")
+    };
     let mut content = String::new();
     for i in 1..=5 {
         content.push_str(&format!("line {i}\n"));
         fs::write(repo.path().join("file"), &content).unwrap();
-        repo.git_ai_without_pre_sync_for_test(&["checkpoint", "mock_ai", "file"])
+        let path = "file";
+        #[cfg(unix)]
+        let path = if i % 2 == 0 {
+            alias.to_str().unwrap()
+        } else {
+            path
+        };
+        repo.git_ai_without_pre_sync_for_test(&["checkpoint", "mock_ai", path])
             .unwrap();
         repo.git_without_test_sync_for_test(&["add", "file"], &[])
             .unwrap();
