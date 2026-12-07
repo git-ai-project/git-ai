@@ -67,6 +67,60 @@ pub fn fetch_remote_from_args(
     })
 }
 
+/// The daemon only sees saved Git configuration. If the triggering push
+/// changed routing, its destination (or repository policy) may be different.
+pub(crate) fn overrides_push_destination(parsed: &ParsedGitInvocation) -> bool {
+    let mut args = parsed.global_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let option = match arg {
+            "-c" | "--config-env" => args.next(),
+            _ => arg
+                .strip_prefix("-c")
+                .or_else(|| arg.strip_prefix("--config-env=")),
+        };
+        let Some(option) = option else { continue };
+        // --config-env splits on the last '=' (the key can contain '=').
+        let key = if arg.starts_with("--config-env") {
+            option.rsplit_once('=')
+        } else {
+            option.split_once('=')
+        }
+        .map_or(option, |(key, _)| key)
+        .trim();
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let field = rest.rsplit('.').next().unwrap_or_default();
+        let selector = key.eq_ignore_ascii_case("remote.pushdefault")
+            || (section.eq_ignore_ascii_case("branch")
+                && (field.eq_ignore_ascii_case("pushremote")
+                    || field.eq_ignore_ascii_case("remote")));
+        if selector && !explicit_push_remote(&parsed.command_args).is_some_and(is_remote_name) {
+            return true;
+        }
+        if ["url", "alias", "include", "includeif"]
+            .iter()
+            .any(|s| section.eq_ignore_ascii_case(s))
+            || (section.eq_ignore_ascii_case("remote")
+                && ["url", "pushurl", "vcs", "mirror", "push"]
+                    .iter()
+                    .any(|s| field.eq_ignore_ascii_case(s)))
+            || key.eq_ignore_ascii_case("core.worktree")
+            || key.eq_ignore_ascii_case("extensions.worktreeconfig")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.', '/'])
+        && !name.contains([':', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 // In a successful push the first positional is the repository, even when
 // it looks like a refspec or an unknown insteadOf alias. It overrides --repo.
 // Never substitute the upstream for an explicit (possibly excluded) target.
@@ -126,12 +180,7 @@ fn unborn_push_remote(repository: &Repository, branch: &str) -> Option<String> {
         .or_else(|| value("remote.pushdefault"))
         .or_else(|| value(&format!("branch.{branch}.remote")))?;
     // Only a configured name, never a literal destination or guessed origin.
-    if name.is_empty()
-        || name.starts_with(['-', '.', '/'])
-        || name.contains([':', '\\'])
-        || name.chars().any(char::is_control)
-        || value(&format!("remote.{name}.url"))?.trim().is_empty()
-    {
+    if !is_remote_name(name) || value(&format!("remote.{name}.url"))?.trim().is_empty() {
         return None;
     }
     Some(name.to_owned())
@@ -415,7 +464,7 @@ fn notes_push_allowed(repo: &Repository, remote: &str, before_fetch: bool) -> bo
     if config.invalid_repository_policy {
         return false;
     }
-    let Ok(git_config) = repo.get_git_config_file() else {
+    let Ok(git_config) = repo.policy_git_config() else {
         return false;
     };
     let remotes = Repository::configured_remote_urls(&git_config, true);
@@ -883,6 +932,30 @@ mod tests {
         for uncertain in ["", "-option", ".", "not-a-remote"] {
             include(uncertain);
             assert!(remote().is_err());
+        }
+    }
+
+    #[test]
+    fn push_destination_overrides_do_not_replay_caller_configuration() {
+        for (global, changes_routing) in [
+            ("-c Remote.PushDefault=backup", true),
+            ("-cbranch.feature.a.pushRemote=backup", true),
+            ("--config-env=branch.main.remote=DEST", true),
+            ("--config-env remote.backup.url=DEST", true),
+            ("--config-env=remote.name=x.pushurl=DEST", true),
+            ("-c url.other.pushInsteadOf=origin", true),
+            ("-c includeIf.onbranch:main.path=other", true),
+            ("-c alias.publish=push", true),
+            ("-C repo -c color.ui=false -c push.default=current", false),
+            (
+                "-c remote.origin.prune=true -c branch.main.rebase=true",
+                false,
+            ),
+        ] {
+            let mut args: Vec<_> = global.split_whitespace().map(String::from).collect();
+            args.push("push".into());
+            let parsed = crate::git::cli_parser::parse_git_cli_args(&args);
+            assert_eq!(overrides_push_destination(&parsed), changes_routing);
         }
     }
 

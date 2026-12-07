@@ -496,7 +496,7 @@ fn resolve_target(target: PathBuf, cwd_hint: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn parse_alias_tokens(value: &str) -> Option<Vec<String>> {
+pub(super) fn parse_alias_tokens(value: &str) -> Option<Vec<String>> {
     let trimmed = value.trim_start();
     if trimmed.starts_with('!') {
         return None;

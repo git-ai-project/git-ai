@@ -1307,8 +1307,7 @@ fn parsed_invocation_for_normalized_command(
 
 fn apply_push_side_effect(
     worktree: &str,
-    command: Option<&str>,
-    args: &[String],
+    cmd: &crate::daemon::domain::NormalizedCommand,
 ) -> Result<(), GitAiError> {
     use crate::config::NotesBackendKind;
     use crate::git::cli_parser::is_dry_run;
@@ -1319,9 +1318,38 @@ fn apply_push_side_effect(
         return Ok(());
     }
 
+    // Normalized command args include expanded aliases, but not the
+    // caller's global overrides. Never replay arbitrary config in the daemon.
     let repo = find_repository_in_path(worktree)?;
-    let parsed = parsed_invocation_for_side_effect(command, args);
-
+    let mut parsed = parsed_invocation_for_normalized_command(cmd);
+    if parsed.command.as_deref() != Some("push") {
+        // Cached expansion also drops globals inside an alias. Accept
+        // only a direct alias consistent with fresh, branch-aware config.
+        let cfg = repo.policy_git_config()?;
+        let tokens = parsed
+            .command
+            .as_ref()
+            .and_then(|name| cfg.string(format!("alias.{name}").as_str()))
+            .and_then(|value| git_backend::parse_alias_tokens(&value.to_string()));
+        let Some(tokens) = tokens else {
+            tracing::info!("Skipping automatic notes push: unknown push alias");
+            return Ok(());
+        };
+        let mut alias = parse_git_cli_args(&tokens);
+        alias.command_args.extend(parsed.command_args);
+        if alias.command.as_deref() != Some("push") || alias.command_args != cmd.invoked_args {
+            tracing::info!("Skipping automatic notes push: uncertain push alias");
+            return Ok(());
+        }
+        alias.global_args.extend(parsed.global_args);
+        parsed = alias;
+    }
+    if crate::git::sync_authorship::overrides_push_destination(&parsed) {
+        tracing::info!(
+            "Skipping automatic notes push: command overrides destination configuration"
+        );
+        return Ok(());
+    }
     if is_dry_run(&parsed.command_args)
         || parsed
             .command_args
@@ -7587,11 +7615,7 @@ impl ActorDaemonCoordinator {
                         )?;
                     }
                     crate::daemon::domain::SemanticEvent::PushCompleted { .. } => {
-                        apply_push_side_effect(
-                            &worktree,
-                            cmd.invoked_command.as_deref(),
-                            &cmd.invoked_args,
-                        )?;
+                        apply_push_side_effect(&worktree, cmd)?;
                     }
                     crate::daemon::domain::SemanticEvent::CherryPickComplete {
                         original_head,

@@ -1285,10 +1285,12 @@ impl Repository {
         &self,
         include_all: bool,
     ) -> Result<Vec<(String, String)>, GitAiError> {
-        Ok(Self::configured_remote_urls(
-            &self.get_git_config_file()?,
-            include_all,
-        ))
+        let config = if include_all {
+            self.policy_git_config()?
+        } else {
+            self.get_git_config_file()?
+        };
+        Ok(Self::configured_remote_urls(&config, include_all))
     }
 
     pub(crate) fn configured_remote_urls(
@@ -1330,6 +1332,10 @@ impl Repository {
 
     pub(crate) fn get_git_config_file(&self) -> Result<gix_config::File<'static>, GitAiError> {
         git_config_file_for_repo_paths(self.path(), self.common_dir())
+    }
+
+    pub(crate) fn policy_git_config(&self) -> Result<gix_config::File<'static>, GitAiError> {
+        read_repo_git_config(self.path(), self.common_dir(), true)
     }
 
     /// Get config value for a given key as a String.
@@ -2292,6 +2298,16 @@ pub(crate) fn git_config_file_for_repo_paths(
     git_dir: &Path,
     git_common_dir: &Path,
 ) -> Result<gix_config::File<'static>, GitAiError> {
+    read_repo_git_config(git_dir, git_common_dir, false)
+}
+
+fn read_repo_git_config(
+    git_dir: &Path,
+    git_common_dir: &Path,
+    for_policy: bool,
+) -> Result<gix_config::File<'static>, GitAiError> {
+    use crate::git::fast_reader::{FastRefReader, HeadKind};
+
     let mut config =
         gix_config::File::from_globals().map_err(|e| GitAiError::GixError(e.to_string()))?;
 
@@ -2310,9 +2326,29 @@ pub(crate) fn git_config_file_for_repo_paths(
         ..Default::default()
     };
 
-    config
-        .resolve_includes(options)
-        .map_err(|e| GitAiError::GixError(e.to_string()))?;
+    // A nested include can introduce an onbranch condition too. Read
+    // this worktree's HEAD once, only for a policy that encounters includes.
+    let head = std::cell::OnceCell::new();
+    let resolve = |file: &mut gix_config::File<'static>| {
+        let mut options = options;
+        if for_policy
+            && (file.sections_by_name("include").is_some()
+                || file.sections_by_name("includeIf").is_some())
+        {
+            let unknown = || GitAiError::Generic("Unknown branch for repository policy".into());
+            match head.get_or_init(|| FastRefReader::new(git_dir, git_common_dir).try_read_head()) {
+                Some(HeadKind::Symbolic(name)) => {
+                    options.includes.conditional.branch_name =
+                        Some(name.as_str().try_into().map_err(|_| unknown())?);
+                }
+                Some(HeadKind::Detached(_)) => {}
+                None => return Err(unknown()),
+            }
+        }
+        file.resolve_includes(options)
+            .map_err(|e| GitAiError::GixError(e.to_string()))
+    };
+    resolve(&mut config)?;
 
     let local_config_path = git_common_dir.join("config");
     let local_config =
@@ -2324,9 +2360,7 @@ pub(crate) fn git_config_file_for_repo_paths(
         .unwrap_or(false);
 
     if let Some(mut local_config) = local_config {
-        local_config
-            .resolve_includes(options)
-            .map_err(|e| GitAiError::GixError(e.to_string()))?;
+        resolve(&mut local_config)?;
         config.append(local_config);
     }
 
@@ -2336,9 +2370,7 @@ pub(crate) fn git_config_file_for_repo_paths(
             &worktree_config_path,
             gix_config::Source::Worktree,
         )? {
-            worktree_config
-                .resolve_includes(options)
-                .map_err(|e| GitAiError::GixError(e.to_string()))?;
+            resolve(&mut worktree_config)?;
             config.append(worktree_config);
         }
     }
@@ -3343,6 +3375,15 @@ fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_cannot_ignore_branch_includes_when_head_is_a_reftable_placeholder() {
+        let repo = crate::git::test_utils::TmpRepo::new().unwrap();
+        repo.git_command(&["config", "includeIf.onbranch:main.path", "policy"])
+            .unwrap();
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        assert!(repo.gitai_repo().policy_git_config().is_err());
+    }
 
     fn explicit_command_env(cmd: &Command, key: &str) -> Option<Option<String>> {
         cmd.get_envs()

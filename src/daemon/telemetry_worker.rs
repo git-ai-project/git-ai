@@ -1279,19 +1279,11 @@ pub(crate) fn metric_filter(config: &Config) -> impl FnMut(&MetricEvent) -> bool
             }
             return allowed;
         }
-        // Untagged repository events must also pass the allowlist. General
-        // telemetry (e.g. hook installation) need not belong to a repository.
-        let repo_scoped = [
-            MetricEventId::Committed,
-            MetricEventId::RewriteCommitted,
-            MetricEventId::Checkpoint,
-            MetricEventId::SessionEvent,
-            MetricEventId::OtelTrace,
-            MetricEventId::TokenUsage,
-        ]
-        .into_iter()
-        .any(|id| event.event_id == id as u16);
-        !repo_scoped || config.is_allowed_repository_with_remotes(None)
+        // Only known global telemetry is exempt from the allowlist.
+        // Agent usage can contain a branch even without a repository URL.
+        event.event_id == MetricEventId::InstallHooks as u16
+            || event.event_id == MetricEventId::DaemonIngestAnomaly as u16
+            || config.is_allowed_repository_with_remotes(None)
     }
 }
 

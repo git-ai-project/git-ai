@@ -8505,6 +8505,157 @@ fn repository_filter_blocks_new_notes_and_commit_metrics_after_config_change() {
 }
 
 #[test]
+fn push_overrides_never_send_notes_to_the_saved_destination() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let backup = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(backup.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &origin]).unwrap();
+    repo.git_og(&["remote", "add", "backup", &other]).unwrap();
+    repo.git_og(&["config", "remote.pushDefault", "origin"])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"allow_repositories":[origin]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "test\n").unwrap();
+    repo.stage_all_and_commit("initial").unwrap();
+    let branch = repo.git_og(&["symbolic-ref", "HEAD"]).unwrap();
+    let branch = branch.trim();
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    let local = repo.git_og(&notes).unwrap();
+    for head in [branch, "refs/heads/unborn"] {
+        repo.git_og(&["symbolic-ref", "HEAD", head]).unwrap();
+        repo.git(&["-c", "remote.pushDefault=backup", "push", "--all"])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(
+            backup.git_og(&["rev-parse", branch]).unwrap(),
+            repo.git_og(&["rev-parse", branch]).unwrap()
+        );
+        assert!(backup.git_og(&notes).is_err());
+        assert!(
+            allowed.git_og(&notes).is_err(),
+            "sent notes to the wrong remote"
+        );
+    }
+    repo.git_with_env(
+        &[
+            "--config-env=remote.origin.pushurl=BACKUP",
+            "push",
+            "--all",
+            "origin",
+        ],
+        &[("BACKUP", &other)],
+        None,
+    )
+    .unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err());
+    assert!(backup.git_og(&notes).is_err());
+    repo.git_og(&["config", "alias.publish", "push --all"])
+        .unwrap();
+    repo.git(&["-c", "alias.publish=push --all backup", "publish"])
+        .unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err());
+    assert!(backup.git_og(&notes).is_err());
+    // Alias expansion hides global arguments from normalized command args.
+    repo.git_og(&[
+        "config",
+        "alias.publish",
+        "-c remote.pushDefault=backup push --all",
+    ])
+    .unwrap();
+    repo.git(&["publish"]).unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err(), "alias redirected the push");
+    assert!(backup.git_og(&notes).is_err());
+    repo.git_og(&["config", "alias.publish", "push --all"])
+        .unwrap();
+    // An explicit remote beats a default selector, but not a URL override.
+    repo.git(&["-c", "remote.pushDefault=backup", "push", "--all", "origin"])
+        .unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+    allowed
+        .git_og(&["update-ref", "-d", "refs/notes/ai"])
+        .unwrap();
+    repo.git(&[
+        "-c",
+        "color.ui=false",
+        "-c",
+        "push.default=current",
+        "publish",
+    ])
+    .unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+}
+
+#[test]
+fn repository_exclusions_follow_nested_onbranch_fetch_urls() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let denied = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(denied.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &origin]).unwrap();
+    repo.git_og(&["config", "remote.origin.pushurl", &origin])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"exclude_repositories":[other]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "test\n").unwrap();
+    repo.stage_all_and_commit("initial").unwrap();
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    let local = repo.git_og(&notes).unwrap();
+    let branch = repo.git_og(&["branch", "--show-current"]).unwrap();
+    let branch = branch.trim();
+    repo.git_og(&["config", "include.path", "outer"]).unwrap();
+    repo.git_og(&[
+        "config",
+        "--file",
+        ".git/outer",
+        &format!("includeIf.onbranch:{branch}.path"),
+        "inner",
+    ])
+    .unwrap();
+    for alias in ["origin", "secondary"] {
+        fs::write(repo.path().join(".git/inner"), "").unwrap();
+        repo.git_og(&[
+            "config",
+            "--file",
+            ".git/inner",
+            &format!("remote.{alias}.url"),
+            &other,
+        ])
+        .unwrap();
+        repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+        repo.sync_daemon();
+        assert!(
+            allowed.git_og(&notes).is_err(),
+            "ignored an excluded {alias} URL"
+        );
+        assert!(denied.git_og(&notes).is_err());
+    }
+    // The same policy applies to local recording, not just note exports.
+    fs::write(repo.path().join("file"), "next\n").unwrap();
+    repo.git(&["add", "file"]).unwrap();
+    repo.git(&["commit", "-m", "excluded branch"]).unwrap();
+    repo.sync_daemon();
+    assert_eq!(repo.git_og(&notes).unwrap(), local);
+    repo.git_og(&["checkout", "-b", "different"]).unwrap();
+    repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+}
+
+#[test]
 fn repository_filter_checks_each_notes_push_destination() {
     let repo = TestRepo::new_with_daemon_env(&[]);
     let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
@@ -8780,6 +8931,30 @@ fn check_filtered_metrics(manual: bool) {
             git_ai::metrics::InstallHooksValues::new(),
             EventAttributes::with_version("install-hooks").to_sparse(),
         ),
+        MetricEvent::from_values(
+            git_ai::metrics::AgentUsageValues::new(),
+            EventAttributes::with_version("test")
+                .branch("untagged-agent-branch")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::AgentUsageValues::new(),
+            EventAttributes::with_version("test")
+                .repo_url("https://github.com/acme/public")
+                .branch("allowed-agent-branch")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::events::DaemonIngestAnomalyValues::new(0, 0, 1, 0),
+            EventAttributes::with_version("ingest-counts").to_sparse(),
+        ),
+        MetricEvent {
+            event_id: u16::MAX,
+            ..MetricEvent::from_values(
+                git_ai::metrics::AgentUsageValues::new(),
+                EventAttributes::with_version("untagged-future").to_sparse(),
+            )
+        },
     ];
     let serialized_events = events
         .iter()
@@ -8794,7 +8969,7 @@ fn check_filtered_metrics(manual: bool) {
     if manual {
         flush().unwrap();
     } else {
-        assert!(flush().is_err_and(|e| e.contains("8 metrics, 0 notes remaining")));
+        assert!(flush().is_err_and(|e| e.contains("12 metrics, 0 notes remaining")));
     }
     let mut metrics_db = MetricsDatabase::open_at_path(&metrics_db_path).unwrap();
     assert_eq!(metrics_db.status().unwrap().pending_retryable, events.len());
@@ -8821,7 +8996,11 @@ fn check_filtered_metrics(manual: bool) {
     assert!(!uploaded_requests.contains("untagged-commit"));
     assert!(!uploaded_requests.contains("excluded-commit"));
     assert!(!uploaded_requests.contains("untagged-trace"));
-    assert_eq!(status.delivered, 9);
+    assert!(!uploaded_requests.contains("untagged-agent-branch"));
+    assert!(uploaded_requests.contains("allowed-agent-branch"));
+    assert!(uploaded_requests.contains("ingest-counts"));
+    assert!(!uploaded_requests.contains("untagged-future"));
+    assert_eq!(status.delivered, 13);
 }
 
 /// TokenUsage events are transcript-derived like SessionEvents and get the
