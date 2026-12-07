@@ -1,5 +1,6 @@
 use crate::config;
 use crate::error::GitAiError;
+use crate::git::fast_reader::HeadKind;
 use crate::git::repo_state::{
     common_dir_for_git_dir, git_dir_for_worktree, is_valid_git_dir, worktree_root_for_path,
 };
@@ -2366,7 +2367,11 @@ fn unknown_policy_branch() -> GitAiError {
     GitAiError::Generic("Unknown branch for repository policy".into())
 }
 
-type WorktreeBranches = HashMap<PathBuf, Option<String>>;
+#[derive(Default)]
+struct WorktreeBranches {
+    main: Option<HeadKind>,
+    linked: HashMap<PathBuf, HeadKind>,
+}
 
 /// Ephemeral to one mixed checkpoint. Probe a whole reftable family once,
 /// never once per worktree. Fail closed beyond two unrelated families.
@@ -2375,47 +2380,57 @@ pub(crate) struct CheckpointBranches(HashMap<PathBuf, WorktreeBranches>);
 
 impl CheckpointBranches {
     fn lookup(&mut self, repo: &Repository) -> Result<Option<String>, GitAiError> {
-        if self.0.len() >= 2 && !self.0.contains_key(repo.common_dir()) {
+        // Relative .git links and symlinked ancestors can spell the same
+        // family differently. Normalize only on this reftable batch path.
+        let common = repo.common_dir().canonicalize()?;
+        if self.0.len() >= 2 && !self.0.contains_key(&common) {
             return Err(unknown_policy_branch());
         }
-        let branches = self
-            .0
-            .entry(repo.common_dir().to_owned())
-            .or_insert_with(|| {
-                // Cache failures too, so a broken family cannot cause repeated spawns.
-                let load = || {
-                    let args = [
-                        "--git-dir",
-                        repo.path().to_str()?,
-                        "worktree",
-                        "list",
-                        "--porcelain",
-                        "-z",
-                    ]
-                    .map(String::from);
-                    let output = exec_git(&args).ok()?;
-                    worktree_branches(std::str::from_utf8(&output.stdout).ok()?)
-                };
-                load().unwrap_or_default()
-            });
-        let exact = branches.get(&repo.workdir);
-        let canonical = branches.get(&repo.canonical_workdir);
-        if exact.is_some() && canonical.is_some() && exact != canonical {
-            return Err(unknown_policy_branch());
+        let main = repo.path() == repo.common_dir() || repo.path().canonicalize()? == common;
+        let branches = self.0.entry(common).or_insert_with(|| {
+            // Cache failures too, so a broken family cannot cause repeated spawns.
+            let load = || {
+                let args = [
+                    "--git-dir",
+                    repo.path().to_str()?,
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                    "-z",
+                ]
+                .map(String::from);
+                let output = exec_git(&args).ok()?;
+                worktree_branches(std::str::from_utf8(&output.stdout).ok()?)
+            };
+            load().unwrap_or_default()
+        });
+        let head = if main {
+            // Git lists the main worktree first. With --separate-git-dir
+            // its path may identify the Git directory, not the checkout.
+            branches.main.as_ref()
+        } else {
+            let exact = branches.linked.get(&repo.workdir);
+            let canonical = branches.linked.get(&repo.canonical_workdir);
+            if exact.is_some() && canonical.is_some() && exact != canonical {
+                return Err(unknown_policy_branch());
+            }
+            exact.or(canonical)
+        };
+        match head {
+            Some(HeadKind::Symbolic(name)) => Ok(Some(name.clone())),
+            Some(HeadKind::Detached(_)) => Ok(None),
+            None => Err(unknown_policy_branch()),
         }
-        exact
-            .or(canonical)
-            .cloned()
-            .ok_or_else(unknown_policy_branch)
     }
 }
 
 fn worktree_branches(output: &str) -> Option<WorktreeBranches> {
-    let mut branches = WorktreeBranches::new();
-    for record in output.strip_suffix("\0\0")?.split("\0\0") {
+    let mut branches = WorktreeBranches::default();
+    let mut seen = HashSet::new();
+    for (index, record) in output.strip_suffix("\0\0")?.split("\0\0").enumerate() {
         let mut fields = record.split('\0');
         let root = Path::new(fields.next()?.strip_prefix("worktree ")?);
-        if !root.is_absolute() {
+        if !root.is_absolute() || !seen.insert(root) {
             return None;
         }
         let Some(oid) = fields.next()?.strip_prefix("HEAD ") else {
@@ -2432,14 +2447,16 @@ fn worktree_branches(output: &str) -> Option<WorktreeBranches> {
             if !name.starts_with("refs/heads/") || name == REFTABLE_HEAD {
                 continue;
             }
-            Some(name.to_owned())
+            HeadKind::Symbolic(name.to_owned())
         } else if state == "detached" && oid.bytes().any(|b| b != b'0') {
-            None
+            HeadKind::Detached(oid.to_owned())
         } else {
             continue;
         };
-        if branches.insert(root.to_owned(), branch).is_some() {
-            return None; // ambiguous worktree identity
+        if index == 0 {
+            branches.main = Some(branch);
+        } else {
+            branches.linked.insert(root.to_owned(), branch);
         }
     }
     Some(branches)
@@ -3570,9 +3587,39 @@ mod tests {
         let zero = "0".repeat(40);
         let record = |field| format!("worktree {root}\0HEAD {zero}\0{field}\0\0");
         let valid = record("branch refs/heads/main");
-        assert!(worktree_branches(&valid).unwrap().contains_key(&path));
-        assert!(worktree_branches(&record("detached")).unwrap().is_empty());
+        assert!(worktree_branches(&valid).unwrap().main.is_some());
+        assert!(
+            worktree_branches(&record("detached"))
+                .unwrap()
+                .main
+                .is_none()
+        );
         assert!(worktree_branches(&(valid.clone() + &valid)).is_none());
+    }
+
+    #[test]
+    fn reftable_batch_recognizes_a_separate_main_git_dir() {
+        let tmp = crate::git::test_utils::TmpRepo::new().unwrap();
+        if tmp.gitai_repo().git_version().unwrap() < (2, 45, 0) {
+            return;
+        }
+        tmp.git_command(&[
+            "init",
+            "--ref-format=reftable",
+            "--separate-git-dir=metadata",
+            "-b",
+            "topic",
+            "checkout",
+        ])
+        .unwrap();
+        let repo = discover_repository_in_path_no_git_exec(&tmp.path().join("checkout")).unwrap();
+        assert_eq!(
+            CheckpointBranches::default()
+                .lookup(&repo)
+                .unwrap()
+                .as_deref(),
+            Some("refs/heads/topic")
+        );
     }
 
     #[test]
@@ -3615,6 +3662,16 @@ mod tests {
         assert_eq!(repo.tracking_urls(Some(&mut batch)).unwrap(), main); // unborn
         tmp.git_command(&["-C", "tables", "commit", "--allow-empty", "-m", "seed"])
             .unwrap();
+        // Git >= 2.48 can give the same family a different spelling
+        // (linked/../tables/.git) at every linked checkout.
+        tmp.git_command(&[
+            "-C",
+            "tables",
+            "config",
+            "worktree.useRelativePaths",
+            "true",
+        ])
+        .unwrap();
         tmp.git_command(&[
             "-C",
             "tables",
@@ -3633,6 +3690,13 @@ mod tests {
             urls(&linked)
         );
         assert_eq!(repo.tracking_urls(Some(&mut batch)).unwrap(), main);
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let via_alias = discover_repository_in_path_no_git_exec(&alias).unwrap();
+            assert_eq!(via_alias.tracking_urls(Some(&mut batch)).unwrap(), main);
+        }
         assert_eq!(batch.0.len(), 1);
         let push = crate::git::cli_parser::parse_git_cli_args(&["push".into()]);
         assert_eq!(
@@ -3646,7 +3710,7 @@ mod tests {
         assert_eq!(linked.tracking_urls(Some(&mut batch)).unwrap(), main);
         batch.0.clear();
         for other in ["first", "second"] {
-            batch.0.insert(other.into(), HashMap::new());
+            batch.0.insert(other.into(), WorktreeBranches::default());
         }
         assert!(repo.tracking_urls(Some(&mut batch)).is_err());
 
