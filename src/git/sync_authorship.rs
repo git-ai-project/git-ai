@@ -236,16 +236,12 @@ pub fn fetch_authorship_notes(
         tracking_ref
     );
 
-    // Fetch notes to tracking ref with explicit refspec.
-    // If the remote does not have refs/notes/ai yet, treat that as NotFound.
-    let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
-
     // Build the internal authorship fetch with explicit flags and disabled hooks.
     // IMPORTANT: use repository.global_args_for_exec() to ensure -C flag is present for bare repos.
     let fetch_authorship = build_authorship_fetch_args(
         repository.global_args_for_exec(),
         remote_name,
-        &fetch_refspec,
+        &tracking_ref,
     );
 
     tracing::debug!("fetch command: {:?}", fetch_authorship);
@@ -378,12 +374,10 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
 /// Fetch remote notes into a tracking ref and merge into local refs/notes/ai.
 fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
     let tracking_ref = tracking_ref_for_remote(remote_name);
-    let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
-
     let fetch_args = build_authorship_fetch_args(
         repository.global_args_for_exec(),
         remote_name,
-        &fetch_refspec,
+        &tracking_ref,
     );
 
     tracing::debug!("pre-push authorship fetch: {:?}", &fetch_args);
@@ -496,20 +490,22 @@ fn with_disabled_hooks(mut args: Vec<String>) -> Vec<String> {
 pub(crate) fn build_authorship_fetch_args(
     global_args: Vec<String>,
     remote_name: &str,
-    fetch_refspec: &str,
+    tracking_ref: &str,
 ) -> Vec<String> {
     let mut args = with_disabled_hooks(global_args);
-    args.push("fetch".to_string());
-    args.push("--no-tags".to_string());
-    args.push("--recurse-submodules=no".to_string());
-    args.push("--no-write-fetch-head".to_string());
-    args.push("--no-write-commit-graph".to_string());
-    args.push("--no-auto-maintenance".to_string());
-    // Only update the explicit tracking ref. A configured mirror of refs/notes/*
-    // could overwrite refs/notes/ai before we merge or filter incoming notes.
-    args.push("--refmap=".to_string());
-    args.push(remote_name.to_string());
-    args.push(fetch_refspec.to_string());
+    args.extend([
+        "fetch".into(),
+        "--no-tags".into(),
+        "--recurse-submodules=no".into(),
+        "--no-write-fetch-head".into(),
+        "--no-write-commit-graph".into(),
+        "--no-auto-maintenance".into(),
+        // A configured mirror could overwrite local notes before we merge
+        // or filter them. Update only the explicit tracking ref.
+        "--refmap=".into(),
+        remote_name.into(),
+        format!("+refs/notes/ai:{tracking_ref}"),
+    ]);
     args
 }
 
@@ -650,7 +646,7 @@ mod tests {
         let args = build_authorship_fetch_args(
             vec!["-C".to_string(), "/tmp/repo".to_string()],
             "origin",
-            "+refs/notes/ai:refs/notes/ai-remote/origin",
+            "refs/notes/ai-remote/origin",
         );
 
         assert!(
@@ -658,6 +654,10 @@ mod tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
         assert!(args.contains(&"fetch".to_string()));
+        assert_eq!(
+            args.last().unwrap(),
+            "+refs/notes/ai:refs/notes/ai-remote/origin"
+        );
     }
 
     #[test]

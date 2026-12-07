@@ -594,9 +594,8 @@ impl CiContext {
         }
 
         // Fetch notes from the fork URL into a tracking ref
-        let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
         let fetch_args =
-            build_authorship_fetch_args(repo.global_args_for_exec(), fork_url, &fetch_refspec);
+            build_authorship_fetch_args(repo.global_args_for_exec(), fork_url, tracking_ref);
         exec_git(&fetch_args)?;
 
         Ok(true)
