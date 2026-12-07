@@ -53,6 +53,7 @@ pub fn handle_git_ai(args: &[String]) {
             | "install"
             | "uninstall"
             | "uninstall-hooks"
+            | "metrics-db"
             | "usage"
     );
     if needs_daemon {
@@ -188,6 +189,12 @@ pub fn handle_git_ai(args: &[String]) {
         }
         "upgrade" => {
             commands::upgrade::run_with_args(&args[1..]);
+        }
+        "metrics-db" => {
+            if let Err(error) = commands::metrics_db::handle(&args[1..]) {
+                eprintln!("metrics-db: {error}");
+                std::process::exit(1);
+            }
         }
         "flush-metrics-db" => {
             commands::flush_metrics_db::handle_flush_metrics_db(&args[1..]);
@@ -332,6 +339,7 @@ fn print_help() {
     eprintln!("    human [pathspecs...]             Untracked/legacy human checkpoint");
     eprintln!("    mock_ai [pathspecs...]           Test preset accepting optional file pathspecs");
     eprintln!("    mock_known_human [pathspecs...]  Test preset for KnownHuman checkpoints");
+    eprintln!("  metrics-db         Show disk usage or compact the metrics database offline");
     eprintln!("  log [args...]      Show commit log with AI authorship stats");
     eprintln!("                        Use --raw or --notes to include raw authorship note data");
     eprintln!("  blame <file>       Git blame with AI authorship overlay");

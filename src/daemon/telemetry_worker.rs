@@ -769,6 +769,8 @@ async fn telemetry_flush_loop(
         // Flush in a blocking task since the underlying HTTP clients are synchronous.
         let daemon_id_for_flush = daemon_id.clone();
         let flush_started_at = std::time::Instant::now();
+        let prune = flush_mode == FlushMode::Periodic
+            && metrics_persist_tx.capacity() == metrics_persist_tx.max_capacity();
         let flush_result = tokio::task::spawn_blocking(move || {
             #[cfg(feature = "test-support")]
             maybe_stall_telemetry_upload_for_test();
@@ -777,6 +779,9 @@ async fn telemetry_flush_loop(
             // so a backfill's emission volume cannot saturate cores; awaited
             // flushes drain at full speed for the `git-ai await` barrier.
             let pace = flush_mode == FlushMode::Periodic;
+            if prune {
+                MetricsDatabase::prune_if_idle();
+            }
             let requeue_daemon_logs = if let Some(snapshot) = snapshot {
                 flush_telemetry_batch(snapshot, &daemon_id_for_flush, pace)
             } else {

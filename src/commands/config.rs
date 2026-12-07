@@ -125,6 +125,12 @@ fn print_config_help() {
     println!("  max_checkpoint_file_size_bytes      Per-file checkpoint content limit in bytes");
     println!("  max_checkpoint_total_size_bytes     Per-checkpoint content limit in bytes");
     println!("  max_checkpoint_total_lines          Per-checkpoint content limit in lines");
+    println!("  metrics_retention_days      Metric history window (1-365 days; default 365)");
+    println!("  metrics_max_size_mb         Soft live metrics target in MiB (default off)");
+    println!(
+        "  metrics_discard_unsent_sessions   Purge local sessions while signed out (default false)"
+    );
+    println!("    See git-ai metrics-db --help for offline space recovery and unsent events.");
     println!("  daemon_memory_limit_mb               Daemon peak-RSS limit in MiB");
     println!("  custom_attributes            Custom telemetry attributes, string->string (object)");
     println!("  git_ai_hooks                 Hook name -> shell commands map (object)");
@@ -314,6 +320,19 @@ fn show_all_config() -> Result<(), String> {
         .unwrap(),
     );
 
+    effective_config.insert(
+        "metrics_discard_unsent_sessions".to_string(),
+        file_config.metrics_discard_unsent_sessions()?.into(),
+    );
+    effective_config.insert(
+        "metrics_max_size_mb".to_string(),
+        file_config.metrics_max_size_mb()?.into(),
+    );
+    effective_config.insert(
+        "metrics_retention_days".to_string(),
+        file_config.metrics_retention_days()?.into(),
+    );
+
     // Booleans with runtime values
     effective_config.insert(
         "telemetry_oss_disabled".to_string(),
@@ -500,6 +519,11 @@ fn get_config_value(key: &str) -> Result<(), String> {
                     .unwrap_or_default(),
             )
             .unwrap(),
+            "metrics_discard_unsent_sessions" => {
+                file_config.metrics_discard_unsent_sessions()?.into()
+            }
+            "metrics_max_size_mb" => file_config.metrics_max_size_mb()?.into(),
+            "metrics_retention_days" => file_config.metrics_retention_days()?.into(),
             "telemetry_oss_disabled" => Value::Bool(runtime_config.is_telemetry_oss_disabled()),
             "telemetry_enterprise_dsn" => {
                 if let Some(ref dsn) = file_config.telemetry_enterprise_dsn {
@@ -732,6 +756,39 @@ fn set_config_value(key: &str, value: &str, add_mode: bool) -> Result<(), String
                 )?;
                 crate::config::save_file_config(&file_config)?;
                 log_array_changes(&added, add_mode);
+            }
+            "metrics_discard_unsent_sessions" => {
+                let enabled = value
+                    .parse::<bool>()
+                    .map_err(|_| format!("{key} must be true or false"))?;
+                file_config.metrics_discard_unsent_sessions = Some(enabled.into());
+                crate::config::save_file_config(&file_config)?;
+                println!("[{key}]: {enabled}");
+                if enabled {
+                    println!(
+                        "While signed out, older unsent sessions can be permanently lost, even for future uploads."
+                    );
+                }
+            }
+            "metrics_max_size_mb" | "metrics_retention_days" => {
+                let n = value
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| format!("{key} must be a positive integer"))?;
+                if key == "metrics_retention_days" {
+                    if n > 365 {
+                        return Err("metrics_retention_days must be between 1 and 365".into());
+                    }
+                    file_config.metrics_retention_days = Some(n);
+                } else {
+                    file_config.metrics_max_size_mb = Some(n);
+                }
+                crate::config::save_file_config(&file_config)?;
+                println!("[{key}]: {n}");
+                println!(
+                    "For disk space recovery and unsent events, see git-ai metrics-db --help."
+                );
             }
             "telemetry_oss" => {
                 file_config.telemetry_oss = Some(value.to_string());
@@ -1152,6 +1209,17 @@ fn unset_config_value(key: &str) -> Result<(), String> {
                 if let Some(items) = old_values {
                     log_array_removals(&items);
                 }
+            }
+            "metrics_max_size_mb"
+            | "metrics_retention_days"
+            | "metrics_discard_unsent_sessions" => {
+                match key {
+                    "metrics_retention_days" => file_config.metrics_retention_days = None,
+                    "metrics_max_size_mb" => file_config.metrics_max_size_mb = None,
+                    _ => file_config.metrics_discard_unsent_sessions = None,
+                }
+                crate::config::save_file_config(&file_config)?;
+                println!("Reset {key}");
             }
             "telemetry_oss" => {
                 let old_value = file_config.telemetry_oss.take();

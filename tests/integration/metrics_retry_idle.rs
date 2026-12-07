@@ -5,6 +5,283 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+#[test]
+fn metrics_db_offline_compact_reclaims_legacy_pages_preserving_pending_uploads() {
+    use crate::repos::test_repo::DaemonTestScope;
+    use git_ai::metrics::db::MetricsDatabase;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    let env = [
+        ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "30"),
+    ];
+    let compact = || repo.git_ai_with_env(&["metrics-db", "compact"], &env);
+    let status = || repo.git_ai_with_env(&["metrics-db", "status"], &env);
+    drop(MetricsDatabase::open_at_path(&path).unwrap());
+    let db = open_with_memory_limits(&path).unwrap();
+    db.execute_batch(
+        r#"PRAGMA auto_vacuum=NONE; VACUUM;
+        INSERT INTO metrics(event_json, event_kind, event_ts, delivered_ts)
+          VALUES ('"' || hex(zeroblob(2000000)) || '"', 5, 1, 2);
+        INSERT INTO metrics(event_json, event_kind, event_ts, attempts)
+          VALUES ('"pending"', 5, unixepoch(), 2);
+        PRAGMA wal_checkpoint(TRUNCATE); BEGIN IMMEDIATE;"#,
+    )
+    .unwrap();
+    let before = fs::metadata(&path).unwrap().len();
+    assert!(status().unwrap().contains("WAL"));
+    assert!(compact().is_err(), "must not contend with another writer");
+    db.execute_batch("ROLLBACK; BEGIN; SELECT * FROM schema_metadata;")
+        .unwrap();
+    assert!(compact().is_err(), "must not compact behind a reader");
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM metrics", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    drop(db);
+    assert!(
+        repo.git_ai_with_env(&["metrics-db", "compact", "--force"], &env)
+            .is_err()
+    );
+    compact().unwrap();
+    let wal = fs::metadata(dir.path().join("metrics.db-wal")).map_or(0, |f| f.len());
+    assert!(fs::metadata(&path).unwrap().len() + wal < before / 2);
+    let db = open_with_memory_limits(&path).unwrap();
+    let preserved: i64 = db.query_row(
+        "SELECT count(*) FROM metrics WHERE id=2 AND delivered_ts IS NULL AND attempts=2 AND event_json='\"pending\"'",
+        [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(preserved, 1);
+    assert_eq!(
+        db.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    db.execute_batch("UPDATE schema_metadata SET value='999' WHERE key='version'")
+        .unwrap();
+    drop(db);
+    assert!(
+        compact()
+            .unwrap_err()
+            .contains("Unsupported metrics schema")
+    );
+}
+
+#[test]
+fn metrics_db_expires_history_before_discarding_sessions_for_space() {
+    use crate::repos::test_repo::DaemonTestScope;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let path = repo.test_home_path().join(".git-ai/internal/metrics-db");
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    let db = open_with_memory_limits(&path).unwrap();
+    // Late arrivals (e.g. a transcript backfill) need not be in event-time order.
+    db.execute_batch(
+        "INSERT INTO metrics(event_json, event_kind, event_ts, attempts) VALUES
+            (zeroblob(600000), 5, unixepoch() - 8 * 86400, 0),
+            (zeroblob(600000), 5, unixepoch() - 31 * 86400, 0),
+            ('retry', 5, 1, 1),
+            ('other', 1, 1, 0);
+         INSERT INTO metrics(event_json, event_kind, event_ts, next_retry_at)
+            VALUES ('scheduled', 5, 1, unixepoch() + 60);",
+    )
+    .unwrap();
+    drop(db);
+    repo.git_ai(&["config", "set", "metrics_retention_days", "30"])
+        .unwrap();
+    repo.git_ai(&["config", "set", "metrics_max_size_mb", "1"])
+        .unwrap();
+    let compact = |api_key, discard| {
+        let mut args = vec!["metrics-db", "compact"];
+        if discard {
+            args.push("--discard-unsent-sessions");
+        }
+        repo.git_ai_with_env(
+            &args,
+            &[
+                ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+                ("GIT_AI_API_KEY", api_key),
+                ("GIT_AI_API_BASE_URL", git_ai::config::DEFAULT_API_BASE_URL),
+            ],
+        )
+    };
+    assert!(compact("fixture", true).is_err());
+    assert!(compact("", false).unwrap().contains("Removed 0 rows"));
+    let credentials = path.with_file_name("credentials");
+    fs::write(&credentials, "unreadable").unwrap();
+    assert!(compact("", true).is_err());
+    fs::remove_file(credentials).unwrap();
+    let signed_out = compact("", true).unwrap();
+    assert!(signed_out.contains("Removed 1 rows"), "{signed_out}");
+    let ids: String = open_with_memory_limits(&path)
+        .unwrap()
+        .query_row(
+            "SELECT group_concat(id) FROM (SELECT id FROM metrics ORDER BY id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ids, "1,3,4,5");
+}
+
+#[test]
+#[cfg(unix)]
+fn metrics_db_does_not_treat_a_broken_config_link_as_signed_out() {
+    use crate::repos::test_repo::DaemonTestScope;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let path = repo.test_home_path().join(".git-ai/internal/metrics-db");
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    open_with_memory_limits(&path)
+        .unwrap()
+        .execute_batch("INSERT INTO metrics(event_json, event_kind, event_ts) VALUES ('{}', 5, 1)")
+        .unwrap();
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    fs::rename(&config, config.with_extension("original")).unwrap();
+    std::os::unix::fs::symlink("unavailable.json", &config).unwrap();
+    let error = repo
+        .git_ai_with_env(
+            &["metrics-db", "compact"],
+            &[
+                ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+                ("GIT_AI_METRICS_RETENTION_DAYS", "1"),
+            ],
+        )
+        .unwrap_err();
+    assert!(error.contains("Cannot read metrics policy"));
+}
+
+#[test]
+fn metrics_db_compact_refuses_live_daemon_but_status_works() {
+    let repo = TestRepo::new_dedicated_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    let env = [("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap())];
+    repo.git_ai_with_env(&["metrics-db"], &env).unwrap();
+    assert!(
+        !path.exists(),
+        "status must not initialize a missing database"
+    );
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    repo.git_ai_with_env(&["metrics-db", "status"], &env)
+        .unwrap();
+    let error = repo
+        .git_ai_with_env(&["metrics-db", "compact"], &env)
+        .unwrap_err();
+    assert!(error.contains("bg shutdown"));
+}
+
+#[test]
+fn metrics_db_finishes_cleanup_without_more_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    let db = open_with_memory_limits(&path).unwrap();
+    // More than one prune batch, plus an unsent event of the same age.
+    db.execute_batch(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 400)
+         INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+         SELECT '{}', unixepoch()-10*86400, 5, unixepoch() FROM seq;
+         INSERT INTO metrics(event_json,event_ts,event_kind)
+         VALUES ('{}', unixepoch()-10*86400, 5);",
+    )
+    .unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "7"),
+    ]);
+    fs::write(repo.path().join("f"), "one\n").unwrap();
+    repo.stage_all_and_commit("Record a metric").unwrap();
+    repo.filename("f")
+        .assert_committed_lines(lines!["one".unattributed_human()]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let first: i64 = db
+            .query_row("SELECT min(id) FROM metrics", [], |r| r.get(0))
+            .unwrap();
+        if first == 401 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cleanup stalled at {first}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn metrics_db_opted_in_signed_out_users_reuse_space_while_tracking() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    let db = open_with_memory_limits(&path).unwrap();
+    db.execute_batch(
+        "INSERT INTO metrics(event_json,event_kind,event_ts,attempts) VALUES
+           (zeroblob(700000),5,unixepoch()-10*86400,0),
+           (zeroblob(700000),5,unixepoch()-31*86400,0),
+           (zeroblob(700000),5,unixepoch()-20*86400,0),
+           ('{}',5,1,2);",
+    )
+    .unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+        ("GIT_AI_API_BASE_URL", git_ai::config::DEFAULT_API_BASE_URL),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "30"),
+        ("GIT_AI_METRICS_MAX_SIZE_MB", "1"),
+    ]);
+    repo.git_ai(&["config", "set", "metrics_discard_unsent_sessions", "true"])
+        .unwrap();
+    fs::write(repo.path().join("f"), "one\n").unwrap();
+    repo.stage_all_and_commit("Record a metric").unwrap();
+    repo.filename("f")
+        .assert_committed_lines(lines!["one".unattributed_human()]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let ids: String = db
+            .query_row(
+                "SELECT group_concat(id) FROM (SELECT id FROM metrics WHERE id<=4 ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if ids == "3,4" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "cleanup stalled: {ids}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let pages = || {
+        db.pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = pages();
+    db.execute_batch("INSERT INTO metrics(event_json,event_kind,event_ts) VALUES (zeroblob(700000),5,unixepoch())").unwrap();
+    assert_eq!(pages(), before);
+    repo.sync_daemon();
+}
+
+#[test]
+fn metrics_db_compact_packs_partially_empty_pages() {
+    use crate::repos::test_repo::DaemonTestScope;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let path = repo.test_home_path().join("metrics.db");
+    drop(git_ai::metrics::db::MetricsDatabase::open_at_path(&path).unwrap());
+    let db = open_with_memory_limits(&path).unwrap();
+    db.execute_batch(
+        "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i < 10000)
+         INSERT INTO metrics(event_json,event_ts,event_kind)
+         SELECT zeroblob(670), unixepoch(), 5 FROM seq;
+         DELETE FROM metrics WHERE id % 4 = 0;",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::metadata(&path).unwrap().len();
+    repo.git_ai_with_env(
+        &["metrics-db", "compact"],
+        &[("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap())],
+    )
+    .unwrap();
+    assert!(fs::metadata(&path).unwrap().len() < before);
+}
+
 fn seed_version_4_metrics_db(path: &Path) {
     let conn = open_with_memory_limits(path).unwrap();
     conn.execute_batch(

@@ -462,6 +462,9 @@ fn fully_populated_file_config() -> FileConfig {
         max_checkpoint_total_size_bytes: Some(32 * 1024 * 1024),
         max_checkpoint_total_lines: Some(500_000),
         daemon_memory_limit_mb: Some(1024),
+        metrics_max_size_mb: Some(128),
+        metrics_retention_days: Some(30),
+        metrics_discard_unsent_sessions: Some(true.into()),
     }
 }
 
@@ -555,4 +558,69 @@ fn test_every_file_config_field_has_cli_unset_coverage() {
          (add them to set_config_value and unset_config_value, or document them \
          in is_nested_only_for_mutation): {unknown_to_unset:?}"
     );
+}
+
+#[test]
+fn metrics_storage_policy_is_opt_in_and_validated() {
+    use crate::repos::test_repo::DaemonTestScope;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let opt_in = "metrics_discard_unsent_sessions";
+    assert_eq!(get_json(&repo, opt_in), false);
+    assert!(repo.git_ai(&["config", "set", opt_in, "yes"]).is_err());
+    repo.git_ai(&["config", "set", opt_in, "true"]).unwrap();
+    assert_eq!(get_json(&repo, opt_in), true);
+    repo.git_ai(&["config", "unset", opt_in]).unwrap();
+    assert_eq!(get_json(&repo, opt_in), false);
+    for (key, default, env) in [
+        (
+            "metrics_max_size_mb",
+            Value::Null,
+            "GIT_AI_METRICS_MAX_SIZE_MB",
+        ),
+        (
+            "metrics_retention_days",
+            Value::from(365),
+            "GIT_AI_METRICS_RETENTION_DAYS",
+        ),
+    ] {
+        assert_eq!(get_json(&repo, key), default);
+        repo.git_ai(&["config", "set", key, "32"]).unwrap();
+        assert_eq!(get_json(&repo, key), 32);
+        assert_eq!(get_json_with_env(&repo, key, &[(env, "64")]), 64);
+        assert!(
+            repo.git_ai_with_env(&["metrics-db", "compact"], &[(env, "invalid")])
+                .is_err()
+        );
+        assert!(repo.git_ai(&["config", "set", key, "0"]).is_err());
+        repo.git_ai(&["config", "unset", key]).unwrap();
+        assert_eq!(get_json(&repo, key), default);
+    }
+    assert!(
+        repo.git_ai(&["config", "set", "metrics_retention_days", "366"])
+            .is_err()
+    );
+}
+
+#[test]
+fn invalid_metrics_config_does_not_reset_privacy_or_endpoints() {
+    use crate::repos::test_repo::DaemonTestScope;
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let path = repo.test_home_path().join(".git-ai/config.json");
+    for (key, invalid) in [
+        ("metrics_retention_days", Value::from(-1)),
+        ("metrics_max_size_mb", Value::from("oops")),
+        ("metrics_max_size_mb", Value::from(u64::MAX)),
+        ("metrics_discard_unsent_sessions", Value::from("true")),
+    ] {
+        let mut settings = serde_json::json!({
+            "telemetry_oss": "off", "api_base_url": "https://example.invalid"
+        });
+        settings[key] = invalid;
+        std::fs::write(&path, settings.to_string()).unwrap();
+        assert_eq!(get_json(&repo, "telemetry_oss_disabled"), true);
+        assert_eq!(get_json(&repo, "api_base_url"), "https://example.invalid");
+        assert!(repo.git_ai(&["metrics-db", "compact"]).is_err());
+        repo.git_ai(&["config", "unset", key]).unwrap();
+        assert_eq!(get_json(&repo, "telemetry_oss_disabled"), true);
+    }
 }

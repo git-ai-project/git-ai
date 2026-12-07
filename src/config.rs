@@ -286,6 +286,29 @@ pub struct FileConfig {
     pub max_checkpoint_total_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_memory_limit_mb: Option<u64>,
+    #[serde(
+        default,
+        deserialize_with = "metric_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metrics_max_size_mb: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "metric_limit",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub metrics_retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_discard_unsent_sessions: Option<serde_json::Value>,
+}
+
+// A typo here must not invalidate unrelated routing or privacy settings.
+// Zero is invalid for either limit: retention fails closed until corrected.
+fn metric_limit<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u32>, D::Error> {
+    let v = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(v.map(|v| v.as_u64().and_then(|n| n.try_into().ok()).unwrap_or(0)))
 }
 
 static CONFIG: OnceLock<Config> = OnceLock::new();
@@ -357,6 +380,49 @@ pub struct ConfigPatch {
     pub max_checkpoint_total_lines: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_memory_limit_mb: Option<u64>,
+}
+
+impl FileConfig {
+    pub fn metrics_discard_unsent_sessions(&self) -> Result<bool, String> {
+        match &self.metrics_discard_unsent_sessions {
+            None => Ok(false),
+            Some(serde_json::Value::Bool(enabled)) => Ok(*enabled),
+            _ => Err("metrics_discard_unsent_sessions must be true or false".into()),
+        }
+    }
+
+    pub fn metrics_max_size_mb(&self) -> Result<Option<u32>, String> {
+        Self::metric_setting(
+            "GIT_AI_METRICS_MAX_SIZE_MB",
+            self.metrics_max_size_mb,
+            u32::MAX,
+        )
+    }
+
+    pub fn metrics_retention_days(&self) -> Result<u32, String> {
+        Ok(Self::metric_setting(
+            "GIT_AI_METRICS_RETENTION_DAYS",
+            self.metrics_retention_days,
+            365,
+        )?
+        .unwrap_or(365))
+    }
+
+    fn metric_setting(key: &str, file: Option<u32>, max: u32) -> Result<Option<u32>, String> {
+        let invalid = || format!("{key} must be between 1 and {max}");
+        let value = match env::var_os(key) {
+            Some(v) => Some(
+                v.to_str()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(invalid)?,
+            ),
+            None => file,
+        };
+        if value.is_some_and(|n| !(1..=max).contains(&n)) {
+            return Err(invalid());
+        }
+        Ok(value)
+    }
 }
 
 impl Config {
@@ -1614,8 +1680,11 @@ pub fn load_file_config_public() -> Result<FileConfig, String> {
     let path =
         config_file_path().ok_or_else(|| "Could not determine config file path".to_string())?;
 
-    if !path.exists() {
-        // Return empty config if file doesn't exist
+    // A dangling link or an inaccessible config may hide credentials.
+    if path
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
         return Ok(FileConfig::default());
     }
 

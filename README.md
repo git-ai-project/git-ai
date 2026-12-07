@@ -196,6 +196,19 @@ Git AI analyzes the final state of the code after the operation completes and co
 #### Can I use this on my own?
 Yes. Git AI is free and open source, works locally, and requires no login or team setup.
 
+#### How can I shrink my local metrics database?
+Run `git-ai metrics-db status`. To keep a shorter history of uploaded events, set `git-ai config set metrics_retention_days 7` or `GIT_AI_METRICS_RETENTION_DAYS=7`. Optionally set `git-ai config set metrics_max_size_mb 1024` for a **soft** 1 GiB target. Background cleanup makes space reusable, not necessarily smaller on disk.
+
+To return space to the filesystem, back up first and run these commands while your repositories are idle. Tracking is paused until you restart the service.
+
+```sh
+git-ai bg shutdown
+git-ai metrics-db compact
+git-ai bg start
+```
+
+If you use Git AI without an account, most events may never have been uploaded. For ongoing cleanup of unsent session events, opt in with `git-ai config set metrics_discard_unsent_sessions true`. To discard them during offline compaction, you must separately replace the middle command with `git-ai metrics-db compact --discard-unsent-sessions`. **Those events will be gone from local history and future uploads.** See `git-ai metrics-db --help` for protected records, disk requirements and the existing one-year expiry.
+
 #### Is there a performance impact?
 No. Git AI does not use Git hooks and it does not wrap Git, so you won't see any overhead on your Git commands.
 

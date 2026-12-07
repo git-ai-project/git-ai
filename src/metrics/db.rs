@@ -12,10 +12,11 @@ use crate::metrics::types::{MetricEvent, MetricEventId};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must match MIGRATIONS.len())
-const SCHEMA_VERSION: usize = 5;
+pub(crate) const SCHEMA_VERSION: usize = 5;
 
 // This value is part of the metrics retry index schema. Changing it requires a
 // migration that rebuilds `metrics_retryable` with the same literal used by
@@ -94,6 +95,7 @@ const MIGRATIONS: &[&str] = &[
 
 /// Global database singleton
 static METRICS_DB: OnceLock<Mutex<MetricsDatabase>> = OnceLock::new();
+static CHECK_RETENTION: AtomicBool = AtomicBool::new(false);
 
 /// Record returned from database queries
 #[derive(Debug, Clone)]
@@ -272,7 +274,7 @@ impl MetricsDatabase {
     }
 
     /// Get database path: ~/.git-ai/internal/metrics-db
-    fn database_path() -> Result<PathBuf, GitAiError> {
+    pub(crate) fn database_path() -> Result<PathBuf, GitAiError> {
         // Allow test override via environment variable
         #[cfg(any(test, feature = "test-support"))]
         if let Ok(test_path) = std::env::var("GIT_AI_TEST_METRICS_DB_PATH") {
@@ -573,7 +575,7 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        self.prune_old_metrics_if_due()?;
+        CHECK_RETENTION.store(true, Ordering::Relaxed);
         Ok(ids)
     }
 
@@ -666,7 +668,7 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        self.prune_old_metrics_if_due()?;
+        CHECK_RETENTION.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -901,73 +903,76 @@ impl MetricsDatabase {
         Ok(())
     }
 
-    /// Delete metric rows outside the local retention window.
-    ///
-    /// Valid rows are pruned by event timestamp, regardless of delivery state. Malformed
-    /// rows cannot be aged by event timestamp, so delivered malformed rows fall back to
-    /// `delivered_ts`.
-    fn prune_old_metrics_if_due(&mut self) -> Result<(), GitAiError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+    /// Only the periodic telemetry worker calls this, with no queued writes.
+    /// Don't initialize the database, spin on its mutex or wake up to prune.
+    pub(crate) fn prune_if_idle() {
+        if !CHECK_RETENTION.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(mut db) = METRICS_DB.get().and_then(|db| db.try_lock().ok()) else {
+            return;
+        };
+        let more = match db.prune_old_metrics_if_due() {
+            Ok(more) => more,
+            Err(GitAiError::SqliteError(err))
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
+            {
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "metrics retention deferred");
+                false
+            }
+        };
+        CHECK_RETENTION.store(more, Ordering::Relaxed);
+    }
 
-        let last_prune: Option<i64> = self
-            .conn
+    /// A deferred transaction keeps each scan, cursor and deletion atomic.
+    /// If a concurrent writer wins the upgrade, SQLite returns BUSY and we
+    /// retry the same range on a later periodic flush.
+    fn prune_old_metrics_if_due(&mut self) -> Result<bool, GitAiError> {
+        let now = current_unix_ts();
+        let tx = self.conn.transaction()?;
+        let state: String = tx
             .query_row(
                 "SELECT value FROM schema_metadata WHERE key = 'metrics_last_prune_ts'",
                 [],
-                |row| row.get(0),
+                |r| r.get(0),
             )
             .optional()?
-            .and_then(|v: String| v.parse().ok());
-
-        if let Some(last) = last_prune
-            && now.saturating_sub(last as u64) < Self::METRICS_PRUNE_INTERVAL_SECS
+            .unwrap_or_default();
+        if let Ok(last) = state.parse::<u64>()
+            && now.saturating_sub(last) < Self::METRICS_PRUNE_INTERVAL_SECS
         {
-            return Ok(());
+            return Ok(false);
         }
 
-        let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
-        let rows_to_prune = self.old_metric_row_ids(cutoff)?;
-        let tx = self.conn.transaction()?;
+        // Preserve completed timestamps for older versions. Resume interrupted
+        // passes, but restart age expiry if the policy changed mid-pass.
+        let policy = Retention::load(Pending::Automatic)?;
+        let cursor = serde_json::from_str::<(Retention, PruneCursor)>(&state)
+            .ok()
+            .filter(|(saved, _)| *saved == policy)
+            .and_then(|(_, cursor)| cursor);
+        let (next, count) = policy.step(&tx, cursor, now, true)?;
+        let state = match &next {
+            Some(cursor) => serde_json::to_string(&(&policy, cursor))?,
+            None => now.to_string(),
+        };
         tx.execute(
             "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES ('metrics_last_prune_ts', ?1)",
-            params![now.to_string()],
+            [state],
         )?;
+        // A sign-in or opt-out during the scan revokes permission. Roll
+        // back the cursor too, then restart with the new policy next tick.
+        if count > 0
+            && policy.pending == Pending::DiscardSessions
+            && policy != Retention::load(Pending::Automatic)?
         {
-            let mut stmt = tx.prepare_cached("DELETE FROM metrics WHERE id = ?1")?;
-            for id in rows_to_prune {
-                stmt.execute(params![id])?;
-            }
+            return Ok(true);
         }
         tx.commit()?;
-
-        Ok(())
-    }
-
-    fn old_metric_row_ids(&self, cutoff: u64) -> Result<Vec<i64>, GitAiError> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, event_json, event_ts, delivered_ts FROM metrics ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })?;
-
-        let mut ids = Vec::new();
-        for row in rows {
-            let (id, event_json, event_ts, delivered_ts) = row?;
-            if metric_row_is_older_than_cutoff(&event_json, event_ts, delivered_ts, cutoff) {
-                ids.push(id);
-            }
-        }
-
-        Ok(ids)
+        Ok(next.is_some())
     }
 
     /// Get count of pending metrics.
@@ -1473,28 +1478,282 @@ fn recovery_attrs_from_event_json(event_json: &str) -> (Option<String>, Option<S
     )
 }
 
-fn metric_row_is_older_than_cutoff(
-    event_json: &str,
-    event_ts: Option<i64>,
-    delivered_ts: Option<i64>,
-    cutoff: u64,
-) -> bool {
-    if let Some(ts) = event_ts
-        && ts >= 0
-    {
-        return (ts as u64) < cutoff;
+/// Run a fresh pass on an explicit maintenance connection; commit each
+/// batch independently. No unsent metrics are removed without the explicit
+/// signed-out session discard option.
+pub(crate) fn prune_metrics_now(
+    conn: &mut Connection,
+    policy: &Retention,
+) -> Result<usize, GitAiError> {
+    let now = current_unix_ts();
+    let mut cursor = None;
+    let mut removed = 0;
+    loop {
+        let tx = conn.transaction()?;
+        let (next, count) = policy.step(&tx, cursor, now, false)?;
+        // A login or config edit during the scan must not authorize the
+        // deletion. Recheck before commit; errors roll the batch back.
+        if count > 0 && *policy != Retention::load(policy.pending)? {
+            return Err(GitAiError::Generic(
+                "Metrics policy changed; retry maintenance".into(),
+            ));
+        }
+        tx.commit()?;
+        removed += count;
+        if next.is_none() {
+            return Ok(removed);
+        }
+        cursor = next;
     }
-
-    if let Some(ts) = extract_metric_event_ts(event_json) {
-        return u64::from(ts) < cutoff;
-    }
-
-    delivered_ts.is_some_and(|ts| ts >= 0 && (ts as u64) < cutoff)
 }
 
-fn extract_metric_event_ts(event_json: &str) -> Option<u32> {
-    let value: Value = serde_json::from_str(event_json).ok()?;
-    extract_metric_event_ts_from_value(&value)
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Pending {
+    /// Use the existing annual expiry unless the user explicitly opts in.
+    Automatic,
+    Protect,
+    DiscardSessions,
+}
+
+#[derive(PartialEq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Retention {
+    pub(crate) days: u32,
+    pub(crate) size_mb: Option<u32>,
+    pub(crate) pending: Pending,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+enum PrunePhase {
+    // Remember the first session worth revisiting if age expiry frees too little.
+    Age(Option<i64>),
+    Size,
+}
+
+type PruneCursor = Option<(i64, i64, PrunePhase)>;
+
+impl Retention {
+    pub(crate) fn load(mode: Pending) -> Result<Self, GitAiError> {
+        use crate::config::load_file_config_public;
+        let file = load_file_config_public()
+            .map_err(|_| GitAiError::Generic("Cannot read metrics policy; check config".into()))?;
+        let days = file.metrics_retention_days().map_err(GitAiError::Generic)?;
+        let size_mb = file.metrics_max_size_mb().map_err(GitAiError::Generic)?;
+        let opt_in = file
+            .metrics_discard_unsent_sessions()
+            .map_err(GitAiError::Generic)?;
+        let pending = match mode {
+            Pending::Automatic if opt_in => if Self::signed_out(&file) {
+                Pending::DiscardSessions
+            } else {
+                Pending::Protect
+            },
+            Pending::DiscardSessions if !Self::signed_out(&file) => return Err(GitAiError::Generic(
+                "Cannot discard unsent sessions with credentials, keyring or a private endpoint. Use compact without --discard-unsent-sessions.".into(),
+            )),
+            mode => mode,
+        };
+        Ok(Self {
+            days,
+            size_mb,
+            pending,
+        })
+    }
+
+    // Never infer signed-out status from a failed upload or refresh. Check
+    // both the startup config and fresh file, including stale credentials.
+    fn signed_out(file: &crate::config::FileConfig) -> bool {
+        use crate::config::{Config, DEFAULT_API_BASE_URL};
+        file.api_key.is_none()
+            && file
+                .api_base_url
+                .as_deref()
+                .is_none_or(|url| url == DEFAULT_API_BASE_URL)
+            && file.telemetry_enterprise_dsn.is_none()
+            && file
+                .feature_flags
+                .as_ref()
+                .and_then(|f| f.get("auth_keyring"))
+                .is_none_or(|v| v == false)
+            && std::env::var_os("GIT_AI_API_KEY").is_none_or(|v| v.is_empty())
+            && Config::get().api_key().is_none()
+            && Config::get().api_base_url() == DEFAULT_API_BASE_URL
+            && !Config::get().get_feature_flags().auth_keyring
+            && dirs::home_dir().is_some_and(|home| {
+                // The Windows known-folder API ignores TestRepo's USERPROFILE.
+                #[cfg(all(windows, any(test, feature = "test-support")))]
+                let home = std::env::var_os("GIT_AI_TEST_METRICS_DB_PATH")
+                    .map(|_| crate::mdm::utils::home_dir())
+                    .unwrap_or(home);
+                home.join(".git-ai/internal/credentials")
+                    .symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            })
+    }
+
+    fn step(
+        &self,
+        db: &Connection,
+        cursor: PruneCursor,
+        now: u64,
+        automatic: bool,
+    ) -> Result<(PruneCursor, usize), GitAiError> {
+        let (mut after, end, mut phase) = match cursor {
+            Some(cursor) => cursor,
+            None => (
+                0,
+                db.query_row("SELECT coalesce(max(id), 0) FROM metrics", [], |r| r.get(0))?,
+                PrunePhase::Age(None),
+            ),
+        };
+        let age = now.saturating_sub(u64::from(self.days) * 86400);
+        let legacy_age = now.saturating_sub(MetricsDatabase::METRICS_RETENTION_SECS);
+        let recent = now.saturating_sub(7 * 86400);
+        let mut size_check = if let Some(mb) = self.size_mb {
+            let stmt = db.prepare_cached(
+                "SELECT (page_count - freelist_count) * page_size > ?1
+                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+            )?;
+            Some((stmt, i64::from(mb) * 1024 * 1024))
+        } else {
+            None
+        };
+        let mut over_target = || match &mut size_check {
+            Some((stmt, target)) => stmt.query_row([*target], |r| r.get(0)),
+            None => Ok(false),
+        };
+        let pressure = matches!(phase, PrunePhase::Size);
+        if pressure && !over_target()? {
+            return Ok((None, 0));
+        }
+        // SQLite may walk the entire overflow chain to read a column after
+        // event_json. Defer giant rows to offline maintenance. Limit the
+        // *unfiltered* range so skipping a long prefix is still bounded.
+        let batch_end = if automatic {
+            let first: i64 = db
+                .prepare_cached(
+                    "SELECT id FROM metrics WHERE id > ?1 AND id <= ?2 ORDER BY id LIMIT 1",
+                )?
+                .query_row(params![after, end], |r| r.get(0))
+                .optional()?
+                .unwrap_or(end);
+            end.min(first.saturating_add(2047))
+        } else {
+            end
+        };
+        let newest = if self.size_mb.is_some() {
+            age.max(recent)
+        } else {
+            age
+        };
+        // Null tests inspect just the record header. When the timestamp index
+        // rules out aged rows, avoid walking every large payload to read its
+        // cached timestamp. Legacy rows aren't covered by the partial index.
+        let oldest = db
+            .prepare_cached(
+                "SELECT event_ts FROM metrics INDEXED BY metrics_event_ts_kind
+             WHERE event_ts IS NOT NULL AND event_kind IS NOT NULL ORDER BY event_ts LIMIT 1",
+            )?
+            .query_row([], |r| r.get::<_, i64>(0))
+            .optional()?
+            .unwrap_or(i64::MAX);
+        let discard = self.pending == Pending::DiscardSessions;
+        let annual = self.pending == Pending::Automatic;
+        let pending = discard || (annual && oldest < legacy_age as i64);
+        let mut scan = db.prepare_cached(
+            "SELECT id,event_ts,event_kind,delivered_ts,processing_started_at,
+               CASE WHEN (event_ts IS NULL OR event_ts < 0)
+                     AND octet_length(event_json) <= 1048576 THEN event_json END,
+               CASE WHEN ?3 THEN attempts=0 AND next_retry_at=0
+                    AND last_sync_at IS NULL AND last_sync_error IS NULL END
+             FROM metrics WHERE id > ?1 AND id <= ?2
+               AND (NOT ?4 OR octet_length(event_json) <= 1048576)
+               AND (event_ts IS NULL OR event_kind IS NULL
+                    OR (?5 AND (?6 OR delivered_ts IS NOT NULL)))
+             ORDER BY id LIMIT 2048",
+        )?;
+        let mut rows = scan.query(params![
+            after,
+            batch_end,
+            discard,
+            automatic,
+            oldest < newest as i64,
+            pending
+        ])?;
+        let mut ids = Vec::new();
+        let start = std::time::Instant::now();
+        let out_of_time = || automatic && start.elapsed().as_millis() >= 5;
+        for n in 0..2048 {
+            if n > 0 && out_of_time() {
+                break;
+            }
+            let Some(row) = rows.next()? else {
+                after = batch_end;
+                break;
+            };
+            after = row.get(0)?;
+            let event_ts = row.get::<_, Option<i64>>(1)?.filter(|t| *t >= 0);
+            if event_ts.is_some_and(|ts| ts as u64 >= newest)
+                || row.get::<_, Option<i64>>(4)?.is_some()
+            {
+                continue;
+            }
+            let delivered = row.get::<_, Option<i64>>(3)?;
+            let session = row.get::<_, Option<i64>>(2)? == Some(MetricEventId::SessionEvent as i64);
+            let ts = if let Some(ts) = event_ts {
+                ts as u64
+            } else {
+                let Some(raw) = row.get_ref(5)?.as_str_or_null().ok().flatten() else {
+                    continue;
+                };
+                let recovered = serde_json::from_str::<Value>(raw)
+                    .ok()
+                    .as_ref()
+                    .and_then(extract_metric_event_ts_from_value)
+                    .map(i64::from);
+                let Some(ts) = recovered.or(delivered).filter(|t| *t >= 0) else {
+                    continue;
+                };
+                ts as u64
+            };
+            let eligible = delivered.is_some() || (session && discard && row.get::<_, bool>(6)?);
+            let expired = (annual && ts < legacy_age) || (eligible && ts < age);
+            let for_size = self.size_mb.is_some() && eligible && session && ts < recent;
+            if expired || (pressure && for_size) {
+                ids.push(after);
+                if ids.len() == 128 {
+                    break;
+                }
+            } else if for_size && let PrunePhase::Age(first) = &mut phase {
+                first.get_or_insert(after);
+            }
+        }
+        // Finish the SELECT before changing the table it walks.
+        drop(rows);
+        let mut count = 0;
+        if !ids.is_empty() {
+            let mut delete = db.prepare_cached("DELETE FROM metrics WHERE id = ?1")?;
+            for id in ids {
+                if count > 0 && out_of_time() {
+                    after = id - 1;
+                    break;
+                }
+                count += delete.execute([id])?;
+                if pressure && !over_target()? {
+                    return Ok((None, count));
+                }
+            }
+        }
+        let next = if after < end {
+            Some((after, end, phase))
+        } else if let PrunePhase::Age(Some(first)) = phase
+            && over_target()?
+        {
+            Some((first.saturating_sub(1), end, PrunePhase::Size))
+        } else {
+            None
+        };
+        Ok((next, count))
+    }
 }
 
 fn extract_metric_event_ts_from_value(value: &Value) -> Option<u32> {
@@ -3136,6 +3395,151 @@ mod tests {
     }
 
     #[test]
+    fn size_pressure_protects_uploads_and_recent_history_and_reuses_free_pages() {
+        let (db, _temp_dir) = create_test_db();
+        let now = unix_now();
+        let session = MetricEventId::SessionEvent as i64;
+        for (days, kind, bytes, processing) in [
+            (8, session, 800_000, None),
+            (8, session, 500_000, None),
+            (1, session, 10, None),
+            (30, session + 1, 10, None),
+            (30, session, 10, Some(now)),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO metrics(event_json,event_ts,event_kind,processing_started_at)
+                 VALUES (zeroblob(?1),?2,?3,?4)",
+                    params![bytes, now - days * 86400, kind, processing],
+                )
+                .unwrap();
+        }
+        let run = |discard_unsent| {
+            let policy = Retention {
+                days: 365,
+                size_mb: Some(1),
+                pending: if discard_unsent {
+                    Pending::DiscardSessions
+                } else {
+                    Pending::Protect
+                },
+            };
+            let mut cursor = None;
+            loop {
+                (cursor, _) = policy.step(&db.conn, cursor, now, false).unwrap();
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        };
+        run(false);
+        assert_eq!(db.count().unwrap(), 5);
+        run(true);
+        assert_eq!(db.count().unwrap(), 4);
+        assert_eq!(
+            db.conn
+                .query_row("SELECT min(id) FROM metrics", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            2
+        );
+        db.conn
+            .execute(
+                "UPDATE metrics SET event_json=zeroblob(2000000) WHERE id=3",
+                [],
+            )
+            .unwrap();
+        run(true);
+        assert_eq!(db.count().unwrap(), 3);
+    }
+
+    #[test]
+    fn shortened_age_keeps_attempted_uploads_and_non_session_pending() {
+        let (db, _temp_dir) = create_test_db();
+        let now = unix_now();
+        let session = MetricEventId::SessionEvent as i64;
+        for (kind, delivered, attempts) in [
+            (session, None, 0),
+            (session, None, 1),
+            (session + 1, None, 0),
+            (session + 1, Some(now), 1),
+        ] {
+            db.conn
+                .execute(
+                    "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts,attempts)
+                 VALUES ('{}',?1,?2,?3,?4)",
+                    params![now - 3 * 86400, kind, delivered, attempts],
+                )
+                .unwrap();
+        }
+        let policy = Retention {
+            days: 2,
+            size_mb: None,
+            pending: Pending::DiscardSessions,
+        };
+        let mut cursor = None;
+        loop {
+            (cursor, _) = policy.step(&db.conn, cursor, now, false).unwrap();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        let ids: String = db
+            .conn
+            .query_row(
+                "SELECT group_concat(id) FROM (SELECT id FROM metrics ORDER BY id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ids, "2,3");
+    }
+
+    #[test]
+    fn enormous_row_waits_for_offline_maintenance() {
+        let (mut db, _dir) = create_test_db();
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+             VALUES (zeroblob(16777216),1,5,2), ('{}',1,5,2)",
+            )
+            .unwrap();
+        db.prune_old_metrics_if_due().unwrap();
+        let remaining: i64 = db
+            .conn
+            .query_row("SELECT sum(id) FROM metrics", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, 1);
+        // A settings change after the initial policy read rolls back the batch.
+        let mut policy = Retention::load(Pending::Protect).unwrap();
+        policy.days = if policy.days == 1 { 2 } else { 1 };
+        assert!(prune_metrics_now(&mut db.conn, &policy).is_err());
+        assert_eq!(
+            prune_metrics_now(&mut db.conn, &Retention::load(Pending::Protect).unwrap()).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn retention_work_is_bounded_and_resumes() {
+        let (mut db, _temp_dir) = create_test_db();
+        let old = seconds_ago(MetricsDatabase::METRICS_RETENTION_SECS + 1);
+        db.insert_events(&vec![event_json(old); 400]).unwrap();
+        assert_eq!(db.count().unwrap(), 400);
+        assert!(db.prune_old_metrics_if_due().unwrap());
+        let remaining = db.count().unwrap();
+        assert!((1..400).contains(&remaining), "remaining: {remaining}");
+        // This new arrival is beyond the fixed high-water mark.
+        db.insert_events(&[event_json(old)]).unwrap();
+        for _ in 0..400 {
+            if db.count().unwrap() == 1 {
+                break;
+            }
+            db.prune_old_metrics_if_due().unwrap();
+        }
+        assert_eq!(db.count().unwrap(), 1);
+    }
+
+    #[test]
     fn test_prunes_metric_rows_older_than_retention_by_event_timestamp() {
         let (mut db, _temp_dir) = create_test_db();
 
@@ -3146,6 +3550,7 @@ mod tests {
 
         db.insert_events_with_delivered_ts(&events, Some(delivered_ts))
             .unwrap();
+        db.prune_old_metrics_if_due().unwrap();
 
         let total_after_prune: i64 = db
             .conn
@@ -3189,6 +3594,7 @@ mod tests {
         let pending = vec![event_json(old_event_ts), event_json(recent_event_ts)];
 
         db.insert_events(&pending).unwrap();
+        db.prune_old_metrics_if_due().unwrap();
 
         let total: i64 = db
             .conn
@@ -3214,6 +3620,7 @@ mod tests {
         ];
 
         db.insert_events(&pending).unwrap();
+        db.prune_old_metrics_if_due().unwrap();
 
         let total: i64 = db
             .conn
@@ -3235,6 +3642,7 @@ mod tests {
             unix_now().saturating_sub(MetricsDatabase::METRICS_RETENTION_SECS + 1);
         db.insert_events_with_delivered_ts(&["not-json".to_string()], Some(old_delivered_ts))
             .unwrap();
+        db.prune_old_metrics_if_due().unwrap();
 
         let total: i64 = db
             .conn
