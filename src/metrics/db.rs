@@ -8,10 +8,11 @@ use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
 use crate::metrics::pos_encoded::sparse_get_string;
-use crate::metrics::types::{MetricEvent, MetricEventId};
+use crate::metrics::types::{MetricEvent, MetricEventId, SparseArray};
 use once_cell::sync::OnceCell;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -163,18 +164,18 @@ pub struct MetricMetadataBackfillSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MetricEventMetadata {
+struct MetricEventMetadata<'a> {
     event_ts: u32,
     event_kind: u16,
-    trace_id: Option<String>,
-    session_id: Option<String>,
-    parent_session_id: Option<String>,
-    tool: Option<String>,
-    external_session_id: Option<String>,
-    external_parent_session_id: Option<String>,
-    external_event_id: Option<String>,
-    external_parent_event_id: Option<String>,
-    external_tool_use_id: Option<String>,
+    trace_id: Option<Cow<'a, str>>,
+    session_id: Option<Cow<'a, str>>,
+    parent_session_id: Option<Cow<'a, str>>,
+    tool: Option<Cow<'a, str>>,
+    external_session_id: Option<Cow<'a, str>>,
+    external_parent_session_id: Option<Cow<'a, str>>,
+    external_event_id: Option<Cow<'a, str>>,
+    external_parent_event_id: Option<Cow<'a, str>>,
+    external_tool_use_id: Option<Cow<'a, str>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -188,6 +189,22 @@ enum Reclaim {
 pub struct MetricsDatabase {
     conn: Connection,
     reclaim: Reclaim,
+}
+
+/// Serialize outside the lock. Use the same events to index each row without
+/// parsing whole transcripts back into JSON values inside the transaction.
+pub(crate) fn store_metrics_in_db(events: &[MetricEvent]) -> Result<Vec<i64>, GitAiError> {
+    if events.is_empty() {
+        return Ok(Vec::new());
+    }
+    let json: Vec<_> = events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<_, _>>()?;
+    let mut db = MetricsDatabase::global()?
+        .lock()
+        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
+    db.insert_batch(&json, None, Some(events))
 }
 
 impl MetricsDatabase {
@@ -472,6 +489,15 @@ impl MetricsDatabase {
         events: &[String],
         delivered_ts: Option<u64>,
     ) -> Result<Vec<i64>, GitAiError> {
+        self.insert_batch(events, delivered_ts, None)
+    }
+
+    fn insert_batch(
+        &mut self,
+        events: &[String],
+        delivered_ts: Option<u64>,
+        originals: Option<&[MetricEvent]>,
+    ) -> Result<Vec<i64>, GitAiError> {
         if events.is_empty() {
             return Ok(Vec::new());
         }
@@ -501,8 +527,19 @@ impl MetricsDatabase {
                 "#,
             )?;
 
-            for event_json in events {
-                let metadata = extract_metric_event_metadata(event_json);
+            for (i, event_json) in events.iter().enumerate() {
+                let metadata = match originals {
+                    Some(events) => {
+                        let event = &events[i];
+                        Some(metric_metadata(
+                            event.timestamp,
+                            event.event_id,
+                            |pos| indexed_string(&event.attrs, pos),
+                            |pos| indexed_string(&event.values, pos),
+                        ))
+                    }
+                    None => extract_metric_event_metadata(event_json),
+                };
                 let event_ts = metadata.as_ref().map(|m| i64::from(m.event_ts));
                 let event_kind = metadata.as_ref().map(|m| i64::from(m.event_kind));
                 let delivered_ts = delivered_ts.map(|ts| ts as i64);
@@ -1690,8 +1727,9 @@ impl Retention {
             return Ok((None, 0));
         }
         // SQLite may walk the entire overflow chain to read a column after
-        // event_json. Defer giant rows to offline maintenance. Limit the
-        // *unfiltered* range so skipping a long prefix is still bounded.
+        // event_json or an old upload error. octet_length inspects the
+        // record header without loading either. Defer giant rows to offline
+        // maintenance. Bound the unfiltered range to skip long prefixes.
         let batch_end = if automatic {
             let first: i64 = db
                 .prepare_cached(
@@ -1728,9 +1766,10 @@ impl Retention {
                CASE WHEN ?3 THEN attempts=0 AND next_retry_at=0
                     AND last_sync_at IS NULL AND last_sync_error IS NULL END
              FROM metrics WHERE id > ?1 AND id <= ?2
-               AND (NOT ?4 OR octet_length(event_json) <= 1048576)
                AND (?3 OR delivered_ts IS NOT NULL)
                AND (event_ts IS NULL OR event_kind IS NULL OR ?5)
+               AND (NOT ?4 OR octet_length(event_json)
+                    + coalesce(octet_length(last_sync_error), 0) <= 1048576)
              ORDER BY id LIMIT 2048",
         )?;
         let mut rows = scan.query(params![
@@ -1828,7 +1867,11 @@ fn extract_metric_event_ts_from_value(value: &Value) -> Option<u32> {
         .map(|ts| ts as u32)
 }
 
-fn extract_metric_event_metadata(event_json: &str) -> Option<MetricEventMetadata> {
+fn indexed_string(map: &SparseArray, pos: usize) -> Option<Cow<'_, str>> {
+    map.get(&pos.to_string())?.as_str().map(Cow::Borrowed)
+}
+
+fn extract_metric_event_metadata(event_json: &str) -> Option<MetricEventMetadata<'static>> {
     let value: Value = serde_json::from_str(event_json).ok()?;
     let event_ts = extract_metric_event_ts_from_value(&value)?;
     let event_kind = value
@@ -1839,22 +1882,51 @@ fn extract_metric_event_metadata(event_json: &str) -> Option<MetricEventMetadata
     let attrs = value.get("a").and_then(Value::as_object);
     let values = value.get("v").and_then(Value::as_object);
 
-    Some(MetricEventMetadata {
+    Some(metric_metadata(
         event_ts,
         event_kind,
-        trace_id: sparse_object_string(attrs, attr_pos::TRACE_ID),
-        session_id: sparse_object_string(attrs, attr_pos::SESSION_ID),
-        parent_session_id: sparse_object_string(attrs, attr_pos::PARENT_SESSION_ID),
-        tool: sparse_object_string(attrs, attr_pos::TOOL),
-        external_session_id: sparse_object_string(attrs, attr_pos::EXTERNAL_SESSION_ID),
-        external_parent_session_id: sparse_object_string(
-            attrs,
-            attr_pos::EXTERNAL_PARENT_SESSION_ID,
-        ),
-        external_event_id: event_specific_external_event_id(event_kind, values),
-        external_parent_event_id: event_specific_external_parent_event_id(event_kind, values),
-        external_tool_use_id: event_specific_external_tool_use_id(event_kind, values),
-    })
+        |pos| sparse_object_string(attrs, pos).map(Cow::Owned),
+        |pos| sparse_object_string(values, pos).map(Cow::Owned),
+    ))
+}
+
+fn metric_metadata<'a>(
+    event_ts: u32,
+    event_kind: u16,
+    attr: impl Fn(usize) -> Option<Cow<'a, str>>,
+    value: impl Fn(usize) -> Option<Cow<'a, str>>,
+) -> MetricEventMetadata<'a> {
+    let (external_event_id, external_parent_event_id, external_tool_use_id) =
+        if event_kind == MetricEventId::SessionEvent as u16 {
+            (
+                value(session_event_pos::EXTERNAL_EVENT_ID),
+                value(session_event_pos::EXTERNAL_PARENT_EVENT_ID),
+                value(session_event_pos::EXTERNAL_TOOL_USE_ID),
+            )
+        } else if event_kind == MetricEventId::OtelTrace as u16 {
+            (
+                value(otel_trace_pos::EXTERNAL_EVENT_ID),
+                value(otel_trace_pos::EXTERNAL_PARENT_EVENT_ID),
+                value(otel_trace_pos::EXTERNAL_TOOL_USE_ID),
+            )
+        } else if event_kind == MetricEventId::Checkpoint as u16 {
+            (None, None, value(checkpoint_pos::TOOL_USE_ID))
+        } else {
+            (None, None, None)
+        };
+    MetricEventMetadata {
+        event_ts,
+        event_kind,
+        trace_id: attr(attr_pos::TRACE_ID),
+        session_id: attr(attr_pos::SESSION_ID),
+        parent_session_id: attr(attr_pos::PARENT_SESSION_ID),
+        tool: attr(attr_pos::TOOL),
+        external_session_id: attr(attr_pos::EXTERNAL_SESSION_ID),
+        external_parent_session_id: attr(attr_pos::EXTERNAL_PARENT_SESSION_ID),
+        external_event_id,
+        external_parent_event_id,
+        external_tool_use_id,
+    }
 }
 
 fn sparse_object_string(object: Option<&Map<String, Value>>, pos: usize) -> Option<String> {
@@ -1862,48 +1934,6 @@ fn sparse_object_string(object: Option<&Map<String, Value>>, pos: usize) -> Opti
         .get(&pos.to_string())
         .and_then(Value::as_str)
         .map(ToString::to_string)
-}
-
-fn event_specific_external_event_id(
-    event_kind: u16,
-    values: Option<&Map<String, Value>>,
-) -> Option<String> {
-    if event_kind == MetricEventId::SessionEvent as u16 {
-        return sparse_object_string(values, session_event_pos::EXTERNAL_EVENT_ID);
-    }
-    if event_kind == MetricEventId::OtelTrace as u16 {
-        return sparse_object_string(values, otel_trace_pos::EXTERNAL_EVENT_ID);
-    }
-    None
-}
-
-fn event_specific_external_parent_event_id(
-    event_kind: u16,
-    values: Option<&Map<String, Value>>,
-) -> Option<String> {
-    if event_kind == MetricEventId::SessionEvent as u16 {
-        return sparse_object_string(values, session_event_pos::EXTERNAL_PARENT_EVENT_ID);
-    }
-    if event_kind == MetricEventId::OtelTrace as u16 {
-        return sparse_object_string(values, otel_trace_pos::EXTERNAL_PARENT_EVENT_ID);
-    }
-    None
-}
-
-fn event_specific_external_tool_use_id(
-    event_kind: u16,
-    values: Option<&Map<String, Value>>,
-) -> Option<String> {
-    if event_kind == MetricEventId::Checkpoint as u16 {
-        return sparse_object_string(values, checkpoint_pos::TOOL_USE_ID);
-    }
-    if event_kind == MetricEventId::SessionEvent as u16 {
-        return sparse_object_string(values, session_event_pos::EXTERNAL_TOOL_USE_ID);
-    }
-    if event_kind == MetricEventId::OtelTrace as u16 {
-        return sparse_object_string(values, otel_trace_pos::EXTERNAL_TOOL_USE_ID);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -2424,6 +2454,58 @@ mod tests {
             metric_metadata_rows(&db),
             vec![(Some(ts1 as i64), Some(1)), (Some(ts2 as i64), Some(1))]
         );
+    }
+
+    #[test]
+    fn typed_inserts_match_json_inserts_column_for_column() {
+        let (mut raw, _raw_dir) = create_test_db();
+        let (mut typed, _typed_dir) = create_test_db();
+        let mut events: Vec<MetricEvent> = (1..=9)
+            .chain([u16::MAX])
+            .map(|kind| {
+                serde_json::from_value(serde_json::json!({
+                    "e": kind, "t": u32::MAX,
+                    "a": {"20": "tool", "23": "sid", "24": "内部", "25": "trace",
+                          "26": "parent", "27": "external parent"},
+                    "v": {"0": {"payload": [1, 2]}, "1": "id", "2": "parent id",
+                          "3": "tool use", "7": "checkpoint"}
+                }))
+                .unwrap()
+            })
+            .collect();
+        events.push(
+            serde_json::from_str(
+                r#"{"e":5,"t":0,"a":{"025":"alias","24":null,"26":42},"v":{"1":[],"3":""}}"#,
+            )
+            .unwrap(),
+        );
+        let json: Vec<_> = events
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap())
+            .collect();
+        assert_eq!(
+            raw.insert_events(&json).unwrap(),
+            typed.insert_batch(&json, None, Some(&events)).unwrap()
+        );
+        let rows = |db: &MetricsDatabase| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT * FROM metrics ORDER BY id")
+                .unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |row| {
+                (0..columns)
+                    .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        assert_eq!(rows(&raw), rows(&typed));
+        raw.insert_events(&["{malformed".to_string()]).unwrap();
+        assert_eq!(metric_metadata_rows(&raw).last(), Some(&(None, None)));
+        assert_eq!(pending_event_jsons(&raw)[0], "{malformed");
     }
 
     #[test]
@@ -3781,24 +3863,23 @@ mod tests {
         let (mut db, _dir) = create_test_db();
         db.conn
             .execute_batch(
-                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
-             VALUES (zeroblob(16777216),1,5,2), ('{}',1,5,2)",
+                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts,last_sync_error)
+                   VALUES (zeroblob(16777216),1,5,2,NULL), ('{}',1,5,2,NULL),
+                          ('{}',1,9,2,CAST(zeroblob(16777216) AS TEXT)),
+                          ('{}',1,4,NULL,CAST(zeroblob(16777216) AS TEXT))",
             )
             .unwrap();
-        db.prune_old_metrics_if_due().unwrap();
-        let remaining: i64 = db
-            .conn
-            .query_row("SELECT sum(id) FROM metrics", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining, 1);
+        while db.prune_old_metrics_if_due().unwrap().is_none() {}
+        assert_eq!(remaining_ids(&db), "1,3,4");
         // A settings change after the initial policy read rolls back the batch.
         let mut policy = Retention::load(Pending::Protect).unwrap();
         policy.days = if policy.days == 1 { 2 } else { 1 };
         assert!(prune_metrics_now(&mut db.conn, &policy).is_err());
         assert_eq!(
             prune_metrics_now(&mut db.conn, &Retention::load(Pending::Protect).unwrap()).unwrap(),
-            1
+            2
         );
+        assert_eq!(remaining_ids(&db), "4");
     }
 
     #[test]

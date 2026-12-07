@@ -17,6 +17,7 @@ use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::db::{
     METADATA_BACKFILL_BATCH_SIZE, MetricRecord, MetricsDatabase, SKIPPED_LOCALLY,
+    store_metrics_in_db,
 };
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::MetricEventId;
@@ -1018,27 +1019,6 @@ fn pace_background_flush(pace: bool, work: std::time::Duration) {
     if !pause.is_zero() {
         std::thread::sleep(pause);
     }
-}
-
-fn store_metrics_in_db(events: &[MetricEvent]) -> Result<Vec<i64>, GitAiError> {
-    if events.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let event_jsons: Vec<String> = events
-        .iter()
-        .map(serde_json::to_string)
-        .collect::<Result<_, _>>()?;
-
-    if event_jsons.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let db = MetricsDatabase::global()?;
-    let mut db_lock = db
-        .lock()
-        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.insert_events(&event_jsons)
 }
 
 /// How much of the pending backlog one flush invocation may drain, and

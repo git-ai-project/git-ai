@@ -26,8 +26,9 @@ GIT_AI_METRICS_RETENTION_DAYS and GIT_AI_METRICS_MAX_SIZE_MB override config.
 Age (1-365 days; default 365) expires uploaded events of any kind first.
 Size (MiB, off by default) then removes eligible events older than 7 days
 in insertion order. This soft target estimates live pages, not the WAL.
-Recent or protected rows and bookkeeping may exceed it. Events larger
-than 1 MiB need offline cleanup and a cached timestamp.
+Recent or protected rows and bookkeeping may exceed it. If the event and
+its last upload error exceed 1 MiB together, only offline compact can remove
+the row. Events over 1 MiB on their own need a cached timestamp.
 
 Unsynced and locally skipped events never expire by default. Older versions
 marked excluded or malformed events as delivered, so those historical rows
