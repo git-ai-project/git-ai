@@ -1349,7 +1349,13 @@ impl TestRepo {
         fs::create_dir_all(&config_dir).expect("failed to create test HOME config directory");
         let config_path = config_dir.join("config.json");
         let serialized = serde_json::to_string(&config).expect("failed to serialize test config");
-        fs::write(&config_path, serialized).expect("failed to write test HOME config");
+        // A shared daemon may be deciding whether to write a note. Never let
+        // it read an empty or partial config between truncation and write.
+        let mut temp = tempfile::NamedTempFile::new_in(&config_dir).unwrap();
+        temp.write_all(serialized.as_bytes()).unwrap();
+        // std's Windows rename can replace an open reader's file on NTFS,
+        // unlike tempfile's MoveFileExW-only persist.
+        fs::rename(temp.into_temp_path(), config_path).expect("replace test config");
     }
 
     fn sync_test_home_config(&self) {

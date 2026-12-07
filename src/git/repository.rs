@@ -1,5 +1,6 @@
 use crate::config;
 use crate::error::GitAiError;
+use crate::git::fast_reader::HeadKind;
 use crate::git::repo_state::{
     common_dir_for_git_dir, git_dir_for_worktree, is_valid_git_dir, worktree_root_for_path,
 };
@@ -1278,9 +1279,25 @@ impl Repository {
 
     // List all remotes with their URLs as tuples (name, url)
     pub fn remotes_with_urls(&self) -> Result<Vec<(String, String)>, GitAiError> {
-        let config = self.get_git_config_file()?;
-        let mut remotes = Vec::new();
+        Ok(Self::configured_remote_urls(
+            &self.get_git_config_file()?,
+            false,
+        ))
+    }
 
+    pub(crate) fn tracking_urls(
+        &self,
+        batch: Option<&mut CheckpointBranches>,
+    ) -> Result<Vec<(String, String)>, GitAiError> {
+        let config = read_repo_git_config(self.path(), self.common_dir(), Some(self), batch)?;
+        Ok(Self::configured_remote_urls(&config, true))
+    }
+
+    pub(crate) fn configured_remote_urls(
+        config: &gix_config::File<'_>,
+        include_all: bool,
+    ) -> Vec<(String, String)> {
+        let mut remotes = Vec::new();
         for section in config.sections() {
             if !section.header().name().eq_ignore_ascii_case(b"remote") {
                 continue;
@@ -1288,13 +1305,17 @@ impl Repository {
             let Some(name) = section.header().subsection_name() else {
                 continue;
             };
-            let Some(url) = section.body().value("url") else {
-                continue;
-            };
-            remotes.push((name.to_string(), url.to_string()));
+            // A remote can have multiple URLs; none should hide an exclusion.
+            if include_all {
+                for url in section.body().values("url") {
+                    remotes.push((name.to_string(), url.to_string()));
+                }
+            } else if let Some(url) = section.body().value("url") {
+                remotes.push((name.to_string(), url.to_string()));
+            }
         }
 
-        Ok(remotes)
+        remotes
     }
 
     fn load_optional_config_file(
@@ -1311,6 +1332,70 @@ impl Repository {
 
     pub(crate) fn get_git_config_file(&self) -> Result<gix_config::File<'static>, GitAiError> {
         git_config_file_for_repo_paths(self.path(), self.common_dir())
+    }
+
+    pub(crate) fn policy_git_config(&self) -> Result<gix_config::File<'static>, GitAiError> {
+        read_repo_git_config(self.path(), self.common_dir(), Some(self), None)
+    }
+
+    /// A missing or unreadable branch must not silently behave like a
+    /// detached HEAD when selecting a remote or evaluating onbranch includes.
+    pub(crate) fn policy_branch(&self) -> Result<Option<String>, GitAiError> {
+        let branch = self.on_disk_branch()?;
+        if branch.as_deref() == Some(REFTABLE_HEAD) {
+            self.reftable_branch(None)
+        } else {
+            Ok(branch)
+        }
+    }
+
+    fn on_disk_branch(&self) -> Result<Option<String>, GitAiError> {
+        use crate::git::fast_reader::{FastRefReader, HeadKind};
+
+        match FastRefReader::new(self.path(), self.common_dir()).try_read_head() {
+            Some(HeadKind::Detached(_)) => Ok(None),
+            Some(HeadKind::Symbolic(name)) => Ok(Some(name)),
+            None => Err(unknown_policy_branch()),
+        }
+    }
+
+    fn reftable_branch(
+        &self,
+        batch: Option<&mut CheckpointBranches>,
+    ) -> Result<Option<String>, GitAiError> {
+        if !self.common_dir().join("reftable/tables.list").is_file() {
+            return Err(unknown_policy_branch());
+        }
+        if let Some(batch) = batch {
+            return batch.lookup(self);
+        }
+        // Reftable stores a dummy HEAD on disk. Ask Git about this
+        // worktree only, without replaying any caller-supplied options.
+        let git_dir = self.path().to_str().ok_or_else(unknown_policy_branch)?;
+        let args = ["--git-dir", git_dir, "symbolic-ref", "--quiet", "HEAD"].map(String::from);
+        let output = exec_git_allow_nonzero(&args)?;
+        match output.status.code() {
+            Some(0) => {
+                let name = std::str::from_utf8(&output.stdout)
+                    .map_err(|_| unknown_policy_branch())?
+                    .trim_end_matches(['\r', '\n']);
+                if name.starts_with("refs/heads/") && name != REFTABLE_HEAD {
+                    return Ok(Some(name.to_owned()));
+                }
+                Err(unknown_policy_branch())
+            }
+            Some(1) => {
+                // symbolic-ref also exits 1 when HEAD is missing. Verify
+                // the exact root ref without reading any commit objects.
+                let args = ["--git-dir", git_dir, "show-ref", "--exists", "HEAD"].map(String::from);
+                if exec_git_allow_nonzero(&args)?.status.success() {
+                    Ok(None)
+                } else {
+                    Err(unknown_policy_branch())
+                }
+            }
+            _ => Err(unknown_policy_branch()),
+        }
     }
 
     /// Get config value for a given key as a String.
@@ -2273,6 +2358,161 @@ pub(crate) fn git_config_file_for_repo_paths(
     git_dir: &Path,
     git_common_dir: &Path,
 ) -> Result<gix_config::File<'static>, GitAiError> {
+    read_repo_git_config(git_dir, git_common_dir, None, None)
+}
+
+const REFTABLE_HEAD: &str = "refs/heads/.invalid";
+
+fn unknown_policy_branch() -> GitAiError {
+    GitAiError::Generic("Unknown branch for repository policy".into())
+}
+
+#[derive(Default)]
+struct WorktreeBranches {
+    main: Option<HeadKind>,
+    linked: HashMap<PathBuf, HeadKind>,
+}
+
+/// Ephemeral to one mixed checkpoint. Probe a whole reftable family once,
+/// never once per worktree. Fail closed beyond two unrelated families.
+#[derive(Default)]
+pub(crate) struct CheckpointBranches(HashMap<PathBuf, WorktreeBranches>);
+
+impl CheckpointBranches {
+    fn lookup(&mut self, repo: &Repository) -> Result<Option<String>, GitAiError> {
+        // Relative .git links and symlinked ancestors can spell the same
+        // family differently. Normalize only on this reftable batch path.
+        let common = repo.common_dir().canonicalize()?;
+        if self.0.len() >= 2 && !self.0.contains_key(&common) {
+            return Err(unknown_policy_branch());
+        }
+        let main = repo.path() == repo.common_dir() || repo.path().canonicalize()? == common;
+        let branches = self.0.entry(common).or_insert_with(|| {
+            // Cache failures too, so a broken family cannot cause repeated spawns.
+            let load = || {
+                let args = [
+                    "--git-dir",
+                    repo.path().to_str()?,
+                    "worktree",
+                    "list",
+                    "--porcelain",
+                    "-z",
+                ]
+                .map(String::from);
+                let output = exec_git(&args).ok()?;
+                worktree_branches(std::str::from_utf8(&output.stdout).ok()?)
+            };
+            load().unwrap_or_default()
+        });
+        let head = if main {
+            // Git lists the main worktree first. With --separate-git-dir
+            // its path may identify the Git directory, not the checkout.
+            branches.main.as_ref()
+        } else {
+            let exact = branches.linked.get(&repo.workdir);
+            let canonical = branches.linked.get(&repo.canonical_workdir);
+            #[cfg(windows)]
+            let canonical = {
+                let ordinary = windows_worktree_spelling(&repo.canonical_workdir)
+                    .and_then(|path| branches.linked.get(path.as_ref()));
+                if canonical.is_some() && ordinary.is_some() {
+                    return Err(unknown_policy_branch()); // two registrations for one path
+                }
+                canonical.or(ordinary)
+            };
+            if exact.is_some() && canonical.is_some() && exact != canonical {
+                return Err(unknown_policy_branch());
+            }
+            exact.or(canonical)
+        };
+        match head {
+            Some(HeadKind::Symbolic(name)) => Ok(Some(name.clone())),
+            Some(HeadKind::Detached(_)) => Ok(None),
+            None => Err(unknown_policy_branch()),
+        }
+    }
+}
+
+// Windows canonicalize expands short names and adds a verbatim prefix;
+// Git may list the same absolute path without it. Preserve component case
+// and never reinterpret a device namespace or canonicalize Git's entire list.
+#[cfg(windows)]
+fn windows_worktree_spelling(path: &Path) -> Option<std::borrow::Cow<'_, Path>> {
+    use std::borrow::Cow;
+    use std::path::{Component, Prefix};
+
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    let raw = path.to_str()?;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(_) if path.is_absolute() => {
+            Some(Cow::Borrowed(Path::new(raw.strip_prefix(r"\\?\")?)))
+        }
+        Prefix::VerbatimUNC(_, _) => {
+            let unc = raw.strip_prefix(r"\\?\UNC\")?;
+            Some(Cow::Owned(PathBuf::from(format!(r"\\{unc}"))))
+        }
+        _ => None,
+    }
+}
+
+fn worktree_branches(output: &str) -> Option<WorktreeBranches> {
+    let mut branches = WorktreeBranches::default();
+    let mut seen = HashSet::new();
+    for (index, record) in output.strip_suffix("\0\0")?.split("\0\0").enumerate() {
+        let mut fields = record.split('\0');
+        let root = Path::new(fields.next()?.strip_prefix("worktree ")?);
+        if !root.is_absolute() || !seen.insert(root) {
+            return None;
+        }
+        let Some(oid) = fields.next()?.strip_prefix("HEAD ") else {
+            continue; // e.g. bare
+        };
+        let Some(state) = fields.next() else { continue };
+        if !crate::git::repo_state::is_valid_git_oid(oid)
+            || fields.any(|f| f != "locked" && !f.starts_with("locked "))
+        {
+            continue;
+        }
+        let branch = if let Some(name) = state.strip_prefix("branch ") {
+            // An unborn branch has an all-zero HEAD but a real symbolic name.
+            if !name.starts_with("refs/heads/") || name == REFTABLE_HEAD {
+                continue;
+            }
+            HeadKind::Symbolic(name.to_owned())
+        } else if state == "detached" && oid.bytes().any(|b| b != b'0') {
+            HeadKind::Detached(oid.to_owned())
+        } else {
+            continue;
+        };
+        if index == 0 {
+            branches.main = Some(branch);
+        } else {
+            branches.linked.insert(root.to_owned(), branch);
+        }
+    }
+    Some(branches)
+}
+
+fn has_onbranch(config: &gix_config::File<'_>) -> bool {
+    config
+        .sections_by_name("includeIf")
+        .into_iter()
+        .flatten()
+        .any(|s| {
+            s.header()
+                .subsection_name()
+                .is_some_and(|name| name.starts_with(b"onbranch:"))
+        })
+}
+
+fn read_repo_git_config(
+    git_dir: &Path,
+    git_common_dir: &Path,
+    policy: Option<&Repository>,
+    mut batch: Option<&mut CheckpointBranches>,
+) -> Result<gix_config::File<'static>, GitAiError> {
     let mut config =
         gix_config::File::from_globals().map_err(|e| GitAiError::GixError(e.to_string()))?;
 
@@ -2291,9 +2531,44 @@ pub(crate) fn git_config_file_for_repo_paths(
         ..Default::default()
     };
 
-    config
-        .resolve_includes(options)
-        .map_err(|e| GitAiError::GixError(e.to_string()))?;
+    // A nested include can introduce an onbranch condition too. Read
+    // this worktree's HEAD once, only for a policy that encounters includes.
+    let mut head = None;
+    let mut resolve = |file: &mut gix_config::File<'static>| {
+        let mut options = options;
+        if let Some(repo) = policy
+            && (file.sections_by_name("include").is_some()
+                || file.sections_by_name("includeIf").is_some())
+        {
+            let branch = head.get_or_insert_with(|| repo.on_disk_branch());
+            if matches!(branch, Ok(Some(name)) if name == REFTABLE_HEAD) {
+                if !has_onbranch(file) {
+                    // Plain or gitdir includes can themselves introduce an
+                    // onbranch rule. Expand first without a branch; only a
+                    // reachable condition needs native reftable resolution.
+                    let mut expanded = file.clone();
+                    expanded
+                        .resolve_includes(options)
+                        .map_err(|e| GitAiError::GixError(e.to_string()))?;
+                    if !has_onbranch(&expanded) {
+                        *file = expanded;
+                        return Ok(());
+                    }
+                }
+                *branch = repo.reftable_branch(batch.as_deref_mut());
+            }
+            if let Some(name) = branch.as_ref().map_err(|_| unknown_policy_branch())? {
+                options.includes.conditional.branch_name = Some(
+                    name.as_str()
+                        .try_into()
+                        .map_err(|_| unknown_policy_branch())?,
+                );
+            }
+        }
+        file.resolve_includes(options)
+            .map_err(|e| GitAiError::GixError(e.to_string()))
+    };
+    resolve(&mut config)?;
 
     let local_config_path = git_common_dir.join("config");
     let local_config =
@@ -2305,9 +2580,7 @@ pub(crate) fn git_config_file_for_repo_paths(
         .unwrap_or(false);
 
     if let Some(mut local_config) = local_config {
-        local_config
-            .resolve_includes(options)
-            .map_err(|e| GitAiError::GixError(e.to_string()))?;
+        resolve(&mut local_config)?;
         config.append(local_config);
     }
 
@@ -2317,9 +2590,7 @@ pub(crate) fn git_config_file_for_repo_paths(
             &worktree_config_path,
             gix_config::Source::Worktree,
         )? {
-            worktree_config
-                .resolve_includes(options)
-                .map_err(|e| GitAiError::GixError(e.to_string()))?;
+            resolve(&mut worktree_config)?;
             config.append(worktree_config);
         }
     }
@@ -3324,6 +3595,180 @@ fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn policy_cannot_ignore_branch_includes_when_head_is_a_reftable_placeholder() {
+        let repo = crate::git::test_utils::TmpRepo::new().unwrap();
+        repo.git_command(&["config", "includeIf.onbranch:main.path", "policy"])
+            .unwrap();
+        repo.git_command(&["config", "remote.pushDefault", "origin"])
+            .unwrap();
+        repo.git_command(&["config", "remote.origin.url", "fixture"])
+            .unwrap();
+        std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        assert!(repo.gitai_repo().policy_git_config().is_err());
+        let push = crate::git::cli_parser::parse_git_cli_args(&["push".into(), "--all".into()]);
+        assert!(
+            crate::git::sync_authorship::push_remote_from_args(repo.gitai_repo(), &push).is_err()
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn canonical_windows_worktree_matches_gits_disk_and_unc_spellings() {
+        for (canonical, git) in [
+            (r"\\?\C:\Repo\linked", "C:/Repo/linked"),
+            (r"\\?\UNC\host\share\linked", "//host/share/linked"),
+        ] {
+            let path = windows_worktree_spelling(Path::new(canonical)).unwrap();
+            assert_eq!(path.as_ref(), Path::new(git));
+            assert_ne!(path.as_ref(), Path::new(&git.replace("linked", "LINKED")));
+        }
+        assert!(windows_worktree_spelling(Path::new(r"\\?\GLOBALROOT\Device\linked")).is_none());
+    }
+
+    #[test]
+    fn worktree_batch_rejects_unknown_detached_or_ambiguous_entries() {
+        let path = std::env::temp_dir().join("fixture");
+        let root = path.to_str().unwrap();
+        let zero = "0".repeat(40);
+        let record = |field| format!("worktree {root}\0HEAD {zero}\0{field}\0\0");
+        let valid = record("branch refs/heads/main");
+        assert!(worktree_branches(&valid).unwrap().main.is_some());
+        assert!(
+            worktree_branches(&record("detached"))
+                .unwrap()
+                .main
+                .is_none()
+        );
+        assert!(worktree_branches(&(valid.clone() + &valid)).is_none());
+    }
+
+    #[test]
+    fn reftable_batch_recognizes_a_separate_main_git_dir() {
+        let tmp = crate::git::test_utils::TmpRepo::new().unwrap();
+        if tmp.gitai_repo().git_version().unwrap() < (2, 45, 0) {
+            return;
+        }
+        tmp.git_command(&[
+            "init",
+            "--ref-format=reftable",
+            "--separate-git-dir=metadata",
+            "-b",
+            "topic",
+            "checkout",
+        ])
+        .unwrap();
+        let repo = discover_repository_in_path_no_git_exec(&tmp.path().join("checkout")).unwrap();
+        assert_eq!(
+            CheckpointBranches::default()
+                .lookup(&repo)
+                .unwrap()
+                .as_deref(),
+            Some("refs/heads/topic")
+        );
+    }
+
+    #[test]
+    fn reftable_policy_uses_the_worktrees_actual_branch() {
+        let tmp = crate::git::test_utils::TmpRepo::new().unwrap();
+        if tmp.gitai_repo().git_version().unwrap() < (2, 45, 0) {
+            return; // git init --ref-format was introduced in 2.45.
+        }
+        tmp.git_command(&["init", "--ref-format=reftable", "-b", "main", "tables"])
+            .unwrap();
+        let root = tmp.path().join("tables");
+        let repo = discover_repository_in_path_no_git_exec(&root).unwrap();
+        tmp.git_command(&["-C", "tables", "config", "include.path", "policy"])
+            .unwrap();
+        // Plain includes don't need a worktree-list probe.
+        std::fs::write(repo.path().join("policy"), "[include]\npath = nested\n").unwrap();
+        std::fs::write(
+            repo.path().join("nested"),
+            "[remote \"origin\"]\nurl = permitted\n",
+        )
+        .unwrap();
+        let mut batch = CheckpointBranches::default();
+        assert!(repo.tracking_urls(Some(&mut batch)).is_ok());
+        assert!(batch.0.is_empty());
+        std::fs::write(
+            repo.path().join("policy"),
+            "[remote \"origin\"]\nurl = permitted\n\
+             [includeIf \"onbranch:private\"]\npath = private\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("private"),
+            "[remote \"secret\"]\nurl = excluded\n[branch \"private\"]\npushRemote = secret\n",
+        )
+        .unwrap();
+        let urls = |repo: &Repository| repo.tracking_urls(None).unwrap();
+        let main = urls(&repo);
+        assert!(main.contains(&("origin".into(), "permitted".into())));
+        assert!(!main.contains(&("secret".into(), "excluded".into())));
+        assert_eq!(repo.tracking_urls(Some(&mut batch)).unwrap(), main); // unborn
+        tmp.git_command(&["-C", "tables", "commit", "--allow-empty", "-m", "seed"])
+            .unwrap();
+        // Git >= 2.48 can give the same family a different spelling
+        // (linked/../tables/.git) at every linked checkout.
+        tmp.git_command(&[
+            "-C",
+            "tables",
+            "config",
+            "worktree.useRelativePaths",
+            "true",
+        ])
+        .unwrap();
+        tmp.git_command(&[
+            "-C",
+            "tables",
+            "worktree",
+            "add",
+            "-b",
+            "private",
+            "../linked",
+        ])
+        .unwrap();
+        let linked = discover_repository_in_path_no_git_exec(&tmp.path().join("linked")).unwrap();
+        assert!(urls(&linked).contains(&("secret".into(), "excluded".into())));
+        let mut batch = CheckpointBranches::default();
+        assert_eq!(
+            linked.tracking_urls(Some(&mut batch)).unwrap(),
+            urls(&linked)
+        );
+        assert_eq!(repo.tracking_urls(Some(&mut batch)).unwrap(), main);
+        #[cfg(unix)]
+        {
+            let alias = tmp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            let via_alias = discover_repository_in_path_no_git_exec(&alias).unwrap();
+            assert_eq!(via_alias.tracking_urls(Some(&mut batch)).unwrap(), main);
+        }
+        assert_eq!(batch.0.len(), 1);
+        let push = crate::git::cli_parser::parse_git_cli_args(&["push".into()]);
+        assert_eq!(
+            crate::git::sync_authorship::push_remote_from_args(&linked, &push).unwrap(),
+            "secret"
+        );
+        tmp.git_command(&["-C", "linked", "checkout", "--detach"])
+            .unwrap();
+        assert_eq!(urls(&linked), main);
+        let mut batch = CheckpointBranches::default();
+        assert_eq!(linked.tracking_urls(Some(&mut batch)).unwrap(), main);
+        batch.0.clear();
+        for other in ["first", "second"] {
+            batch.0.insert(other.into(), WorktreeBranches::default());
+        }
+        assert!(repo.tracking_urls(Some(&mut batch)).is_err());
+
+        // symbolic-ref --quiet exits 1 for a missing HEAD too.
+        std::fs::write(repo.path().join("reftable/tables.list"), "").unwrap();
+        assert!(repo.policy_git_config().is_err());
+        assert!(
+            repo.tracking_urls(Some(&mut CheckpointBranches::default()))
+                .is_err()
+        );
+    }
 
     fn explicit_command_env(cmd: &Command, key: &str) -> Option<Option<String>> {
         cmd.get_envs()

@@ -16,7 +16,6 @@ use crate::daemon::control_api::{CasSyncPayload, TelemetryEnvelope};
 use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::db::{METADATA_BACKFILL_BATCH_SIZE, MetricRecord, MetricsDatabase};
-use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::MetricEventId;
 use crate::metrics::{MetricEvent, MetricsBatch};
 use crate::observability::MAX_METRICS_PER_ENVELOPE;
@@ -1123,6 +1122,11 @@ where
 {
     let mut result = PendingMetricsFlushResult::default();
     let config = Config::fresh();
+    // Leave every queued row pending until we can evaluate the policy.
+    if config.invalid_repository_policy {
+        return Ok(result);
+    }
+    let mut should_deliver = metric_filter(&config);
 
     // A paced (periodic, background) drain processes a bounded slice of the
     // backlog per flush cycle: pending rows are durable, the next tick (3s)
@@ -1158,9 +1162,9 @@ where
         let mut invalid_ids = Vec::new();
         let mut skipped_ids = Vec::new();
 
-        for record in &batch {
+        for record in batch {
             match serde_json::from_str::<MetricEvent>(&record.event_json) {
-                Ok(event) if should_deliver_metric_event(&config, &event) => {
+                Ok(event) if should_deliver(&event) => {
                     events.push(event);
                     record_ids.push(record.id);
                 }
@@ -1254,19 +1258,33 @@ where
     Ok(result)
 }
 
-fn should_deliver_metric_event(config: &Config, event: &MetricEvent) -> bool {
-    // Transcript-derived events keep flowing for sessions tracked before a
-    // repo was excluded, so they get the same upload-time repo gate.
-    let transcript_derived = event.event_id == MetricEventId::SessionEvent as u16
-        || event.event_id == MetricEventId::TokenUsage as u16;
-    if !transcript_derived {
-        return true;
+pub(crate) fn metric_filter(config: &Config) -> impl FnMut(&MetricEvent) -> bool + '_ {
+    let key = config
+        .has_repository_filters()
+        .then(|| attr_pos::REPO_URL.to_string());
+    // Reuse decisions for interleaved events within this snapshot only.
+    let mut recent: Vec<(String, bool)> = Vec::new();
+    move |event| {
+        let Some(key) = &key else { return true };
+        if let Some(url) = event.attrs.get(key).and_then(serde_json::Value::as_str) {
+            if let Some((_, allowed)) = recent.iter().rev().find(|(key, _)| key == url) {
+                return *allowed;
+            }
+            let allowed = config.allows_url(url);
+            if url.len() <= 512 {
+                if recent.len() == 8 {
+                    recent.remove(0);
+                }
+                recent.push((url.to_owned(), allowed));
+            }
+            return allowed;
+        }
+        // Only known global telemetry is exempt from the allowlist.
+        // Agent usage can contain a branch even without a repository URL.
+        event.event_id == MetricEventId::InstallHooks as u16
+            || event.event_id == MetricEventId::DaemonIngestAnomaly as u16
+            || config.is_allowed_repository_with_remotes(None)
     }
-
-    let remotes = sparse_get_string(&event.attrs, attr_pos::REPO_URL)
-        .flatten()
-        .map(|url| vec![(String::new(), url)]);
-    config.is_allowed_repository_with_remotes(remotes.as_ref())
 }
 
 fn current_unix_ts() -> u64 {

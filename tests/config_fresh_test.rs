@@ -325,3 +325,19 @@ fn test_api_context_picks_up_api_key_changes() {
     let ctx3 = ApiContext::new(None);
     assert!(ctx3.api_key.is_none());
 }
+
+#[cfg(unix)]
+#[test]
+#[serial]
+fn dangling_config_link_never_disables_repository_policy() {
+    let home = TempDir::new().unwrap();
+    let _guard = HomeEnvGuard::set(home.path());
+    let dir = home.path().join(".git-ai");
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(load_file_config_public().is_ok());
+    std::os::unix::fs::symlink("policy.json", dir.join("config.json")).unwrap();
+    assert!(load_file_config_public().is_err());
+    assert!(!Config::fresh().is_allowed_repository(&None));
+    std::fs::write(dir.join("policy.json"), "{}").unwrap();
+    assert!(Config::fresh().is_allowed_repository(&None));
+}

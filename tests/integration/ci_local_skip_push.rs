@@ -37,8 +37,8 @@ fn test_ci_local_merge_skip_push_leaves_remote_notes_untouched() {
         .ok()
         .map(|s| s.trim().to_string());
 
-    let output = repo
-        .git_ai(&[
+    let run = |skip_push| {
+        let mut args = vec![
             "ci",
             "local",
             "merge",
@@ -53,9 +53,14 @@ fn test_ci_local_merge_skip_push_leaves_remote_notes_untouched() {
             "--base-sha",
             base_sha.as_str(),
             "--skip-fetch",
-            "--skip-push",
-        ])
-        .expect("expected local ci to succeed with --skip-push");
+        ];
+        if skip_push {
+            args.push("--skip-push");
+        }
+        repo.git_ai_with_env(&args, &[("GIT_ALLOW_PROTOCOL", "file")])
+            .unwrap()
+    };
+    let output = run(true);
 
     let remote_notes_after = upstream
         .git_og(&["rev-parse", "--verify", "refs/notes/ai"])
@@ -79,4 +84,21 @@ fn test_ci_local_merge_skip_push_leaves_remote_notes_untouched() {
         remote_notes_before, remote_notes_after,
         "remote refs/notes/ai must be unchanged with --skip-push"
     );
+
+    // Replay the same rewrite without --skip-push, with a denied push URL.
+    repo.git_og(&["notes", "--ref=ai", "remove", &merge_sha])
+        .unwrap();
+    let origin = repo.git_og(&["remote", "get-url", "origin"]).unwrap();
+    let other = "https://other.invalid/forge.invalid/org/project";
+    repo.git_og(&["config", "remote.origin.pushurl", other])
+        .unwrap();
+    std::fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        serde_json::json!({"allow_repositories":[origin.trim(),"https://forge.invalid/org/*"]})
+            .to_string(),
+    )
+    .unwrap();
+    let output = run(false);
+    assert!(!output.contains("Pushed authorship"));
+    assert!(output.contains("Skipping authorship push (repository policy)"));
 }
