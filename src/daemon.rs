@@ -12224,13 +12224,33 @@ mod tests {
                 "same",
             ],
         );
-        run_git_for_test(&main, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+        let head = run_git_for_test(&main, &["rev-parse", "HEAD"]);
+        let storage = temp.path().join("worktrees");
+        std::fs::create_dir(&storage).unwrap();
+        let standalone = storage.join("app.git ");
+        std::fs::rename(main.join(".git"), &standalone).unwrap();
+        symlink(&standalone, main.join(".git")).unwrap();
+        run_git_for_test(
+            &main,
+            &["worktree", "add", "-b", "other", "../linked", "HEAD"],
+        );
+        run_git_for_test(&main, &["pack-refs", "--all"]);
         symlink(&linked, &alias).unwrap();
 
-        let input = serde_json::json!({"cwd": alias, "file_paths": [alias.join("f")]});
-        let request = execute_preset_checkpoint("mock_ai", &input.to_string())
-            .unwrap()
-            .remove(0);
+        let checkpoint = |root: &Path| {
+            use crate::commands::checkpoint_agent::orchestrator::BaseCommit;
+            let input = serde_json::json!({"cwd": root, "file_paths": [root.join("f")]});
+            let req = execute_preset_checkpoint("mock_ai", &input.to_string())
+                .unwrap()
+                .remove(0);
+            assert!(matches!(&req.files[0].base_commit, BaseCommit::Sha(sha) if sha == &head));
+            req
+        };
+        checkpoint(&main); // standalone, despite its parent directory name
+        let request = checkpoint(&alias); // linked, relative commondir
+        let marker = standalone.join("worktrees/linked/commondir");
+        std::fs::write(marker, format!("{}\n", standalone.display())).unwrap();
+        checkpoint(&alias); // absolute commondir, trailing space is part of this path
         assert_eq!(request.files[0].repo_work_dir, alias);
         let mut old = serde_json::to_value(&request).unwrap();
         old.as_object_mut().unwrap().remove("head");

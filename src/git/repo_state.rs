@@ -150,13 +150,51 @@ fn main_worktree_for_common_dir(common_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn read_head_state_for_worktree(worktree: &Path) -> Option<HeadState> {
-    read_head_state_for_git_dir(&git_dir_for_worktree(worktree)?)
+    let git_dir = git_dir_for_worktree(worktree)?;
+    read_head_in_dirs(&git_dir, &common_dir_for_git_dir(&git_dir)?)
 }
 
+/// The checkpoint client reads through a physical git dir. A standalone
+/// repository may itself live under "worktrees", so don't guess from its name.
 pub(crate) fn read_head_state_for_git_dir(git_dir: &Path) -> Option<HeadState> {
+    use std::io::{ErrorKind, Read};
+    if git_dir.ends_with(".git") && !git_dir.ends_with("worktrees/.git") {
+        return read_head_in_dirs(git_dir, git_dir);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let marker = match options.open(git_dir.join("commondir")) {
+        Ok(file) => file,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return read_head_in_dirs(git_dir, git_dir);
+        }
+        Err(_) => return None,
+    };
+    const MAX_MARKER_BYTES: u64 = 128 * 1024;
+    let metadata = marker.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+        return None;
+    }
+    let mut value = String::new();
+    marker
+        .take(MAX_MARKER_BYTES + 1)
+        .read_to_string(&mut value)
+        .ok()?;
+    let path = value.trim_end_matches(['\r', '\n']);
+    if path.is_empty() || value.len() as u64 > MAX_MARKER_BYTES {
+        return None;
+    }
+    read_head_in_dirs(git_dir, &git_dir.join(path))
+}
+
+fn read_head_in_dirs(git_dir: &Path, common_dir: &Path) -> Option<HeadState> {
     use crate::git::fast_reader::{FastRefReader, HeadKind};
-    let common_dir = common_dir_for_git_dir(git_dir)?;
-    let reader = FastRefReader::new(git_dir, &common_dir);
+    let reader = FastRefReader::new(git_dir, common_dir);
     match reader.try_read_head()? {
         HeadKind::Symbolic(refname) => {
             let branch = refname.strip_prefix("refs/heads/").map(|s| s.to_string());
@@ -179,6 +217,28 @@ pub(crate) fn read_head_state_for_git_dir(git_dir: &Path) -> Option<HeadState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_head_declines_a_pipe_without_waiting_for_a_writer() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        fs::write(dir.join("HEAD"), "a".repeat(40)).unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(dir.join("commondir"))
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(read_head_state_for_git_dir(&dir)).unwrap());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_secs(3))
+                .expect("blocked reading commondir")
+                .is_none()
+        );
+    }
 
     fn write_file(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {
