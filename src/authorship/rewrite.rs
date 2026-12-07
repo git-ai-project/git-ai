@@ -396,7 +396,13 @@ pub(crate) fn handle_rewrite_event_with_metrics(
             ref source_head,
             ref squash_commit,
             ref onto,
-        } => handle_squash_merge(repo, source_head, squash_commit, onto),
+        } => handle_squash_merge(
+            repo,
+            source_head,
+            squash_commit,
+            onto,
+            MissingRenameProof::KeepIndependent,
+        ),
         RewriteEvent::NonFastForward {
             ref old_tip,
             ref new_tip,
@@ -475,11 +481,17 @@ pub(crate) fn handle_non_fast_forward_rewrite_with_operation(
     ))
 }
 
-fn handle_squash_merge(
+pub(crate) enum MissingRenameProof {
+    KeepIndependent,
+    FailForRetry,
+}
+
+pub(crate) fn handle_squash_merge(
     repo: &Repository,
     source_head: &str,
     squash_commit: &str,
     onto: &str,
+    missing: MissingRenameProof,
 ) -> Result<RewriteOutcome, GitAiError> {
     // Git 2.22 has no --end-of-options. Reject options before passing any
     // revisions to Git, including the parent diff below.
@@ -584,7 +596,7 @@ fn handle_squash_merge(
     // Check actual remaps against the squash's real parent, after all shifts
     // and before merging any explicit conflict-resolution authorship.
     if !remapped.is_empty() && !final_log.attestations.is_empty() {
-        retain_squash_renames(repo, squash_commit, &mut final_log, remapped)?;
+        retain_squash_renames(repo, squash_commit, &mut final_log, remapped, missing)?;
     }
     drop(diff_results);
     retain_squash_sessions(&mut final_log);
@@ -664,6 +676,7 @@ fn retain_squash_renames(
     squash_commit: &str,
     log: &mut AuthorshipLog,
     mut pending: HashSet<&str>,
+    missing: MissingRenameProof,
 ) -> Result<(), GitAiError> {
     let mut args = repo.global_args_for_exec();
     // A shallow boundary can hide a locally available parent. Inspect the
@@ -756,8 +769,8 @@ fn retain_squash_renames(
         }
     });
     if let Err(err) = result {
-        // A missing shallow parent or promised tree proves no remaps. Keep
-        // independent paths, but never publish a partially read diff.
+        // A missing shallow parent or promised tree proves no remaps.
+        // Never publish a partially read diff.
         let unavailable = matches!(&err, GitAiError::GitCliError { stderr, .. }
             if stderr.contains(" from promisor remote")
                 || stderr.contains("unable to read tree ")
@@ -765,6 +778,20 @@ fn retain_squash_renames(
                     && repo.common_dir().join("shallow").is_file()));
         if saw_output || !unavailable {
             return Err(err);
+        }
+        // An intermediate rename may have been deleted by a later shift.
+        if matches!(missing, MissingRenameProof::FailForRetry) {
+            if !log
+                .attestations
+                .iter()
+                .any(|file| pending.contains(file.file_path.as_str()))
+            {
+                return Ok(());
+            }
+            return Err(GitAiError::Generic(
+                "Cannot verify squash renames; fetch the landing parent and its trees, then retry."
+                    .into(),
+            ));
         }
     }
     if pending.len() == 1 {
