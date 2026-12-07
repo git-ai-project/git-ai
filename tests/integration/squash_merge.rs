@@ -574,14 +574,43 @@ crate::reuse_tests_in_worktree!(
     test_prepare_working_log_squash_multiple_sessions_standard_human,
 );
 
+fn squash_args<'a>(squash: &'a str, head: &'a str, onto: &'a str) -> [&'a str; 15] {
+    [
+        "ci",
+        "local",
+        "merge",
+        "--merge-commit-sha",
+        squash.trim(),
+        "--base-ref",
+        "main",
+        "--head-ref",
+        "feature",
+        "--head-sha",
+        head.trim(),
+        "--base-sha",
+        onto,
+        "--skip-fetch",
+        "--skip-push",
+    ]
+}
+
 #[rstest::rstest]
-#[case::default(&[])]
-#[case::icase(&[("GIT_ICASE_PATHSPECS", "1")])]
-#[case::glob(&[("GIT_GLOB_PATHSPECS", "1")])]
-#[case::literal(&[("GIT_LITERAL_PATHSPECS", "1")])]
-#[case::noglob(&[("GIT_NOGLOB_PATHSPECS", "1")])]
-fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &str)]) {
+#[case::default(&[], 1)]
+#[case::icase(&[("GIT_ICASE_PATHSPECS", "1")], 1)]
+#[case::many_icase(&[("GIT_ICASE_PATHSPECS", "1")], 9)]
+#[case::glob(&[("GIT_GLOB_PATHSPECS", "1")], 9)]
+#[case::literal(&[("GIT_LITERAL_PATHSPECS", "1")], 1)]
+#[case::noglob(&[("GIT_NOGLOB_PATHSPECS", "1")], 9)]
+fn squash_does_not_credit_incoming_lookalike_as_a_rename(
+    #[case] env: &[(&str, &str)],
+    #[case] copies: usize,
+) {
     let repo = TestRepo::new();
+    let (middle, destination) = if env.is_empty() {
+        ("stage β", "final [α]")
+    } else {
+        ("renamed", "final [name]")
+    };
     repo.filename("base").set_contents(crate::lines!["base"]);
     repo.stage_all_and_commit("base").unwrap();
     repo.git(&["branch", "-M", "main"]).unwrap();
@@ -590,14 +619,19 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &
         .set_contents(crate::lines!["@AGENTS.md".ai()]);
     repo.filename("old")
         .set_contents(crate::lines!["code".ai()]);
-    repo.filename("other")
-        .set_contents(crate::lines!["second file".ai()]);
+    let others: Vec<_> = (0..copies).map(|i| format!("Second{i}")).collect();
+    for name in &others {
+        repo.filename(&format!("old{name}"))
+            .set_contents(crate::lines!["second file".ai()]);
+    }
     let first = repo.stage_all_and_commit("feature").unwrap();
-    assert_eq!(first.authorship_log.metadata.sessions.len(), 3);
+    assert_eq!(first.authorship_log.metadata.sessions.len(), 2 + copies);
     let first = first.commit_sha;
     repo.git_og(&["rm", "deleted"]).unwrap();
-    repo.git_og(&["mv", "other", "second"]).unwrap();
-    repo.git_og(&["mv", "old", "renamed"]).unwrap();
+    for name in &others {
+        repo.git_og(&["mv", &format!("old{name}"), name]).unwrap();
+    }
+    repo.git_og(&["mv", "old", middle]).unwrap();
     repo.git_og(&["commit", "-m", "delete and rename"]).unwrap();
 
     repo.git_og(&["checkout", "main"]).unwrap();
@@ -620,28 +654,35 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &
 
     repo.git_og(&["checkout", "main"]).unwrap();
     repo.git_og(&["merge", "--squash", "feature"]).unwrap();
-    repo.git_og(&["mv", "renamed", "final [name]"]).unwrap();
+    repo.git_og(&["mv", middle, destination]).unwrap();
+    if env.is_empty() {
+        // A mode-only change did not introduce the incoming line either.
+        repo.git_og(&["update-index", "--chmod=+x", "incoming"])
+            .unwrap();
+    }
     repo.git_og(&["commit", "-m", "squash"]).unwrap();
     let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
-    let args = [
-        "ci",
-        "local",
-        "merge",
-        "--merge-commit-sha",
-        squash.trim(),
-        "--base-ref",
-        "main",
-        "--head-ref",
-        "feature",
-        "--head-sha",
-        head.trim(),
-        "--base-sha",
-        &onto,
-        "--skip-fetch",
-        "--skip-push",
-    ];
+    let args = squash_args(&squash, &head, &onto);
     let note = if env.is_empty() {
-        repo.git_ai(&args).unwrap();
+        use git_ai::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+        use git_ai::git::repository::find_repository_in_path;
+
+        // Reject revision options without requiring --end-of-options (Git 2.24+).
+        let git_repo = find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
+        let invalid = RewriteEvent::SquashMerge {
+            source_head: head.trim().into(),
+            squash_commit: "--all".into(),
+            onto: onto.clone(),
+        };
+        let error = handle_rewrite_event(&git_repo, invalid).unwrap_err();
+        assert!(error.to_string().contains("Invalid squash revision"));
+
+        let trace = repo.test_home_path().join("git-commands.log");
+        repo.git_ai_with_env(&args, &[("GIT_TRACE_PERFORMANCE", trace.to_str().unwrap())])
+            .unwrap();
+        let commands = std::fs::read_to_string(trace).unwrap();
+        assert!(commands.contains(&format!("rev-list --parents -1 {} --", squash.trim())));
+        assert!(commands.contains(&format!("--diff-filter=d -r -z {} --", squash.trim())));
         repo.read_authorship_note(squash.trim()).unwrap()
     } else {
         // Use cached notes: Git's ls-tree cannot handle inherited icase/glob.
@@ -666,8 +707,85 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename(#[case] env: &[(&str, &
         .map(|a| a.file_path.as_str())
         .collect();
     files.sort_unstable();
-    assert_eq!(files, ["final [name]", "second"]);
-    assert_eq!(log.metadata.sessions.len(), 2);
-    repo.filename("final [name]")
+    let mut expected: Vec<_> = others.iter().map(String::as_str).collect();
+    expected.push(destination);
+    assert_eq!(files, expected);
+    assert_eq!(log.metadata.sessions.len(), 1 + copies);
+    repo.filename(destination)
         .assert_lines_and_blame(crate::lines!["code".ai()]);
+    for name in &others {
+        repo.filename(name)
+            .assert_lines_and_blame(crate::lines!["second file".ai()]);
+    }
+    assert_eq!(repo.stats().unwrap().ai_additions as usize, 1 + copies);
+}
+
+#[rstest::rstest]
+#[case::renamed("incoming", false)]
+#[case::removed("unrelated", false)]
+#[case::shared("incoming", true)]
+fn squash_keeps_shared_session_only_if_a_line_survives(#[case] incoming: &str, #[case] keep: bool) {
+    let repo = TestRepo::new();
+    repo.git(&["commit", "--allow-empty", "-m", "base"])
+        .unwrap();
+    repo.git(&["branch", "-M", "main"]).unwrap();
+    repo.git(&["checkout", "-b", "feature"]).unwrap();
+    // Both paths belong to the same session.
+    std::fs::write(repo.path().join("deleted"), "@AGENTS.md\n").unwrap();
+    std::fs::write(repo.path().join("code.txt"), "suggestion\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "deleted", "code.txt"])
+        .unwrap();
+    let source = repo.stage_all_and_commit("feature").unwrap();
+    assert_eq!(source.authorship_log.metadata.sessions.len(), 1);
+    repo.filename("deleted")
+        .assert_lines_and_blame(crate::lines!["@AGENTS.md".ai()]);
+    repo.filename("code.txt")
+        .assert_lines_and_blame(crate::lines!["suggestion".ai()]);
+
+    repo.git_og(&["checkout", "main"]).unwrap();
+    let contents = if incoming == "unrelated" {
+        "different\n"
+    } else {
+        "@AGENTS.md\n"
+    };
+    std::fs::write(repo.path().join(incoming), contents).unwrap();
+    let onto = repo.stage_all_and_commit("incoming file").unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    repo.git_og(&["rm", "-f", "deleted"]).unwrap();
+    if !keep {
+        std::fs::write(repo.path().join("code.txt"), "human resolution\n").unwrap();
+    }
+    repo.git_og(&["commit", "-am", "squash"]).unwrap();
+    let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let diff = repo
+        .git_og(&["diff", "-M", "--name-status", &source.commit_sha, "HEAD"])
+        .unwrap();
+    assert_eq!(
+        diff.contains("R100\tdeleted\tincoming"),
+        incoming == "incoming",
+        "{diff}"
+    );
+
+    let result = repo
+        .git_ai(&squash_args(&squash, &source.commit_sha, &onto.commit_sha))
+        .unwrap();
+    let note = repo.read_authorship_note(squash.trim()).unwrap();
+    let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    if keep {
+        assert_eq!(log.attestations.len(), 1, "{note}");
+        assert_eq!(log.attestations[0].file_path, "code.txt");
+        assert_eq!(
+            log.metadata.sessions,
+            source.authorship_log.metadata.sessions
+        );
+        repo.filename("code.txt")
+            .assert_lines_and_blame(crate::lines!["suggestion".ai()]);
+        return;
+    }
+    repo.filename("code.txt")
+        .assert_lines_and_blame(crate::lines!["human resolution".unattributed_human()]);
+    assert_eq!(repo.stats().unwrap().ai_additions, 0);
+    assert!(log.attestations.is_empty(), "{note}");
+    assert!(log.metadata.sessions.is_empty(), "{result}\n{note}");
+    assert!(result.contains("no AI authorship to track"), "{result}");
 }

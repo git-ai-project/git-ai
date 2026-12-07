@@ -559,26 +559,26 @@ impl<'a> Commit<'a> {
 
     // Return an iterator over the parents of this commit.
     pub fn parents(&self) -> Parents<'a> {
-        // Use `git show -s --format=%P <oid>` to get whitespace-separated parent OIDs
-        let mut args = self.repo.global_args_for_exec();
-        args.push("show".to_string());
-        args.push("-s".to_string());
-        args.push("--format=%P".to_string());
-        args.push(self.oid.clone());
-
-        let parent_oids: Vec<String> = match exec_git(&args) {
-            Ok(output) => {
-                let stdout = String::from_utf8(output.stdout).unwrap_or_default();
-                stdout.split_whitespace().map(|s| s.to_string()).collect()
-            }
-            Err(_) => Vec::new(),
-        };
-
-        Parents {
+        let mut parents = Parents {
             repo: self.repo,
-            parent_oids,
+            parent_oids: Vec::new(),
             index: 0,
+        };
+        // Git 2.22 predates --end-of-options.
+        if self.oid.starts_with('-') {
+            return parents;
         }
+        // Unlike show -s, rev-list need not compute a tree diff.
+        let mut args = self.repo.global_args_for_exec();
+        args.extend(["rev-list", "--parents", "-1", &self.oid, "--"].map(String::from));
+        if let Ok(output) = exec_git(&args) {
+            parents.parent_oids = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .skip(1) // the commit itself
+                .map(str::to_owned)
+                .collect();
+        }
+        parents
     }
 
     // Get the number of parents of this commit.

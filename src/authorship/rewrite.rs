@@ -481,8 +481,14 @@ fn handle_squash_merge(
     squash_commit: &str,
     onto: &str,
 ) -> Result<RewriteOutcome, GitAiError> {
-    use crate::authorship::hunk_shift::apply_hunk_shifts_to_file_attestation;
-
+    // Git 2.22 has no --end-of-options. Reject options before passing any
+    // revisions to Git, including the parent diff below.
+    if [source_head, squash_commit, onto]
+        .iter()
+        .any(|rev| rev.starts_with('-'))
+    {
+        return Err(GitAiError::Generic("Invalid squash revision".into()));
+    }
     // Exclude all history already reachable from the destination, even with
     // multiple merge bases, without a separate merge-base process.
     let mut sources = list_commits_in_range(repo, onto, source_head);
@@ -549,31 +555,17 @@ fn handle_squash_merge(
     // Single batched diff-tree call for ALL intermediate shifts + final shift
     let mut diff_results = compute_diff_trees_batch(repo, &diff_pairs)?;
     drop(diff_pairs);
-    // Index by old path in place, without allocating a second map of renames.
     for diff in &mut diff_results {
-        diff.renames.sort_unstable();
+        prepare_squash_renames(diff);
     }
-
-    // Phase 1: Shift intermediate notes to source_head's coordinate space and merge
-    let mut merged_log: Option<AuthorshipLog> = None;
-
     let mut remapped = HashSet::new();
+
+    // Shift intermediate notes to source_head's coordinate space and merge.
+    let mut merged_log: Option<AuthorshipLog> = None;
     for note in source_notes {
         let mut log = note.log;
-
         if let Some(idx) = note.diff_idx {
-            let diff_to_tip = &diff_results[idx];
-            remap_squash_paths(&mut log, &diff_to_tip.renames, &mut remapped);
-            if !diff_to_tip.hunks_by_file.is_empty() {
-                log.attestations = log
-                    .attestations
-                    .into_iter()
-                    .filter_map(|fa| match diff_to_tip.hunks_by_file.get(&fa.file_path) {
-                        Some(hunks) => apply_hunk_shifts_to_file_attestation(&fa, hunks),
-                        None => Some(fa),
-                    })
-                    .collect();
-            }
+            shift_squash_log(&mut log, &diff_results[idx], &mut remapped);
         }
 
         match merged_log.as_mut() {
@@ -586,61 +578,16 @@ fn handle_squash_merge(
         return Ok(RewriteOutcome::empty());
     };
 
-    // Phase 2: Shift merged log from source_head to squash_commit
-    let diff_result = &diff_results[final_diff_idx];
+    shift_squash_log(&mut final_log, &diff_results[final_diff_idx], &mut remapped);
 
-    remap_squash_paths(&mut final_log, &diff_result.renames, &mut remapped);
-
-    // Across branches Git can pair a deleted path with unrelated incoming content.
-    // Only carry rename credit to paths actually changed by this squash, before
-    // merging any existing conflict-resolution credit. Compare to its real parent.
-    if !remapped.is_empty() {
-        let mut args = repo.global_args_for_exec();
-        // Prune unrelated trees for small queries. Bound Git's pathspec matching
-        // work and argv size; avoid Unicode normalization for non-ASCII paths.
-        let scoped = remapped.len() <= 8 && remapped.iter().all(|p| p.len() <= 512 && p.is_ascii());
-        if scoped {
-            // Use per-path literal magic, compatible with inherited glob and icase.
-            args.push("--no-literal-pathspecs".into());
-        }
-        args.extend(
-            [
-                "diff-tree",
-                "--no-commit-id",
-                "--no-renames",
-                "--name-only",
-                "--diff-filter=d",
-                "-r",
-                "-z",
-                squash_commit,
-                "--",
-            ]
-            .map(String::from),
-        );
-        if scoped {
-            args.extend(remapped.iter().map(|p| format!(":(top,literal){p}")));
-        }
-        crate::git::repository::exec_git_stdin_records(&args, &[], 0, |path| {
-            if let Ok(path) = std::str::from_utf8(path) {
-                remapped.remove(path);
-            }
-        })?;
-        prune_squash_paths(&mut final_log, &remapped);
+    // A deleted file can look like a rename to unrelated incoming content.
+    // Check actual remaps against the squash's real parent, after all shifts
+    // and before merging any explicit conflict-resolution authorship.
+    if !remapped.is_empty() && !final_log.attestations.is_empty() {
+        retain_squash_renames(repo, squash_commit, &mut final_log, remapped)?;
     }
-
-    drop(remapped);
-    if !diff_result.hunks_by_file.is_empty() {
-        final_log.attestations = final_log
-            .attestations
-            .into_iter()
-            .filter_map(|fa| match diff_result.hunks_by_file.get(&fa.file_path) {
-                Some(hunks) => apply_hunk_shifts_to_file_attestation(&fa, hunks),
-                None => Some(fa),
-            })
-            .collect();
-    }
-
     drop(diff_results);
+    retain_squash_sessions(&mut final_log);
     final_log.metadata.base_commit_sha = squash_commit.to_string();
 
     let shifted_log = match existing_target_log {
@@ -664,54 +611,170 @@ fn handle_squash_merge(
     }
 }
 
-fn remap_squash_paths<'a>(
+fn prepare_squash_renames(diff: &mut DiffTreeResult) {
+    for (from, to) in &mut diff.renames {
+        for path in [from, to] {
+            if path.starts_with('"') {
+                *path = crate::utils::unescape_git_path(path);
+            }
+        }
+    }
+    diff.renames.sort_unstable();
+}
+
+fn shift_squash_log<'a>(
     log: &mut AuthorshipLog,
-    renames: &'a [(String, String)],
+    diff: &'a DiffTreeResult,
     remapped: &mut HashSet<&'a str>,
 ) {
-    if renames.is_empty() || log.attestations.is_empty() {
+    use crate::authorship::hunk_shift::apply_hunk_shifts_to_attestation_entries;
+
+    if diff.renames.is_empty() && diff.hunks_by_file.is_empty() {
         return;
     }
-    for file in &mut log.attestations {
-        if let Ok(idx) = renames.binary_search_by(|(from, _)| from.cmp(&file.file_path)) {
-            let to = &renames[idx].1;
+    // Look up each original path once. A rename must not cascade through a
+    // second rename within the same tree pair.
+    log.attestations.retain_mut(|file| {
+        if let Ok(idx) = diff
+            .renames
+            .binary_search_by(|(from, _)| from.cmp(&file.file_path))
+        {
+            let to = &diff.renames[idx].1;
+            // Never let an ambiguous C escape or an unrepresentable
+            // destination inject another path into the line-based note.
+            if to == "---"
+                || to.contains(['\n', '\r', '\u{fffd}', '\\'])
+                || (!to.contains([' ', '\t'])
+                    && (to.trim_end() != to || (to.starts_with('"') && to.ends_with('"'))))
+            {
+                return false;
+            }
             file.file_path.clone_from(to);
             remapped.insert(to);
         }
-    }
+        if let Some(hunks) = diff.hunks_by_file.get(&file.file_path) {
+            file.entries = apply_hunk_shifts_to_attestation_entries(&file.entries, hunks);
+        }
+        !file.entries.is_empty()
+    });
 }
 
-fn prune_squash_paths(log: &mut AuthorshipLog, rejected: &HashSet<&str>) {
-    if rejected.is_empty() {
+fn retain_squash_renames(
+    repo: &Repository,
+    squash_commit: &str,
+    log: &mut AuthorshipLog,
+    mut pending: HashSet<&str>,
+) -> Result<(), GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    args.push("--no-literal-pathspecs".into());
+    args.extend(
+        [
+            "diff-tree",
+            "--no-commit-id",
+            "--no-renames",
+            "--raw",
+            "--no-abbrev",
+            "--diff-filter=d",
+            "-r",
+            "-z",
+            squash_commit,
+            "--",
+        ]
+        .map(String::from),
+    );
+    // Small sets can use exact paths. For larger sets group by the first
+    // byte after their common directory, then trim each group to its shared
+    // prefix. Never put user-supplied wildcard syntax in a glob.
+    if pending.len() <= 8 && pending.iter().all(|p| p.len() <= 512) {
+        args.extend(pending.iter().map(|p| format!(":(top,literal){p}")));
+    } else {
+        let first = pending.iter().min().unwrap();
+        let last = pending.iter().max().unwrap();
+        let root = first
+            .rmatch_indices('/')
+            .map(|(i, _)| &first[..=i])
+            .find(|dir| {
+                dir.len() <= 240
+                    && last.starts_with(dir)
+                    && dir.is_ascii()
+                    && !dir.contains(['*', '?', '[', '\\'])
+            })
+            .unwrap_or("");
+        let mut prefixes = std::collections::BTreeMap::new();
+        for &path in &pending {
+            let Some(&initial) = path.as_bytes().get(root.len()) else {
+                continue;
+            };
+            let prefix = prefixes.entry(initial).or_insert(path);
+            let len = prefix
+                .bytes()
+                .zip(path.bytes())
+                .take(240)
+                .take_while(|&(a, b)| a == b && a.is_ascii() && !b"*?[\\".contains(&a))
+                .count();
+            *prefix = &path[..len];
+        }
+        // Bound both argv size and Git's per-path matching work. If a prefix
+        // cannot safely represent all its members, fall back to a wider scan.
+        if prefixes.len() <= 8 && prefixes.values().all(|p| !p.is_empty()) {
+            for p in prefixes.values() {
+                args.push(format!(":(top,glob){p}*"));
+                args.push(format!(":(top,glob){p}*/**"));
+            }
+        } else if prefixes.keys().all(u8::is_ascii_alphanumeric) {
+            // icase folds names to lowercase but not bracket classes.
+            let letters: String = prefixes
+                .keys()
+                .flat_map(|&c| [c as char, c.to_ascii_lowercase() as char])
+                .collect();
+            args.push(format!(":(top,glob){root}[{letters}]*"));
+            args.push(format!(":(top,glob){root}[{letters}]*/**"));
+        }
+    }
+    // With renames disabled, each raw record is a header and one exact path.
+    // A mode-only change has identical blob IDs and cannot add credited lines.
+    let mut changed = None;
+    crate::git::repository::exec_git_stdin_records(&args, &[], 0, |record| {
+        if let Some(keep) = changed.take() {
+            if keep && let Ok(path) = std::str::from_utf8(record) {
+                pending.remove(path);
+            }
+        } else {
+            let mut fields = record.split(|&b| b == b' ');
+            let regular_file = matches!(fields.nth(1), Some(b"100644" | b"100755"));
+            let old_blob = fields.next();
+            let new_blob = fields.next();
+            changed = Some(regular_file && new_blob.is_some() && old_blob != new_blob);
+        }
+    })?;
+    if pending.len() == 1 {
+        let rejected = *pending.iter().next().unwrap();
+        log.attestations.retain(|file| file.file_path != rejected);
+    } else if !pending.is_empty() {
+        log.attestations
+            .retain(|file| !pending.contains(file.file_path.as_str()));
+    }
+    Ok(())
+}
+
+fn retain_squash_sessions(log: &mut AuthorshipLog) {
+    if log.metadata.sessions.is_empty() {
         return;
     }
-    // Prune only sessions stranded by this filter, not legacy non-landing prompts.
-    fn session(hash: &str) -> &str {
-        hash.split_once("::").map_or(hash, |(id, _)| id)
-    }
-    let mut stranded = HashSet::new();
-    log.attestations.retain(|file| {
-        if !rejected.contains(file.file_path.as_str()) {
-            return true;
-        }
-        for entry in &file.entries {
-            if entry.hash.starts_with("s_") {
-                stranded.insert(session(&entry.hash).to_owned());
-            }
-        }
-        false
-    });
-    for file in &log.attestations {
-        if stranded.is_empty() {
-            return;
-        }
-        for entry in &file.entries {
-            stranded.remove(session(&entry.hash));
+    // Session records describe credited lines, unlike legacy prompts which
+    // can also contain non-landing usage. Check references across all files.
+    let mut sessions = HashSet::new();
+    // A single turn can touch thousands of consecutive files.
+    let mut previous = "";
+    for entry in log.attestations.iter().flat_map(|file| &file.entries) {
+        if !entry.line_ranges.is_empty() && entry.hash.starts_with("s_") && entry.hash != previous {
+            previous = &entry.hash;
+            sessions.insert(previous.split("::").next().unwrap());
         }
     }
-    for id in stranded {
-        log.metadata.sessions.remove(&id);
-    }
+    log.metadata
+        .sessions
+        .retain(|id, _| sessions.contains(id.as_str()));
 }
 
 fn squash_metric_outcome(
@@ -1540,6 +1603,12 @@ impl DiffTreeChunkParser {
             if let Some(from_path) = self.current_rename_from.take() {
                 self.renames.push((from_path, to_path.to_string()));
             }
+        } else if self.active_hunk_new_line.is_none()
+            && let Some(path) = line.strip_prefix("+++ b/")
+            && path.contains(" b/")
+        {
+            // " b/" can also occur inside an unquoted filename.
+            self.current_file = Some(path.trim_end_matches('\t').to_owned());
         } else if line.starts_with("@@")
             && let Some(ref file) = self.current_file
             && let Some(hunk) = parse_hunk_header(line)
@@ -1591,6 +1660,13 @@ fn parse_diff_tree_output(output: &str) -> DiffTreeResult {
 }
 
 fn extract_b_path(diff_header: &str) -> Option<String> {
+    if diff_header.ends_with('"')
+        && let Some(pos) = diff_header.rfind(" \"b/")
+    {
+        let mut path = crate::utils::unescape_git_path(&diff_header[pos + 1..]);
+        path.drain(..2); // b/
+        return Some(path);
+    }
     // Format: "a/path b/path" or "a/path with spaces b/path with spaces"
     // The b/ path starts after the last occurrence of " b/"
     let marker = " b/";
@@ -1721,6 +1797,25 @@ index abc123..def456 100644
         assert_eq!(hunks[0].old_count, 2);
         assert_eq!(hunks[0].new_start, 5);
         assert_eq!(hunks[0].new_count, 3);
+    }
+
+    #[test]
+    fn test_parse_diff_tree_quoted_rename_and_hunk_use_the_same_path() {
+        let output = r#"diff --git "a/\316\261" "b/\316\262"
+rename from "\316\261"
+rename to "\316\262"
+@@ -0,0 +1 @@
++header
+diff --git a/a b/inner b/a b/inner
++++ b/a b/inner
+@@ -0,0 +1 @@
++header
+"#;
+        let mut diff = parse_diff_tree_output(output);
+        prepare_squash_renames(&mut diff);
+        assert_eq!(diff.renames, [("α".into(), "β".into())]);
+        assert_eq!(diff.hunks_by_file["β"][0].new_count, 1);
+        assert_eq!(diff.hunks_by_file["a b/inner"][0].new_count, 1);
     }
 
     #[test]
@@ -2402,6 +2497,24 @@ diff --git a/c.txt b/c.txt
     }
 
     #[test]
+    fn squash_drops_only_unrepresentable_renames() {
+        for path in ["---", "\"", "\"x\"", "bad\nfake", "bad\r", "�", "\\a"] {
+            let mut log = authorship_log_for_streaming_merge_test(1);
+            let mut other = log.attestations[0].clone();
+            other.file_path = "other".into();
+            let original = log.attestations[0].file_path.clone();
+            log.attestations.push(other);
+            let diff = DiffTreeResult {
+                renames: vec![(original, path.to_owned())],
+                ..Default::default()
+            };
+            shift_squash_log(&mut log, &diff, &mut HashSet::new());
+            assert_eq!(log.attestations.len(), 1, "{path:?}");
+            assert_eq!(log.attestations[0].file_path, "other");
+        }
+    }
+
+    #[test]
     fn squash_prunes_only_sessions_that_lose_their_last_path() {
         let mut log = authorship_log_for_streaming_merge_test(1);
         let mut entry = log.attestations[0].entries[0].clone();
@@ -2411,9 +2524,11 @@ diff --git a/c.txt b/c.txt
         entry.hash = "s_1::t_other".into();
         log.get_or_create_file("shared").add_entry(entry);
 
-        prune_squash_paths(&mut log, &HashSet::from(["incoming"]));
+        log.attestations.retain(|file| file.file_path != "incoming");
+        retain_squash_sessions(&mut log);
         assert!(log.metadata.sessions.contains_key("s_1"));
-        prune_squash_paths(&mut log, &HashSet::from(["shared"]));
+        log.attestations.retain(|file| file.file_path != "shared");
+        retain_squash_sessions(&mut log);
         assert!(log.metadata.sessions.is_empty());
         assert_eq!(log.attestations[0].entries[0].hash, "h_1");
         assert_eq!(log.metadata.prompts.len(), 1);
