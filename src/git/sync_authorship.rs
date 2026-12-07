@@ -67,41 +67,70 @@ pub fn fetch_remote_from_args(
     })
 }
 
+// In a successful push the first positional is the repository, even when
+// it looks like a refspec or an unknown insteadOf alias. It overrides --repo.
+// Never substitute the upstream for an explicit (possibly excluded) target.
+fn explicit_push_remote(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str);
+    let mut remote = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().or(remote);
+        } else if let Some(flag) = arg.strip_prefix("--") {
+            // Git accepts unambiguous long-option prefixes.
+            let (name, value) = flag
+                .split_once('=')
+                .map_or((flag, None), |(k, v)| (k, Some(v)));
+            if "repo".starts_with(name) {
+                remote = value.or_else(|| args.next());
+            } else if "no-repo".starts_with(name) && name.starts_with("no-") {
+                remote = None;
+            } else if value.is_none()
+                && ["push-option", "receive-pack", "exec", "recurse-submodules"]
+                    .iter()
+                    .any(|option| option.starts_with(name))
+            {
+                args.next();
+            }
+        } else if arg.starts_with('-') {
+            if arg.split_once('o').is_some_and(|(_, v)| v.is_empty()) {
+                args.next(); // -o or a short-option group ending in -o
+            }
+        } else {
+            return Some(arg);
+        }
+    }
+    remote
+}
+
 pub fn push_remote_from_args(
     repository: &Repository,
     parsed_args: &ParsedGitInvocation,
 ) -> Result<String, GitAiError> {
-    let remotes = repository.remotes().ok();
-    let remote_names: Vec<String> = remotes
-        .as_ref()
-        .map(|r| {
-            (0..r.len())
-                .filter_map(|i| r.get(i).map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let specified_remote =
-        extract_repository_arg_from_args(&parsed_args.command_args).or_else(|| {
-            parsed_args
-                .command_args
-                .iter()
-                .find(|a| remote_names.iter().any(|r| r == *a))
-                .cloned()
-        });
-
-    let remote = specified_remote
-        .or_else(|| repository.upstream_remote().ok().flatten())
-        .or_else(|| repository.get_default_remote().ok().flatten());
-
-    remote.map(|r| r.to_string()).ok_or_else(|| {
-        GitAiError::Generic(
-            "Could not determine a remote for push operation. \
-                 No remote was specified in args, no upstream is configured, \
-                 and no default remote was found."
-                .to_string(),
-        )
-    })
+    let remote = if let Some(remote) = explicit_push_remote(&parsed_args.command_args) {
+        Some(remote.to_owned())
+    } else {
+        // Ask Git for the branch's actual push remote, including pushRemote,
+        // remote.pushDefault and conditional includes, not just the upstream.
+        let head = repository.head()?;
+        match head.name() {
+            Some(branch) if branch.starts_with("refs/heads/") => {
+                let mut args = repository.global_args_for_exec();
+                args.extend(
+                    ["for-each-ref", "--format=%(push:remotename)", "--", branch]
+                        .map(str::to_owned),
+                );
+                let output = String::from_utf8(exec_git(&args)?.stdout)?;
+                let name = output.trim_end_matches(['\r', '\n']);
+                (!name.is_empty()).then(|| name.to_owned())
+            }
+            _ => repository.config_get_str("remote.pushDefault")?,
+        }
+    };
+    remote
+        .or_else(|| repository.get_default_remote().ok().flatten())
+        .filter(|remote| !remote.is_empty() && !remote.starts_with('-'))
+        .ok_or_else(|| GitAiError::Generic("Could not determine the notes push destination".into()))
 }
 
 /// Try to fetch authorship notes from all remotes for source commits that are missing
@@ -330,29 +359,40 @@ fn is_missing_remote_notes_ref_error(error: &GitAiError) -> bool {
 const PUSH_NOTES_MAX_ATTEMPTS: usize = 3;
 
 // A matching origin must not authorize another remote or an alternate push URL.
-fn notes_push_allowed(repo: &Repository, remote: &str) -> bool {
+fn notes_push_allowed(repo: &Repository, remote: &str, before_fetch: bool) -> bool {
     let config = crate::config::Config::fresh();
     if !config.has_repository_filters() {
         return true;
     }
-    if !config.allows_tracking(repo) {
+    if config.invalid_repository_policy {
         return false;
     }
-
-    let allowed = |url: &str| {
-        !url.trim().is_empty()
-            && config
-                .is_allowed_repository_with_remotes(Some(&vec![(String::new(), url.to_owned())]))
-    };
     let Ok(git_config) = repo.get_git_config_file() else {
         return false;
     };
-    for key in ["url", "pushurl"] {
-        if let Some(urls) = git_config.strings(format!("remote.{remote}.{key}").as_str())
-            && !urls.iter().all(|url| allowed(&url.to_string()))
-        {
-            return false;
-        }
+    let remotes = Repository::configured_remote_urls(&git_config, true);
+    let allowed = |url: &str| !url.trim().is_empty() && config.allows_url(url);
+    if !config.is_allowed_repository_with_remotes(Some(&remotes))
+        || !remotes.iter().any(|(name, _)| name == remote)
+        || remotes
+            .iter()
+            .any(|(name, url)| name == remote && !allowed(url))
+    {
+        return false;
+    }
+    if let Some(urls) = git_config.strings(format!("remote.{remote}.pushurl").as_str())
+        && !urls.iter().all(|url| allowed(&url.to_string()))
+    {
+        return false;
+    }
+
+    // With no configured rewrite, defer Git's lookup to the push boundary.
+    if before_fetch
+        && !git_config
+            .sections()
+            .any(|section| section.header().name().eq_ignore_ascii_case(b"url"))
+    {
+        return true;
     }
 
     // Let Git expand insteadOf/pushInsteadOf and include every destination.
@@ -386,11 +426,6 @@ pub(crate) fn push_notes(
         return Ok(NotesPush::Skipped("HTTP notes backend"));
     }
 
-    if !notes_push_allowed(repository, remote_name) {
-        tracing::debug!("skipping authorship push due to repository filters");
-        return Ok(NotesPush::Skipped("repository policy"));
-    }
-
     let mut last_error = None;
 
     for attempt in 0..PUSH_NOTES_MAX_ATTEMPTS {
@@ -402,8 +437,16 @@ pub(crate) fn push_notes(
             );
         }
 
+        if !notes_push_allowed(repository, remote_name, true) {
+            return Ok(NotesPush::Skipped("repository policy"));
+        }
         fetch_and_merge_tracking_notes(repository, remote_name);
 
+        // Both the policy and Git destinations can change during a slow
+        // fetch or retry. Never reuse the pre-fetch authorization to publish.
+        if !notes_push_allowed(repository, remote_name, false) {
+            return Ok(NotesPush::Skipped("repository policy"));
+        }
         // Push notes without force (requires fast-forward)
         let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
 
@@ -721,6 +764,22 @@ mod tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
         assert!(args.contains(&"push".to_string()));
+    }
+
+    #[test]
+    fn push_destination_is_not_an_option_value_or_a_later_refspec() {
+        for (args, expected) in [
+            ("--repo=alias", Some("alias")),
+            ("--rep origin host:p HEAD:main", Some("host:p")),
+            ("-uo origin --push-option=q -- dest", Some("dest")),
+            ("--exec foo --recurse-submodules no u v", Some("u")),
+            ("--force-with-lease --signed -oopt a", Some("a")),
+            ("-o origin --tags", None),
+            ("--repo origin --no-repo", None),
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert_eq!(explicit_push_remote(&args), expected);
+        }
     }
 
     #[test]

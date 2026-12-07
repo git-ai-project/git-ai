@@ -8426,6 +8426,18 @@ fn daemon_debug_logging_does_not_reupload_ureq_logs() {
 }
 
 #[test]
+fn config_updates_preserve_in_flight_daemon_reads() {
+    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    let reader = fs::File::open(&config).unwrap();
+    repo.patch_git_ai_config(|patch| patch.prompt_storage = Some("local".into()));
+    let old: serde_json::Value = serde_json::from_reader(reader).unwrap();
+    let new: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(old["prompt_storage"], "notes");
+    assert_eq!(new["prompt_storage"], "local");
+}
+
+#[test]
 fn repository_filter_blocks_new_notes_and_commit_metrics_after_config_change() {
     let mut mock_api = MockApiServer::start();
     let metrics_db = tempfile::tempdir().unwrap();
@@ -8512,6 +8524,26 @@ fn repository_filter_checks_each_notes_push_destination() {
     repo.filename("file")
         .assert_committed_lines(lines!["public".unattributed_human()]);
     let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    // An implicit push need not target origin, even if the branch tracks it.
+    let branch = repo.git_og(&["branch", "--show-current"]).unwrap();
+    let branch = branch.trim();
+    repo.git_og(&["config", "push.default", "current"]).unwrap();
+    repo.git_og(&["config", &format!("branch.{branch}.remote"), "origin"])
+        .unwrap();
+    repo.git_og(&["config", "remote.pushDefault", "upstream"])
+        .unwrap();
+    repo.git(&["push"]).unwrap();
+    repo.sync_daemon();
+    denied
+        .git_og(&["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .unwrap();
+    assert!(allowed.git_og(&notes).is_err(), "sent to wrong remote");
+    assert!(denied.git_og(&notes).is_err());
+    repo.git_og(&["config", &format!("branch.{branch}.pushRemote"), "origin"])
+        .unwrap();
+    repo.git(&["push"]).unwrap();
+    repo.sync_daemon();
+    allowed.git_og(&notes).unwrap();
     repo.git(&["push", "origin", "HEAD:main"]).unwrap();
     repo.sync_daemon();
     allowed.git_og(&notes).unwrap();
@@ -8554,6 +8586,126 @@ fn repository_filter_checks_each_notes_push_destination() {
     repo.git(&["push", "upstream", "HEAD:main"]).unwrap();
     repo.sync_daemon();
     denied.git_og(&notes).unwrap(); // No config means no filters.
+}
+
+#[test]
+#[cfg(unix)]
+fn repository_filter_rechecks_policy_and_destinations_after_notes_fetch() {
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_ALLOW_PROTOCOL", "file")]);
+    let target = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let other = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let url = target.path().to_str().unwrap();
+    repo.git_og(&["remote", "add", "origin", url]).unwrap();
+    let mut file = repo.filename("file");
+    file.set_contents(lines!["content".ai()]);
+    let sha = repo.stage_all_and_commit("tracked").unwrap().commit_sha;
+    file.assert_committed_lines(lines!["content".ai()]);
+
+    // upload-pack runs during the daemon's fetch, after the user's branch push.
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    let policy = json!({"allow_repositories": [url]}).to_string();
+    let quote = |p: &Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
+    for (i, command) in [
+        format!(
+            r#"echo '{{"exclude_repositories":["*"]}}' > {}"#,
+            quote(&config)
+        ),
+        format!(
+            "git config --file {} --add remote.origin.pushurl {}",
+            quote(&repo.path().join(".git/config")),
+            quote(other.path()),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i == 1 {
+            fs::write(&config, &policy).unwrap();
+            repo.git_og(&["config", "remote.origin.pushurl", url])
+                .unwrap();
+        }
+        repo.git_og(&[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("{command}; git-upload-pack"),
+        ])
+        .unwrap();
+        let branch = format!("refs/heads/check-{i}");
+        repo.git(&["push", "origin", &format!("HEAD:{branch}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(target.git_og(&["rev-parse", &branch]).unwrap().trim(), sha);
+        if i == 0 {
+            assert!(
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("exclude_repositories")
+            );
+        } else {
+            let urls = repo
+                .git_og(&["remote", "get-url", "--push", "--all", "origin"])
+                .unwrap();
+            assert_eq!(urls.lines().count(), 2);
+        }
+        for dest in [&target, &other] {
+            assert!(dest.git_og(&["notes", "--ref=ai", "show", &sha]).is_err());
+        }
+    }
+}
+
+#[test]
+fn repository_filter_checks_ssh_push_aliases_before_git_rewrites_them() {
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_ALLOW_PROTOCOL", "file")]);
+    let target = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let local = git_ai::utils::normalize_to_posix(target.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &local]).unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({
+            "allow_repositories": [local, "https://[2001:db8::1]/org/*", "mirror:org/*"],
+            "exclude_repositories": ["org/private"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut file = repo.filename("file");
+    file.set_contents(lines!["content".ai()]);
+    let sha = repo.stage_all_and_commit("content").unwrap().commit_sha;
+    file.assert_committed_lines(lines!["content".ai()]);
+
+    // A literal without a username or .git must not fall back to origin.
+    let alias = "mirror:org/private";
+    repo.git_og(&["config", &format!("url.{local}.insteadOf"), alias])
+        .unwrap();
+    repo.git(&["push", alias, "HEAD:refs/heads/literal"])
+        .unwrap();
+    repo.sync_daemon();
+    let pushed = target.git_og(&["rev-parse", "refs/heads/literal"]).unwrap();
+    assert_eq!(pushed.trim(), sha);
+    assert!(target.git_og(&["notes", "--ref=ai", "show", &sha]).is_err());
+
+    // Every branch reaches the same local repo. Only the final alias may send notes.
+    for (i, (alias, allowed)) in [
+        ("git@[2001:db8::1]:org/private.git", false),
+        ("mirror:org/private.git", false),
+        ("ssh://git@[2001:db8::2]/org/public.git", false),
+        ("ssh://git@[2001:db8:0:0:0:0:0:1]:2222/org/public.git", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        repo.git_og(&["config", &format!("url.{local}.insteadOf"), alias])
+            .unwrap();
+        repo.git_og(&["config", "remote.origin.pushurl", alias])
+            .unwrap();
+        let branch = format!("refs/heads/branch-{i}");
+        repo.git(&["push", "origin", &format!("HEAD:{branch}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(target.git_og(&["rev-parse", &branch]).unwrap().trim(), sha);
+        let notes = target.git_og(&["notes", "--ref=ai", "show", &sha]);
+        assert_eq!(notes.is_ok(), allowed, "notes push through {alias}");
+    }
 }
 
 #[test]

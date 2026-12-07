@@ -6,11 +6,10 @@ use url::Url;
 pub fn normalize_repo_url(url_str: &str) -> Result<String, String> {
     let url_str = url_str.trim();
 
-    // Handle SSH scp-like format: user@host:path
     if !url_str.contains("://")
-        && let Some((user_host, path)) = url_str.split_once(':')
-        && let Some((_, host)) = user_host.rsplit_once('@')
+        && let Some((authority, path)) = split_scp_remote(url_str)
     {
+        let host = authority.rsplit('@').next().unwrap_or(authority);
         return normalize_ssh_url(host, path);
     }
 
@@ -58,6 +57,29 @@ fn validate_normalized_url(url_str: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse Git's [user@]host:path form, including bracketed IPv6 hosts.
+pub(crate) fn split_scp_remote(value: &str) -> Option<(&str, &str)> {
+    let (authority, path) = value.split_once(':')?;
+    if authority.is_empty() || authority.contains(['/', '\\']) {
+        return None;
+    }
+    let host = authority.rsplit('@').next()?;
+    if host.starts_with('[') && !host.contains(']') {
+        let end = value.find("]:")?;
+        return Some((&value[..=end], &value[end + 2..]));
+    }
+    // Git accepts host:path without a username. Drive paths and remote
+    // helpers must still match their original spelling.
+    if path.starts_with(':')
+        || (authority.len() == 1
+            && authority.as_bytes()[0].is_ascii_alphabetic()
+            && (cfg!(windows) || path.starts_with(['/', '\\'])))
+    {
+        return None;
+    }
+    Some((authority, path))
+}
+
 /// Normalize SSH scp-like URL (user@host:path) to HTTPS
 fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
     if host.is_empty() || path.is_empty() {
@@ -70,7 +92,14 @@ fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
         .trim_end_matches('/')
         .trim_end_matches(".git");
 
-    let canonical = format!("https://{}/{}", host, path);
+    // Preserve literal SCP delimiters in the metric tag rather than
+    // turning part of the path into a URL query or fragment.
+    let canonical = if path.contains(['?', '#']) {
+        let escaped = path.replace('?', "%3F").replace('#', "%23");
+        format!("https://{host}/{escaped}")
+    } else {
+        format!("https://{host}/{path}")
+    };
 
     // Validate the normalized URL
     validate_normalized_url(&canonical)?;
@@ -176,6 +205,20 @@ mod tests {
         assert!(normalize_repo_url("https://").is_err());
         assert!(normalize_repo_url("ftp://example.com/repo").is_err());
         assert!(normalize_repo_url("git@github.com").is_err()); // missing :path
+    }
+
+    #[test]
+    fn scp_repository_policy_urls_survive_metric_normalization() {
+        for (raw, normalized) in [
+            ("mirror:org/private.git", "https://mirror/org/private"),
+            ("[2001:db8::1]:org/r.git", "https://[2001:db8::1]/org/r"),
+            ("git@[2001:db8::1]:org/r.git", "https://[2001:db8::1]/org/r"),
+        ] {
+            assert_eq!(normalize_repo_url(raw).unwrap(), normalized);
+        }
+        for local in ["C:/repos/local", "./mirror:local", "helper::local"] {
+            assert!(normalize_repo_url(local).is_err());
+        }
     }
 
     #[test]

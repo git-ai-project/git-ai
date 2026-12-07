@@ -1270,13 +1270,12 @@ pub(crate) fn metric_filter(config: &Config) -> impl FnMut(&MetricEvent) -> bool
             if let Some((_, allowed)) = recent.iter().rev().find(|(key, _)| key == url) {
                 return *allowed;
             }
-            let mut remote = vec![(String::new(), url.to_owned())];
-            let allowed = config.is_allowed_repository_with_remotes(Some(&remote));
+            let allowed = config.allows_url(url);
             if url.len() <= 512 {
                 if recent.len() == 8 {
                     recent.remove(0);
                 }
-                recent.push((std::mem::take(&mut remote[0].1), allowed));
+                recent.push((url.to_owned(), allowed));
             }
             return allowed;
         }

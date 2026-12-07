@@ -1285,9 +1285,17 @@ impl Repository {
         &self,
         include_all: bool,
     ) -> Result<Vec<(String, String)>, GitAiError> {
-        let config = self.get_git_config_file()?;
-        let mut remotes = Vec::new();
+        Ok(Self::configured_remote_urls(
+            &self.get_git_config_file()?,
+            include_all,
+        ))
+    }
 
+    pub(crate) fn configured_remote_urls(
+        config: &gix_config::File<'_>,
+        include_all: bool,
+    ) -> Vec<(String, String)> {
+        let mut remotes = Vec::new();
         for section in config.sections() {
             if !section.header().name().eq_ignore_ascii_case(b"remote") {
                 continue;
@@ -1305,7 +1313,7 @@ impl Repository {
             }
         }
 
-        Ok(remotes)
+        remotes
     }
 
     fn load_optional_config_file(
