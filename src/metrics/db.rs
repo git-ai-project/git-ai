@@ -109,9 +109,9 @@ const MIGRATIONS: &[&str] = &[
 struct GlobalDatabase {
     writer: Mutex<MetricsDatabase>,
     path: PathBuf,
-    // Only periodic maintenance holds this guard; the scope clears it
-    // even on errors. Ordinary writes still use the existing lock budget.
-    maintenance: std::sync::RwLock<()>,
+    // Odd only during maintenance. While holding the writer mutex,
+    // advance the epoch on both entry and exit to detect handoffs.
+    epoch: AtomicU64,
 }
 
 impl GlobalDatabase {
@@ -119,8 +119,21 @@ impl GlobalDatabase {
         Ok(Self {
             writer: Mutex::new(MetricsDatabase::open(&path)?),
             path,
-            maintenance: std::sync::RwLock::new(()),
+            epoch: AtomicU64::new(0),
         })
+    }
+
+    fn begin_maintenance(&self) -> MaintenanceStep<'_> {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        MaintenanceStep(&self.epoch)
+    }
+}
+
+struct MaintenanceStep<'a>(&'a AtomicU64);
+
+impl Drop for MaintenanceStep<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -241,22 +254,30 @@ impl MetricsDatabase {
             .map(|store| &store.writer)
     }
 
-    /// A short-lived WAL reader for commit recovery during idle maintenance.
-    /// No migrations, creation, writer locks or SQLite busy waits.
-    pub(crate) fn recovery_snapshot() -> Option<Self> {
+    pub(crate) fn maintenance_epoch() -> Option<u64> {
+        let epoch = METRICS_DB.get()?.epoch.load(Ordering::Acquire);
+        (epoch & 1 == 1).then_some(epoch)
+    }
+
+    /// Consult committed history with no migrations, creation or busy wait.
+    /// A handoff to an ordinary writer can add closer evidence. Discard
+    /// the entire result unless it came from the same maintenance interval.
+    pub(crate) fn recovery_snapshot<T>(
+        epoch: u64,
+        query: impl FnOnce(&Self) -> Result<T, GitAiError>,
+    ) -> Option<T> {
         let store = METRICS_DB.get()?;
-        if !matches!(
-            store.maintenance.try_read(),
-            Err(std::sync::TryLockError::WouldBlock)
-        ) {
-            return None;
-        }
         let conn = crate::sqlite::open_for_maintenance(&store.path, false).ok()?;
         conn.pragma_update(None, "cache_size", -128).ok()?;
-        Some(Self {
+        let reader = Self {
             conn,
             reclaim: Reclaim::Idle,
-        })
+        };
+        if Self::maintenance_epoch() != Some(epoch) {
+            return None;
+        }
+        let result = query(&reader).ok()?;
+        (Self::maintenance_epoch() == Some(epoch)).then_some(result)
     }
 
     #[cfg(test)]
@@ -954,9 +975,7 @@ impl MetricsDatabase {
         let Ok(mut db) = store.writer.try_lock() else {
             return;
         };
-        let Ok(_step) = store.maintenance.try_write() else {
-            return;
-        };
+        let _step = store.begin_maintenance();
         let next = match db.maintain() {
             Ok(next) => next.unwrap_or_default(),
             Err(GitAiError::SqliteError(err))
@@ -2746,7 +2765,7 @@ mod tests {
         let repo = "https://example.invalid/maintenance";
         let row = session_event_json(ts, "maintenance-test", "external", "codex", Some(repo));
         let id = db.insert_events(&[row]).unwrap()[0];
-        let marker = global.maintenance.try_write().unwrap();
+        let marker = global.begin_maintenance();
         let tx = db.conn.transaction().unwrap();
         tx.execute("DELETE FROM metrics WHERE id = ?", [id])
             .unwrap();
@@ -2758,25 +2777,65 @@ mod tests {
         })
         .join()
         .unwrap();
-        tx.commit().unwrap();
-        let reader = MetricsDatabase::recovery_snapshot().unwrap();
-        let conn = &reader.conn;
-        assert_eq!(conn.path(), db.conn.path());
-        assert_eq!(
-            conn.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i32>(0))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            conn.execute("DELETE FROM metrics WHERE id = ?", [id])
-                .unwrap_err()
-                .sqlite_error_code(),
-            Some(rusqlite::ErrorCode::ReadOnly)
-        );
+        tx.rollback().unwrap();
+        let epoch = MetricsDatabase::maintenance_epoch().unwrap();
+        MetricsDatabase::recovery_snapshot(epoch, |reader| {
+            let conn = &reader.conn;
+            assert_eq!(conn.path(), db.conn.path());
+            assert_eq!(
+                conn.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i32>(0))?,
+                0
+            );
+            assert_eq!(
+                conn.execute("DELETE FROM metrics WHERE id = ?", [id])
+                    .unwrap_err()
+                    .sqlite_error_code(),
+                Some(rusqlite::ErrorCode::ReadOnly)
+            );
+            Ok(())
+        })
+        .unwrap();
         drop(marker);
-        assert!(MetricsDatabase::recovery_snapshot().is_none());
-        drop(db);
+        assert!(MetricsDatabase::maintenance_epoch().is_none());
         assert_eq!(result, Some(true));
+
+        let marker = global.begin_maintenance();
+        assert_ne!(MetricsDatabase::maintenance_epoch(), Some(epoch));
+        assert!(MetricsDatabase::recovery_snapshot(epoch, |_| Ok(())).is_none());
+        let (seen, wait) = std::sync::mpsc::channel();
+        let (proceed, resume) = std::sync::mpsc::channel();
+        let checker = std::thread::spawn(move || {
+            crate::authorship::attribution_recovery::read_for_recovery(|reader| {
+                let found = reader
+                    .session_event_candidates_near_timestamps(
+                        &[(ts + 1) as u128 * NS_PER_SECOND],
+                        NS_PER_SECOND,
+                    )?
+                    .into_iter()
+                    .max_by_key(|r| r.event_ts)
+                    .unwrap();
+                if found.row_id == id {
+                    seen.send(()).unwrap();
+                    resume.recv().unwrap();
+                }
+                Ok(found.session_id)
+            })
+        });
+        wait.recv().unwrap();
+        drop(marker);
+        drop(db);
+        // An ordinary transcript writer wins the mutex before recovery
+        // returns. Its newer evidence must not be bypassed.
+        let closer = session_event_json(ts + 1, "closer", "external", "codex", Some(repo));
+        global
+            .writer
+            .lock()
+            .unwrap()
+            .insert_events(&[closer])
+            .unwrap();
+        proceed.send(()).unwrap();
+        drop(proceed);
+        assert_eq!(checker.join().unwrap().as_deref(), Some("closer"));
     }
 
     #[test]

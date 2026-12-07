@@ -318,38 +318,43 @@ pub(crate) fn try_lock_with_budget<T>(
     }
 }
 
-enum RecoveryReader<'a> {
-    Locked(std::sync::MutexGuard<'a, MetricsDatabase>),
-    Snapshot(Box<MetricsDatabase>),
-}
+/// The query is side-effect free: after a lock handoff we may discard
+/// the snapshot result and rerun it under the usual writer mutex.
+pub(crate) fn read_for_recovery<T>(
+    query: impl Fn(&MetricsDatabase) -> Result<T, GitAiError>,
+) -> Option<T> {
+    let db = MetricsDatabase::global().ok()?;
+    let locked = |guard: std::sync::MutexGuard<'_, MetricsDatabase>| {
+        query(&guard)
+            .inspect_err(|error| tracing::debug!(%error, "session-event candidate query failed"))
+            .ok()
+    };
+    if let Ok(guard) = db.try_lock() {
+        return locked(guard);
+    }
 
-impl std::ops::Deref for RecoveryReader<'_> {
-    type Target = MetricsDatabase;
-
-    fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Locked(db) => db,
-            Self::Snapshot(db) => db,
+    // Most idle steps finish within one normal retry. Recheck for
+    // maintenance while contended, but open at most one WAL reader.
+    let start = std::time::Instant::now();
+    let remaining = || SESSION_EVENT_CANDIDATE_LOCK_BUDGET.saturating_sub(start.elapsed());
+    loop {
+        if let Some(guard) = try_lock_with_budget(db, std::time::Duration::from_millis(10)) {
+            return locked(guard);
+        }
+        if remaining().is_zero() {
+            return None;
+        }
+        if let Some(epoch) = MetricsDatabase::maintenance_epoch() {
+            return MetricsDatabase::recovery_snapshot(epoch, &query)
+                .or_else(|| try_lock_with_budget(db, remaining()).and_then(locked));
         }
     }
 }
 
-/// Most idle steps finish within one normal lock retry. If SQLite is
-/// still moving pages or syncing the WAL, consult the committed history
-/// rather than lose attribution. Never bypass an ordinary writer.
-fn recovery_reader(db: &std::sync::Mutex<MetricsDatabase>) -> Option<RecoveryReader<'_>> {
-    if let Ok(guard) = db.try_lock() {
-        return Some(RecoveryReader::Locked(guard));
-    }
-    let start = std::time::Instant::now();
-    if let Some(guard) = try_lock_with_budget(db, std::time::Duration::from_millis(10)) {
-        return Some(RecoveryReader::Locked(guard));
-    }
-    if let Some(snapshot) = MetricsDatabase::recovery_snapshot() {
-        return Some(RecoveryReader::Snapshot(Box::new(snapshot)));
-    }
-    let remaining = SESSION_EVENT_CANDIDATE_LOCK_BUDGET.saturating_sub(start.elapsed());
-    try_lock_with_budget(db, remaining).map(RecoveryReader::Locked)
+fn session_candidates(timestamps: &[u128]) -> Option<Vec<SessionEventRecoveryCandidate>> {
+    read_for_recovery(|db| {
+        db.session_event_candidates_near_timestamps(timestamps, SESSION_EVENT_RECOVERY_WINDOW_NS)
+    })
 }
 
 /// Whether a matching session-event recovery candidate exists.
@@ -368,14 +373,7 @@ pub(crate) fn matching_session_event_candidate_exists(
         return Some(false);
     }
 
-    let db = crate::metrics::db::MetricsDatabase::global().ok()?;
-    let candidates = recovery_reader(db)?
-        .session_event_candidates_near_timestamps(timestamps_ns, SESSION_EVENT_RECOVERY_WINDOW_NS)
-        .map_err(|error| {
-            tracing::debug!(%error, "session-event candidate query failed");
-        })
-        .ok()?;
-
+    let candidates = session_candidates(timestamps_ns)?;
     Some(select_best_session_event_candidate(&candidates, timestamps_ns, target_repo_url).is_some())
 }
 
@@ -535,31 +533,9 @@ fn recover_session_event_mtime(
     all_timestamps.sort_unstable();
     all_timestamps.dedup();
 
-    let candidates = match crate::metrics::db::MetricsDatabase::global() {
-        // Bounded acquire: recovery is best-effort and must not stall commit
-        // processing behind telemetry holding the metrics DB. An expired
-        // budget is recorded as "unavailable", never as "no candidates".
-        Ok(db) => match recovery_reader(db) {
-            Some(db) => match db.session_event_candidates_near_timestamps(
-                &all_timestamps,
-                SESSION_EVENT_RECOVERY_WINDOW_NS,
-            ) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    tracing::debug!(%error, "session-event candidate query failed");
-                    *metrics_db_unavailable = true;
-                    return Ok(());
-                }
-            },
-            None => {
-                *metrics_db_unavailable = true;
-                return Ok(());
-            }
-        },
-        Err(_) => {
-            *metrics_db_unavailable = true;
-            return Ok(());
-        }
+    let Some(candidates) = session_candidates(&all_timestamps) else {
+        *metrics_db_unavailable = true;
+        return Ok(());
     };
     if candidates.is_empty() {
         return Ok(());
@@ -1132,33 +1108,10 @@ fn select_nearest_commit_metadata_metric_session(
         return Ok(None);
     }
 
-    let candidates = match crate::metrics::db::MetricsDatabase::global() {
-        // Bounded acquire: recovery is best-effort and must not stall commit
-        // processing behind telemetry holding the metrics DB. An expired
-        // budget is recorded as "unavailable", never as "no candidates".
-        Ok(db) => match recovery_reader(db) {
-            Some(db) => match db.session_event_candidates_near_timestamps(
-                latest_timestamps,
-                SESSION_EVENT_RECOVERY_WINDOW_NS,
-            ) {
-                Ok(candidates) => candidates,
-                Err(error) => {
-                    tracing::debug!(%error, "session-event candidate query failed");
-                    *metrics_db_unavailable = true;
-                    return Ok(None);
-                }
-            },
-            None => {
-                *metrics_db_unavailable = true;
-                return Ok(None);
-            }
-        },
-        Err(_) => {
-            *metrics_db_unavailable = true;
-            return Ok(None);
-        }
+    let Some(candidates) = session_candidates(latest_timestamps) else {
+        *metrics_db_unavailable = true;
+        return Ok(None);
     };
-
     let mut best: Option<(
         usize,
         CommitMetadataMetricRepoTier,
@@ -1219,30 +1172,22 @@ fn select_latest_commit_metadata_metric_session(
     target_repo_url: Option<&str>,
     metrics_db_unavailable: &mut bool,
 ) -> Result<Option<CommitMetadataSessionSelection>, GitAiError> {
-    let db = match crate::metrics::db::MetricsDatabase::global() {
-        Ok(db) => db,
-        Err(_) => {
+    match read_for_recovery(|db| latest_matching_session(db, detections, target_repo_url)) {
+        Some(selection) => Ok(selection),
+        None => {
             *metrics_db_unavailable = true;
-            return Ok(None);
+            Ok(None)
         }
-    };
-    // Bounded acquire: recovery is best-effort and must not stall commit
-    // processing behind telemetry holding the metrics DB. An expired budget
-    // is recorded as "unavailable", never as "no candidates".
-    let Some(db) = recovery_reader(db) else {
-        *metrics_db_unavailable = true;
-        return Ok(None);
-    };
+    }
+}
 
+fn latest_matching_session(
+    db: &MetricsDatabase,
+    detections: &[CommitAgentDetection],
+    target_repo_url: Option<&str>,
+) -> Result<Option<CommitMetadataSessionSelection>, GitAiError> {
     for detection in detections {
-        let candidates = match db.latest_session_event_candidates_for_tools(detection.kind.tools) {
-            Ok(candidates) => candidates,
-            Err(error) => {
-                tracing::debug!(%error, "latest session-event candidate query failed");
-                *metrics_db_unavailable = true;
-                return Ok(None);
-            }
-        };
+        let candidates = db.latest_session_event_candidates_for_tools(detection.kind.tools)?;
         if let Some((candidate, _)) = candidates
             .iter()
             .filter_map(|candidate| {
