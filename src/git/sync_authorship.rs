@@ -103,6 +103,40 @@ fn explicit_push_remote(args: &[String]) -> Option<&str> {
     remote
 }
 
+// An unborn HEAD has no %(push:remotename), but e.g. --all can
+// still push other branches. Ask Git so onbranch includes take effect.
+fn unborn_push_remote(repository: &Repository, branch: &str) -> Option<String> {
+    let mut args = repository.global_args_for_exec();
+    args.extend(["config", "--includes", "--null", "--get-regexp"].map(String::from));
+    args.push(format!(
+        r"^(branch\.{}\.(pushremote|remote)|remote\.(pushdefault|.+\.url))$",
+        regex::escape(branch)
+    ));
+    let output = exec_git(&args).ok()?;
+    let config = std::str::from_utf8(&output.stdout).ok()?;
+    // Git uses the last value of each key. An empty value must not
+    // authorize falling back to a lower-priority destination.
+    let value = |key: &str| {
+        config.rsplit_terminator('\0').find_map(|record| {
+            let (name, value) = record.split_once('\n').unwrap_or((record, ""));
+            (name == key).then_some(value)
+        })
+    };
+    let name = value(&format!("branch.{branch}.pushremote"))
+        .or_else(|| value("remote.pushdefault"))
+        .or_else(|| value(&format!("branch.{branch}.remote")))?;
+    // Only a configured name, never a literal destination or guessed origin.
+    if name.is_empty()
+        || name.starts_with(['-', '.', '/'])
+        || name.contains([':', '\\'])
+        || name.chars().any(char::is_control)
+        || value(&format!("remote.{name}.url"))?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 pub fn push_remote_from_args(
     repository: &Repository,
     parsed_args: &ParsedGitInvocation,
@@ -119,6 +153,7 @@ pub fn push_remote_from_args(
                 args.extend(
                     [
                         "for-each-ref",
+                        "--count=1",
                         "--format=%(refname)%00%(push:remotename)",
                         "--",
                         branch,
@@ -126,13 +161,15 @@ pub fn push_remote_from_args(
                     .map(str::to_owned),
                 );
                 let output = String::from_utf8(exec_git(&args)?.stdout)?;
-                // A missing ref is not a branch with no configured push
-                // remote. On an unborn HEAD, --all can push other branches.
-                let name = output
+                // A prefix can match an unborn branch's descendant.
+                let Some(name) = output
                     .trim_end_matches(['\r', '\n'])
                     .strip_prefix(branch)
                     .and_then(|s| s.strip_prefix('\0'))
-                    .ok_or_else(|| GitAiError::Generic("Unknown notes push branch".into()))?;
+                else {
+                    return unborn_push_remote(repository, &branch["refs/heads/".len()..])
+                        .ok_or_else(|| GitAiError::Generic("Unknown notes push branch".into()));
+                };
                 (!name.is_empty()).then(|| name.to_owned())
             }
             _ => repository.config_get_str("remote.pushDefault")?,
@@ -795,11 +832,58 @@ mod tests {
         assert_eq!(remote().unwrap(), "other");
         repo.git_command(&["symbolic-ref", "HEAD", "refs/heads/unborn"])
             .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+        repo.git_command(&["config", "--unset", "remote.pushDefault"])
+            .unwrap();
         assert!(remote().is_err());
         // for-each-ref can also return a descendant of the missing branch.
         repo.git_command(&["update-ref", "refs/heads/unborn/child", "main"])
             .unwrap();
+        repo.git_command(&["config", "branch.unborn/child.pushRemote", "origin"])
+            .unwrap();
         assert!(remote().is_err());
+        repo.git_command(&["config", "branch.unborn.remote", "other"])
+            .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+    }
+
+    #[test]
+    fn implicit_push_on_unborn_head_uses_exact_branch_config_in_git_order() {
+        use crate::git::{cli_parser::parse_git_cli_args, test_utils::TmpRepo};
+        let repo = TmpRepo::new().unwrap();
+        repo.write_file("a", "local", false).unwrap();
+        repo.commit_all("existing branch").unwrap();
+        let config = |key: &str, value: &str| {
+            repo.git_command(&["config", key, value]).unwrap();
+        };
+        for name in ["upstream", "default", "preferred"] {
+            config(&format!("remote.{name}.url"), name);
+        }
+        let branch = "Topic.1+(a)/next";
+        repo.git_command(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+            .unwrap();
+        let args = parse_git_cli_args(&["push".into(), "--all".into()]);
+        let remote = || push_remote_from_args(repo.gitai_repo(), &args);
+        config("branch.TopicX1a/next.pushRemote", "preferred");
+        config(&format!("branch.{branch}.remote"), "upstream");
+        assert_eq!(remote().unwrap(), "upstream");
+        config("remote.pushDefault", "default");
+        assert_eq!(remote().unwrap(), "default");
+        let key = format!("branch.{branch}.pushRemote");
+        config(&key, "upstream");
+        assert_eq!(remote().unwrap(), "upstream");
+        // The last value wins, even when set in an onbranch include.
+        config(&format!("includeIf.onbranch:{branch}.path"), "selected");
+        let include = |value: &str| {
+            repo.git_command(&["config", "--file", ".git/selected", &key, value])
+                .unwrap();
+        };
+        include("preferred");
+        assert_eq!(remote().unwrap(), "preferred");
+        for uncertain in ["", "-option", ".", "not-a-remote"] {
+            include(uncertain);
+            assert!(remote().is_err());
+        }
     }
 
     #[test]
