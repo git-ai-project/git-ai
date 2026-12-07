@@ -1,4 +1,5 @@
 use crate::daemon::domain::FamilyKey;
+use crate::daemon::trace_normalizer::trace_argv_invocation_tokens as git_invocation_tokens;
 use crate::error::GitAiError;
 use crate::git::cli_parser::parse_git_cli_args;
 use crate::git::repo_state::{common_dir_for_repo_path, common_dir_for_worktree};
@@ -376,29 +377,6 @@ impl GitBackend for SystemGitBackend {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         resolve_target(target, cwd_hint)
-    }
-}
-
-fn is_git_binary(token: &str) -> bool {
-    if token == "git" || token == "git.exe" {
-        return true;
-    }
-    Path::new(token)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .map(|name| name == "git" || name == "git.exe")
-        .unwrap_or(false)
-}
-
-fn git_invocation_tokens(argv: &[String]) -> &[String] {
-    if argv
-        .first()
-        .map(|token| is_git_binary(token))
-        .unwrap_or(false)
-    {
-        &argv[1..]
-    } else {
-        argv
     }
 }
 

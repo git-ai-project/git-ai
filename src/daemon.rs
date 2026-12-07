@@ -6,6 +6,10 @@ use crate::daemon::ref_cursor::{
     HeadReflogObservation, UntracedClaimRequest, UntracedReflogCursor, head_reflog_unchanged_since,
     is_untraced_root_sid, observe_head_reflog,
 };
+use crate::daemon::trace_normalizer::{
+    argv_primary_command as trace_argv_primary_command,
+    trace_argv_invocation_tokens as trace_invocation_args,
+};
 use crate::error::GitAiError;
 use crate::git::cli_parser::{
     ParsedGitInvocation, explicit_rebase_branch_arg, parse_git_cli_args, summarize_rebase_args,
@@ -712,54 +716,6 @@ fn trace_payload_primary_command(payload: &Value) -> Option<String> {
     })
 }
 
-fn trace_argv_primary_command(argv: &[String]) -> Option<String> {
-    let mut idx = 0;
-    if argv
-        .first()
-        .map(|token| {
-            let file_name = Path::new(token)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(token);
-            file_name == "git" || file_name == "git.exe"
-        })
-        .unwrap_or(false)
-    {
-        idx = 1;
-    }
-    while idx < argv.len() {
-        let token = argv[idx].as_str();
-        if token == "-C" {
-            idx += 2;
-            continue;
-        }
-        if matches!(
-            token,
-            "-c" | "--config-env"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--exec-path"
-                | "--worktree-attributes"
-                | "--attr-source"
-        ) {
-            idx += 2;
-            continue;
-        }
-        if token.starts_with("--") && token.contains('=') {
-            idx += 1;
-            continue;
-        }
-        if token.starts_with('-') {
-            idx += 1;
-            continue;
-        }
-        return Some(token.to_string());
-    }
-    None
-}
-
 /// Returns true when the trace2 event's command+argument pair is
 /// guaranteed to never mutate repository state.
 ///
@@ -790,23 +746,6 @@ fn trace_invocation_may_mutate_refs(primary_command: Option<&str>, argv: &[Strin
 
 fn trace_command_uses_target_repo_context_only(primary_command: Option<&str>) -> bool {
     matches!(primary_command, Some("clone" | "init"))
-}
-
-fn trace_invocation_args(argv: &[String]) -> &[String] {
-    if argv
-        .first()
-        .map(|token| {
-            Path::new(token)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name == "git" || name == "git.exe")
-        })
-        .unwrap_or(false)
-    {
-        &argv[1..]
-    } else {
-        argv
-    }
 }
 
 fn trace_invocation_command_args(primary_command: Option<&str>, argv: &[String]) -> Vec<String> {
@@ -11570,6 +11509,36 @@ mod tests {
     use serial_test::serial;
     use std::ffi::OsString;
     use std::io::Write;
+
+    #[test]
+    fn trace_invocation_preserves_push_options_with_mixed_case_executables() {
+        let repo = crate::git::test_utils::TmpRepo::new().unwrap();
+        repo.git_command(&["config", "alias.publish", "push"])
+            .unwrap();
+        let backend = git_backend::SystemGitBackend::new();
+        for executable in ["git", "Git.exe", "bin/GIT.EXE"] {
+            for command in ["push", "publish"] {
+                let argv = [
+                    executable,
+                    "-c",
+                    "remote.pushDefault=other",
+                    command,
+                    "--all",
+                ]
+                .map(String::from);
+                let parsed = parse_git_cli_args(trace_invocation_args(&argv));
+                assert_eq!(parsed.command.as_deref(), Some(command));
+                assert_eq!(trace_argv_primary_command(&argv).as_deref(), Some(command));
+                assert_eq!(
+                    backend.resolve_invocation(repo.path(), &argv).unwrap(),
+                    Some(("push".into(), vec!["--all".into()]))
+                );
+                assert!(crate::git::sync_authorship::overrides_push_destination(
+                    &parsed
+                ));
+            }
+        }
+    }
 
     #[test]
     fn secondary_def_repo_does_not_hint_worktree() {

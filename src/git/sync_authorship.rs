@@ -195,8 +195,7 @@ pub fn push_remote_from_args(
     } else {
         // Ask Git for the branch's actual push remote, including pushRemote,
         // remote.pushDefault and conditional includes, not just the upstream.
-        let head = repository.head()?;
-        match head.name() {
+        match repository.policy_branch()?.as_deref() {
             Some(branch) if branch.starts_with("refs/heads/") => {
                 let mut args = repository.global_args_for_exec();
                 args.extend(

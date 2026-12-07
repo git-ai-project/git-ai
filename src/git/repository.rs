@@ -1335,7 +1335,49 @@ impl Repository {
     }
 
     pub(crate) fn policy_git_config(&self) -> Result<gix_config::File<'static>, GitAiError> {
-        read_repo_git_config(self.path(), self.common_dir(), true)
+        read_repo_git_config(self.path(), self.common_dir(), Some(self))
+    }
+
+    /// A missing or unreadable branch must not silently behave like a
+    /// detached HEAD when selecting a remote or evaluating onbranch includes.
+    pub(crate) fn policy_branch(&self) -> Result<Option<String>, GitAiError> {
+        use crate::git::fast_reader::{FastRefReader, HeadKind};
+
+        const PLACEHOLDER: &str = "refs/heads/.invalid";
+        let unknown = || GitAiError::Generic("Unknown branch for repository policy".into());
+        match FastRefReader::new(self.path(), self.common_dir()).try_read_head() {
+            Some(HeadKind::Detached(_)) => return Ok(None),
+            Some(HeadKind::Symbolic(name)) if name != PLACEHOLDER => return Ok(Some(name)),
+            Some(_) if self.common_dir().join("reftable/tables.list").is_file() => {}
+            _ => return Err(unknown()),
+        }
+        // Reftable stores a dummy HEAD on disk. Ask Git about this
+        // worktree only, without replaying any caller-supplied options.
+        let git_dir = self.path().to_str().ok_or_else(unknown)?;
+        let args = ["--git-dir", git_dir, "symbolic-ref", "--quiet", "HEAD"].map(String::from);
+        let output = exec_git_allow_nonzero(&args)?;
+        match output.status.code() {
+            Some(0) => {
+                let name = std::str::from_utf8(&output.stdout)
+                    .map_err(|_| unknown())?
+                    .trim_end_matches(['\r', '\n']);
+                if name.starts_with("refs/heads/") && name != PLACEHOLDER {
+                    return Ok(Some(name.to_owned()));
+                }
+                Err(unknown())
+            }
+            Some(1) => {
+                // symbolic-ref also exits 1 when HEAD is missing. Verify
+                // the exact root ref without reading any commit objects.
+                let args = ["--git-dir", git_dir, "show-ref", "--exists", "HEAD"].map(String::from);
+                if exec_git_allow_nonzero(&args)?.status.success() {
+                    Ok(None)
+                } else {
+                    Err(unknown())
+                }
+            }
+            _ => Err(unknown()),
+        }
     }
 
     /// Get config value for a given key as a String.
@@ -2298,16 +2340,14 @@ pub(crate) fn git_config_file_for_repo_paths(
     git_dir: &Path,
     git_common_dir: &Path,
 ) -> Result<gix_config::File<'static>, GitAiError> {
-    read_repo_git_config(git_dir, git_common_dir, false)
+    read_repo_git_config(git_dir, git_common_dir, None)
 }
 
 fn read_repo_git_config(
     git_dir: &Path,
     git_common_dir: &Path,
-    for_policy: bool,
+    policy: Option<&Repository>,
 ) -> Result<gix_config::File<'static>, GitAiError> {
-    use crate::git::fast_reader::{FastRefReader, HeadKind};
-
     let mut config =
         gix_config::File::from_globals().map_err(|e| GitAiError::GixError(e.to_string()))?;
 
@@ -2331,18 +2371,18 @@ fn read_repo_git_config(
     let head = std::cell::OnceCell::new();
     let resolve = |file: &mut gix_config::File<'static>| {
         let mut options = options;
-        if for_policy
+        if let Some(repo) = policy
             && (file.sections_by_name("include").is_some()
                 || file.sections_by_name("includeIf").is_some())
         {
             let unknown = || GitAiError::Generic("Unknown branch for repository policy".into());
-            match head.get_or_init(|| FastRefReader::new(git_dir, git_common_dir).try_read_head()) {
-                Some(HeadKind::Symbolic(name)) => {
+            match head.get_or_init(|| repo.policy_branch()) {
+                Ok(Some(name)) => {
                     options.includes.conditional.branch_name =
                         Some(name.as_str().try_into().map_err(|_| unknown())?);
                 }
-                Some(HeadKind::Detached(_)) => {}
-                None => return Err(unknown()),
+                Ok(None) => {}
+                Err(_) => return Err(unknown()),
             }
         }
         file.resolve_includes(options)
@@ -3381,8 +3421,71 @@ mod tests {
         let repo = crate::git::test_utils::TmpRepo::new().unwrap();
         repo.git_command(&["config", "includeIf.onbranch:main.path", "policy"])
             .unwrap();
+        repo.git_command(&["config", "remote.pushDefault", "origin"])
+            .unwrap();
+        repo.git_command(&["config", "remote.origin.url", "fixture"])
+            .unwrap();
         std::fs::write(repo.path().join(".git/HEAD"), "ref: refs/heads/.invalid\n").unwrap();
         assert!(repo.gitai_repo().policy_git_config().is_err());
+        let push = crate::git::cli_parser::parse_git_cli_args(&["push".into(), "--all".into()]);
+        assert!(
+            crate::git::sync_authorship::push_remote_from_args(repo.gitai_repo(), &push).is_err()
+        );
+    }
+
+    #[test]
+    fn reftable_policy_uses_the_worktrees_actual_branch() {
+        let tmp = crate::git::test_utils::TmpRepo::new().unwrap();
+        if tmp.gitai_repo().git_version().unwrap() < (2, 45, 0) {
+            return; // git init --ref-format was introduced in 2.45.
+        }
+        tmp.git_command(&["init", "--ref-format=reftable", "-b", "main", "tables"])
+            .unwrap();
+        let root = tmp.path().join("tables");
+        let repo = discover_repository_in_path_no_git_exec(&root).unwrap();
+        tmp.git_command(&["-C", "tables", "config", "include.path", "policy"])
+            .unwrap();
+        std::fs::write(
+            repo.path().join("policy"),
+            "[remote \"origin\"]\nurl = permitted\n\
+             [includeIf \"onbranch:private\"]\npath = private\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.path().join("private"),
+            "[remote \"secret\"]\nurl = excluded\n[branch \"private\"]\npushRemote = secret\n",
+        )
+        .unwrap();
+        let urls = |repo: &Repository| repo.remote_urls(true).unwrap();
+        let main = urls(&repo);
+        assert!(main.contains(&("origin".into(), "permitted".into())));
+        assert!(!main.contains(&("secret".into(), "excluded".into())));
+        tmp.git_command(&["-C", "tables", "commit", "--allow-empty", "-m", "seed"])
+            .unwrap();
+        tmp.git_command(&[
+            "-C",
+            "tables",
+            "worktree",
+            "add",
+            "-b",
+            "private",
+            "../linked",
+        ])
+        .unwrap();
+        let linked = discover_repository_in_path_no_git_exec(&tmp.path().join("linked")).unwrap();
+        assert!(urls(&linked).contains(&("secret".into(), "excluded".into())));
+        let push = crate::git::cli_parser::parse_git_cli_args(&["push".into()]);
+        assert_eq!(
+            crate::git::sync_authorship::push_remote_from_args(&linked, &push).unwrap(),
+            "secret"
+        );
+        tmp.git_command(&["-C", "linked", "checkout", "--detach"])
+            .unwrap();
+        assert_eq!(urls(&linked), main);
+
+        // symbolic-ref --quiet exits 1 for a missing HEAD too.
+        std::fs::write(repo.path().join("reftable/tables.list"), "").unwrap();
+        assert!(repo.policy_git_config().is_err());
     }
 
     fn explicit_command_env(cmd: &Command, key: &str) -> Option<Option<String>> {
