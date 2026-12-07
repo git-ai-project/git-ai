@@ -8285,6 +8285,90 @@ fn trace_queue_full_drop_logs_the_dropped_root() {
 }
 
 #[test]
+fn an_http_note_edited_during_upload_is_sent_again() {
+    use git_ai::notes::db::NotesDatabase;
+
+    let mut server = mockito::Server::new();
+    let url = server.url();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("notes.db");
+    let sha = "a".repeat(40);
+    let mut db = NotesDatabase::open_at_path(&path).unwrap();
+    let response = r#"{"success_count":1,"failure_count":0}"#;
+    let body = |content: &str| {
+        mockito::Matcher::Json(json!({"entries": [{"commit_sha": &sha, "content": content}]}))
+    };
+    let older = server
+        .mock("POST", "/worker/notes/upload")
+        .match_body(body("first edit"))
+        .with_body_from_request({
+            let path = path.clone();
+            let sha = sha.clone();
+            move |_| {
+                // Change the note from another connection after the old bytes
+                // reached the server, but before it acknowledges them.
+                NotesDatabase::open_at_path(&path)
+                    .unwrap()
+                    .upsert_note(&sha, "newer edit")
+                    .unwrap();
+                response.as_bytes().to_vec()
+            }
+        })
+        .create();
+    let newer = server
+        .mock("POST", "/worker/notes/upload")
+        .match_body(body("newer edit"))
+        .with_body(response)
+        .create();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_API_BASE_URL", &url),
+        ("GIT_AI_API_KEY", "test-api-key"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "http"),
+        ("GIT_AI_NOTES_BACKEND_URL", &url),
+        ("GIT_AI_TEST_NOTES_DB_PATH", path.to_str().unwrap()),
+    ]);
+    db.upsert_note(&sha, "first edit").unwrap();
+    repo.git_ai(&["await", "--timeout", "30"]).unwrap();
+
+    older.assert();
+    newer.assert();
+    assert_eq!(db.get_note(&sha).unwrap().as_deref(), Some("newer edit"));
+    assert!(db.get_synced_shas(&[&sha]).unwrap().contains(&sha));
+}
+
+#[test]
+fn notes_migration_retries_unconfirmed_batches() {
+    let mut server = mockito::Server::new();
+    let url = server.url();
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    for name in ["one", "two"] {
+        repo.git_og(&["commit", "--allow-empty", "-m", name])
+            .unwrap();
+        repo.git_og(&["notes", "--ref=ai", "add", "-m", name])
+            .unwrap();
+    }
+
+    // A partial or inconsistent result does not say which SHAs are durable.
+    // Retrying without --force must resend both entries.
+    for (success, failure) in [(1, 1), (0, 0), (2, 0)] {
+        let upload = server
+            .mock("POST", "/worker/notes/upload")
+            .with_body(json!({"success_count": success, "failure_count": failure}).to_string())
+            .create();
+        let result = repo.git_ai_with_env(
+            &["notes", "migrate"],
+            &[
+                ("GIT_AI_API_KEY", "test-api-key"),
+                ("GIT_AI_NOTES_BACKEND_KIND", "http"),
+                ("GIT_AI_NOTES_BACKEND_URL", &url),
+            ],
+        );
+        upload.assert();
+        assert_eq!(result.is_ok(), success == 2, "{result:?}");
+    }
+}
+
+#[test]
 fn await_waits_for_metrics_and_notes_flush() {
     let mut mock_api = MockApiServer::start();
 

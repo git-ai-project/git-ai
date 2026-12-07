@@ -140,13 +140,13 @@ pub fn handle_notes_migrate(args: &[String]) {
         }
         if entries.len() < pre_cached_count {
             eprintln!(
-                "Skipping {} already-cached note(s).",
+                "Skipping {} previously synced commit ID(s). Use --force to upload edited Git notes.",
                 pre_cached_count - entries.len()
             );
         }
 
         if entries.is_empty() {
-            eprintln!("All notes already migrated. Nothing to upload.");
+            eprintln!("No new commit IDs to upload.");
             return;
         }
     }
@@ -161,7 +161,7 @@ pub fn handle_notes_migrate(args: &[String]) {
     let mut total_failed = 0usize;
     let mut cached_entries: Vec<(String, String)> = Vec::new();
 
-    for chunk in entries.chunks(50) {
+    for chunk in entries.chunks_mut(50) {
         let note_entries: Vec<NoteEntry> = chunk
             .iter()
             .map(|(commit_sha, content)| NoteEntry {
@@ -184,9 +184,11 @@ pub fn handle_notes_migrate(args: &[String]) {
                 total_uploaded += response.success_count;
                 total_failed += response.failure_count;
 
-                // Cache the whole chunk best-effort — the server doesn't
-                // tell us which specific entries failed.
-                cached_entries.extend_from_slice(chunk);
+                // Partial results don't identify the failed SHAs. Leave
+                // the whole chunk eligible for another (idempotent) upload.
+                if response.failure_count == 0 {
+                    cached_entries.extend(chunk.iter_mut().map(std::mem::take));
+                }
             }
             Err(e) => {
                 eprintln!("  error uploading chunk of {}: {}", chunk_len, e);
@@ -199,13 +201,16 @@ pub fn handle_notes_migrate(args: &[String]) {
     if !cached_entries.is_empty() {
         match NotesDatabase::global() {
             Ok(db) => match db.lock() {
-                Ok(mut lock) => {
-                    if let Err(e) = lock.cache_synced_notes(&cached_entries) {
-                        eprintln!("warning: failed to cache notes locally: {}", e);
-                    } else {
-                        eprintln!("Cached {} note(s) in local notes-db.", cached_entries.len());
+                Ok(mut lock) => match lock.cache_synced_notes(&cached_entries) {
+                    Ok(saved) => {
+                        eprintln!("Cached {saved} note(s) in local notes-db.");
+                        let pending = cached_entries.len() - saved;
+                        if pending > 0 {
+                            eprintln!("Left {pending} local note(s) pending upload.");
+                        }
                     }
-                }
+                    Err(e) => eprintln!("warning: failed to cache notes locally: {e}"),
+                },
                 Err(e) => {
                     eprintln!("warning: notes-db lock poisoned: {}", e);
                 }
