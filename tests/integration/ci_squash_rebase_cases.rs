@@ -134,6 +134,17 @@ fn test_ci_local_shallow_landing_with_available_parents() {
             let url = url::Url::from_directory_path(repo.path()).unwrap();
             repo.git_og(&["clone", "--depth=1", url.as_str(), dst])
                 .unwrap();
+            // A same-repo fast-forward needs no parent or source history.
+            let ff = repo
+                .git_ai_command_without_pre_sync_for_test(
+                    &merge_args(tip.trim(), tip.trim(), &stale),
+                    &[],
+                )
+                .current_dir(dst)
+                .output()
+                .unwrap();
+            assert!(ff.status.success());
+            assert!(String::from_utf8_lossy(&ff.stdout).contains("skipped fast-forward"));
             repo.git_og(&[
                 "-C",
                 dst,
@@ -179,6 +190,81 @@ fn test_ci_local_shallow_landing_with_available_parents() {
             assert!(repo.read_authorship_note(tip.trim()).is_none());
         }
     }
+}
+
+#[test]
+fn test_ci_local_shallow_rebase_with_materialized_parents() {
+    check_shallow_rebase(false);
+}
+
+#[test]
+fn test_ci_local_shallow_rebase_incomplete_history_can_be_retried() {
+    check_shallow_rebase(true);
+}
+
+fn check_shallow_rebase(incomplete: bool) {
+    let repo = TestRepo::new();
+    let base = setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    for name in ["first.txt", "second.txt"] {
+        let mut file = repo.filename(name);
+        file.set_contents(crate::lines!["edit".ai()]);
+        repo.stage_all_and_commit(name).unwrap();
+        file.assert_committed_lines(crate::lines!["edit".ai()]);
+    }
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "upstream"])
+        .unwrap();
+    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let first = repo.git_og(&["rev-parse", "HEAD^"]).unwrap();
+    let shallow = repo.path().join(".git/shallow");
+    let lock = repo.path().join(".git/shallow.lock");
+    std::fs::write(&lock, "busy").unwrap();
+    let args = merge_args(tip.trim(), head.trim(), &base);
+    if incomplete {
+        // Cutting either the source range or the landing walk short
+        // must not write a squash note that would poison the full retry.
+        for boundary in [&first, &head] {
+            std::fs::write(&shallow, boundary).unwrap();
+            let result = repo
+                .git_ai_command_without_pre_sync_for_test(&args, &[])
+                .output()
+                .unwrap();
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("fetch full history"));
+            assert!(repo.read_authorship_note(first.trim()).is_none());
+            assert!(repo.read_authorship_note(tip.trim()).is_none());
+            assert_eq!(std::fs::read_to_string(&shallow).unwrap(), *boundary);
+        }
+        std::fs::remove_file(&shallow).unwrap();
+    } else {
+        std::fs::write(&shallow, &tip).unwrap();
+        // Do not ask a partial clone to fetch history behind our back.
+        repo.git_og(&["config", "remote.offline.promisor", "true"])
+            .unwrap();
+        let result = repo
+            .git_ai_command_without_pre_sync_for_test(&args, &[])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("fetch full history"));
+        assert!(repo.read_authorship_note(tip.trim()).is_none());
+        repo.git_og(&["config", "--unset", "remote.offline.promisor"])
+            .unwrap();
+    }
+    let (output, spawns) = merge_with_spawn_log(&repo, &args);
+    assert!(!spawns.lines().any(|command| command == "fetch"));
+    assert!(output.contains("Detected rebase merge"), "{output}");
+    assert_eq!(authorship_files(&repo, first.trim()), ["first.txt"]);
+    assert_eq!(authorship_files(&repo, tip.trim()), ["second.txt"]);
+    if !incomplete {
+        assert_eq!(std::fs::read_to_string(shallow).unwrap(), tip);
+    }
+    assert_eq!(std::fs::read_to_string(lock).unwrap(), "busy");
 }
 
 #[test]
@@ -1029,28 +1115,66 @@ fn test_ci_github_sync_with_stale_base_never_credits_main() {
     repo.git_og(&["update-ref", "refs/remotes/origin/main", teammate.trim()])
         .unwrap();
     repo.git_og(&["branch", "-D", "main"]).unwrap();
-    let output = repo
-        .git_ai(&[
-            "ci",
-            "local",
-            "sync",
-            "--base-ref",
-            "main",
-            "--base-sha",
-            stale.trim(),
-            "--previous-head-sha",
-            &before,
-            "--head-sha",
-            after.trim(),
-            "--skip-fetch",
-            "--skip-push",
-        ])
-        .unwrap();
+    let args = [
+        "ci",
+        "local",
+        "sync",
+        "--base-ref",
+        "main",
+        "--base-sha",
+        stale.trim(),
+        "--previous-head-sha",
+        &before,
+        "--head-sha",
+        after.trim(),
+        "--skip-fetch",
+        "--skip-push",
+    ];
+    let output = repo.git_ai(&args).unwrap();
     assert!(
         repo.read_authorship_note(teammate.trim()).is_none(),
         "{output}"
     );
     first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+
+    // A shallow main tip hides the teammate from ^origin/main. Both
+    // edits still match exactly, but that must not credit main.
+    let newer = repo
+        .git_og(&[
+            "commit-tree",
+            "origin/main^{tree}",
+            "-p",
+            teammate.trim(),
+            "-m",
+            "advance",
+        ])
+        .unwrap();
+    repo.git_og(&["update-ref", "refs/remotes/origin/main", newer.trim()])
+        .unwrap();
+    // An outdated local branch must not silently mask upstream history.
+    repo.git_og(&["branch", "main", stale.trim()]).unwrap();
+    let ambiguous = repo
+        .git_ai_command_without_pre_sync_for_test(&args, &[])
+        .output()
+        .unwrap();
+    assert!(repo.read_authorship_note(teammate.trim()).is_none());
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("refs/remotes/origin/main"));
+    let mut qualified = args;
+    qualified[4] = "origin/main";
+    repo.git_ai(&qualified).unwrap();
+    assert!(repo.read_authorship_note(teammate.trim()).is_none());
+    repo.git_og(&["branch", "-D", "main"]).unwrap();
+
+    std::fs::write(repo.path().join(".git/shallow"), newer).unwrap();
+    let result = repo
+        .git_ai_command_without_pre_sync_for_test(&args, &[])
+        .output()
+        .unwrap();
+    assert!(repo.read_authorship_note(teammate.trim()).is_none());
+    assert!(repo.read_authorship_note(after.trim()).is_none());
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fetch full history"));
 }
 
 #[test]
@@ -1153,6 +1277,34 @@ fn test_ci_github_sync_keeps_only_exact_edits_across_a_conflict() {
     assert!(repo.read_authorship_note("HEAD").is_none());
     first.assert_lines_and_blame(crate::lines!["first".ai()]);
     conflict.assert_lines_and_blame(crate::lines!["resolved".unattributed_human()]);
+}
+
+#[test]
+fn test_ci_local_fork_fast_forward_never_imports_unproven_main_notes() {
+    let repo = TestRepo::new();
+    let stale = setup_main(&repo);
+    let mut file = repo.filename("upstream.txt");
+    file.set_contents(crate::lines!["upstream".ai()]);
+    let upstream = repo.stage_all_and_commit("upstream").unwrap().commit_sha;
+    file.assert_committed_lines(crate::lines!["upstream".ai()]);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut file = repo.filename("feature.txt");
+    file.set_contents(crate::lines!["feature".ai()]);
+    let tip = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+    file.assert_committed_lines(crate::lines!["feature".ai()]);
+    // Both notes exist on the fork, neither on the base repository.
+    repo.git_og(&["update-ref", "refs/notes/ai-remote/fork", "refs/notes/ai"])
+        .unwrap();
+    repo.git_og(&["notes", "--ref=ai", "remove", &upstream, &tip])
+        .unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["merge", "--ff-only", "feature"]).unwrap();
+    let mut args = merge_args(&tip, &tip, &stale).to_vec();
+    args.extend(["--fork-clone-url", repo.path().to_str().unwrap()]);
+    let output = repo.git_ai(&args).unwrap();
+    assert!(output.contains("fork notes preserved"), "{output}");
+    assert!(repo.read_authorship_note(&upstream).is_none());
+    assert_eq!(authorship_files(&repo, &tip), ["feature.txt"]);
 }
 
 #[test]
@@ -1736,7 +1888,7 @@ fn test_ci_local_sync_with_only_origin_main() {
 #[test]
 fn test_ci_local_sync_unavailable_event_base_requires_exact_branch_boundary() {
     let repo = TestRepo::new();
-    setup_main(&repo);
+    let base = setup_main(&repo);
     repo.git_og(&["checkout", "-b", "feature"]).unwrap();
     let mut file = repo.filename("feature.txt");
     file.set_contents(crate::lines!["feature".ai()]);
@@ -1779,7 +1931,16 @@ fn test_ci_local_sync_unavailable_event_base_requires_exact_branch_boundary() {
     assert!(repo.read_authorship_note(tip.trim()).is_none());
 
     let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
-    for (name, sha) in [("", actual.trim()), ("main", missing)] {
+    for (name, sha) in [
+        ("", actual.trim()),
+        ("main", missing),
+        ("main", actual.trim()),
+    ] {
+        if name == "main" && sha == actual.trim() {
+            // A shallow boundary below both ranges does not invalidate
+            // a proven linear rewrite starting at the actual tip.
+            std::fs::write(repo.path().join(".git/shallow"), format!("{base}\n")).unwrap();
+        }
         repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
             .unwrap();
         let result = sync(name, sha);

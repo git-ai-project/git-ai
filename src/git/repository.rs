@@ -1093,6 +1093,15 @@ pub struct Repository {
 }
 
 impl Repository {
+    // CI can prove a rewrite across a materialized landing without
+    // editing .git/shallow. Do not use this view for fetch or push.
+    pub(crate) fn with_visible_parents(&self) -> Self {
+        let mut view = self.clone();
+        view.global_args
+            .extend(["--no-replace-objects", "--shallow-file", ""].map(String::from));
+        view
+    }
+
     // Util for preparing global args for execution
     pub fn global_args_for_exec(&self) -> Vec<String> {
         let mut args = self.global_args.clone();
