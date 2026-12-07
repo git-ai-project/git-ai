@@ -1093,6 +1093,15 @@ pub struct Repository {
 }
 
 impl Repository {
+    // CI can prove a rewrite across a materialized landing without
+    // editing .git/shallow. Do not use this view for fetch or push.
+    pub(crate) fn with_visible_parents(&self) -> Self {
+        let mut view = self.clone();
+        view.global_args
+            .extend(["--no-replace-objects", "--shallow-file", ""].map(String::from));
+        view
+    }
+
     // Util for preparing global args for execution
     pub fn global_args_for_exec(&self) -> Vec<String> {
         let mut args = self.global_args.clone();
@@ -2860,10 +2869,17 @@ pub fn exec_git_stdin(args: &[String], stdin_data: &[u8]) -> Result<Output, GitA
 type StdinWriterHandle = std::thread::JoinHandle<std::io::Result<()>>;
 
 fn spawn_git_piped(effective_args: &[String]) -> Result<Child, GitAiError> {
+    spawn_git_with_input(effective_args, std::process::Stdio::piped())
+}
+
+fn spawn_git_with_input(
+    effective_args: &[String],
+    stdin: std::process::Stdio,
+) -> Result<Child, GitAiError> {
     spawn_probe_log(effective_args);
     let mut cmd = Command::new(config::Config::get().git_cmd());
     cmd.args(effective_args)
-        .stdin(std::process::Stdio::piped())
+        .stdin(stdin)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     apply_internal_git_machine_env(&mut cmd);
@@ -2956,6 +2972,29 @@ pub fn exec_git_stdin_streaming(
 ) -> Result<(), GitAiError> {
     use std::io::BufRead;
 
+    exec_git_stdin_with_reader(args, stdin_data, |reader| {
+        let mut buf = Vec::new();
+        while reader.read_until(b'\n', &mut buf)? != 0 {
+            if buf.last() == Some(&b'\n') {
+                buf.pop();
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+            }
+            on_line(&String::from_utf8_lossy(&buf));
+            buf.clear();
+        }
+        Ok(())
+    })
+}
+
+/// Stream binary records without line conversion. The callback must consume
+/// stdout to EOF on success, so the producer cannot block in write().
+pub(crate) fn exec_git_stdin_with_reader<T>(
+    args: &[String],
+    stdin_data: &[u8],
+    read: impl FnOnce(&mut std::io::BufReader<std::process::ChildStdout>) -> std::io::Result<T>,
+) -> Result<T, GitAiError> {
     let effective_args = args_with_internal_git_profile(
         &args_with_disabled_hooks_if_needed(args),
         InternalGitProfile::General,
@@ -2975,28 +3014,14 @@ pub fn exec_git_stdin_streaming(
 
     let stdout = child.stdout.take().expect("child stdout is piped");
     let mut reader = std::io::BufReader::new(stdout);
-    let mut buf: Vec<u8> = Vec::new();
-    let read_result = loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break Ok(()),
-            Ok(_) => {
-                if buf.last() == Some(&b'\n') {
-                    buf.pop();
-                    if buf.last() == Some(&b'\r') {
-                        buf.pop();
-                    }
-                }
-                on_line(&String::from_utf8_lossy(&buf));
-            }
-            Err(e) => break Err(e),
+    let result = match read(&mut reader) {
+        Ok(result) => result,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(GitAiError::IoError(e));
         }
     };
-    if let Err(e) = read_result {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(GitAiError::IoError(e));
-    }
 
     let status = child.wait().map_err(GitAiError::IoError)?;
 
@@ -3018,7 +3043,7 @@ pub fn exec_git_stdin_streaming(
         });
     }
 
-    Ok(())
+    Ok(result)
 }
 
 /// Helper to execute a git command with data provided on stdin and an explicit profile.
@@ -3032,6 +3057,40 @@ pub fn exec_git_stdin_with_profile(
         args_with_internal_git_profile(&args_with_disabled_hooks_if_needed(args), profile);
     let (child, stdin_handle) = spawn_git_stdin_piped(&effective_args, stdin_data)?;
 
+    wait_git_output(child, stdin_handle, effective_args)
+}
+
+/// Pipe Git's output directly to another Git process. Drain both children
+/// concurrently and check both statuses, even if the consumer fails to start.
+pub(crate) fn exec_git_pipeline(
+    producer: &[String],
+    consumer: &[String],
+    input: &[u8],
+) -> Result<Output, GitAiError> {
+    let prepare = |args: &[String]| {
+        args_with_internal_git_profile(
+            &args_with_disabled_hooks_if_needed(args),
+            InternalGitProfile::General,
+        )
+    };
+    let producer = prepare(producer);
+    let consumer = prepare(consumer);
+    let (mut first, writer) = spawn_git_stdin_piped(&producer, input)?;
+    let stdout = first.stdout.take().expect("piped stdout");
+    std::thread::scope(|scope| {
+        let drain = scope.spawn(move || wait_git_output(first, writer, producer));
+        let second = spawn_git_with_input(&consumer, stdout.into())?;
+        let output = wait_git_output(second, None, consumer)?;
+        drain.join().expect("producer thread panicked")?;
+        Ok(output)
+    })
+}
+
+fn wait_git_output(
+    child: Child,
+    stdin_handle: Option<StdinWriterHandle>,
+    effective_args: Vec<String>,
+) -> Result<Output, GitAiError> {
     let output = child.wait_with_output().map_err(GitAiError::IoError)?;
 
     if let Some(handle) = stdin_handle
