@@ -1,6 +1,7 @@
 //! End-to-end tests for TokenUsage metric events (event id 9): checkpoint ->
 //! stream worker -> token-usage worker -> metrics DB.
 
+use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
 use git_ai::authorship::authorship_log_serialization::generate_session_id;
 use git_ai::metrics::db::MetricsDatabase;
@@ -405,6 +406,83 @@ fn codex_transcript_emits_deltas_with_reasoning_tokens() {
     assert_eq!(
         attrs.session_id,
         Some(Some(generate_session_id("sess-token-codex", "codex")))
+    );
+}
+
+#[test]
+fn codex_cache_writes_reach_metrics_without_counting_the_response_record_twice() {
+    let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
+    let repo =
+        TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", metrics_db_path.as_str())]);
+    let root = repo.canonical_path();
+    let file_path = root.join("main.rs");
+    fs::write(&file_path, "fn main() {}\n").unwrap();
+    repo.stage_all_and_commit("initial").unwrap();
+    repo.filename("main.rs")
+        .assert_committed_lines(crate::lines!["fn main() {}".unattributed_human(),]);
+    let usage = json!({
+        "input_tokens": 100, "cached_input_tokens": 40,
+        "cache_write_input_tokens": 20, "output_tokens": 50,
+        "reasoning_output_tokens": 10, "total_tokens": 150
+    });
+    let ts = recent_ts(1, 0);
+    let transcript_path = root.join("codex-cache-writes.jsonl");
+    let legacy = json!({"timestamp": ts, "type": "event_msg", "payload": {
+        "type": "token_count", "info": {
+            "total_token_usage": usage, "last_token_usage": usage
+        }
+    }});
+    // Both views of the completed response coexist in current Codex rollouts.
+    let record = json!({"timestamp": ts, "type": "token_usage_record", "payload": {
+        "thread_id": "00000000-0000-4000-8000-000000000001", "turn_id": "turn-1",
+        "session_id": "00000000-0000-4000-8000-000000000002", "root_turn_id": "turn-1",
+        "response_id": "resp-1", "model": "gpt-5.1", "usage": usage,
+        "turn_token_usage": usage, "thread_token_usage": usage
+    }});
+    fs::write(
+        &transcript_path,
+        format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            json!({"timestamp": ts, "type": "session_meta", "payload": {"id": "cache-writes"}}),
+            json!({"timestamp": ts, "type": "turn_context", "payload": {"model": "gpt-5.1"}}),
+            record,
+            legacy,
+            legacy,
+        ),
+    )
+    .unwrap();
+    checkpoint_with_transcript(
+        &repo,
+        "codex",
+        "cache-writes",
+        &transcript_path,
+        &file_path,
+        "fn main() {}\nfn added() {}\n",
+    );
+    sync_token_usage_pipeline(&repo);
+    let events = token_usage_events(&metrics_db_path);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(value_u64(event, token_usage_pos::INPUT_TOKENS), Some(40));
+    assert_eq!(
+        value_u64(event, token_usage_pos::CACHE_READ_TOKENS),
+        Some(40)
+    );
+    assert_eq!(
+        value_u64(event, token_usage_pos::CACHE_WRITE_TOKENS),
+        Some(20)
+    );
+    assert_eq!(value_u64(event, token_usage_pos::OUTPUT_TOKENS), Some(50));
+    assert_eq!(
+        value_u64(event, token_usage_pos::REASONING_OUTPUT_TOKENS),
+        Some(10)
+    );
+    assert_eq!(value_u64(event, token_usage_pos::TOTAL_TOKENS), Some(150));
+    assert_eq!(value_u64(event, token_usage_pos::MESSAGE_COUNT), Some(1));
+    // gpt-5.1: input/write $1.25/M, reads $0.125/M, output $10/M.
+    assert_eq!(
+        value_u64(event, token_usage_pos::EST_COST_MICRO_USD),
+        Some(580)
     );
 }
 
