@@ -464,11 +464,9 @@ impl StreamWorker {
                 .await;
         }
 
-        // Process immediate priority tasks that are already queued.
-        self.drain_immediate_tasks().await;
-
-        // Continue processing newly promoted tasks until there is no ready
-        // work and no in-flight processing.
+        // Use the normal priority and retry handling. Unlike shutdown,
+        // repeated await requests must not consume retries before they're due.
+        self.promote_ready_delayed_tasks(Instant::now());
         while !self.priority_queue.is_empty() || !self.in_flight.is_empty() {
             self.process_next_task().await;
         }
@@ -1176,9 +1174,14 @@ impl StreamWorker {
                 })
                 .collect();
 
-            if let Err(e) = telemetry.persist_metrics_blocking(&metric_events) {
-                tracing::warn!(%e, "telemetry: failed to persist transcript metrics locally");
-            }
+            // A failed transaction stores none of this batch. Keep both the
+            // watermark and file metadata unchanged so a retry rereads it.
+            telemetry
+                .persist_metrics_blocking(&metric_events)
+                .map_err(|e| StreamError::Transient {
+                    message: format!("failed to persist transcript metrics: {e}"),
+                    retry_after: Duration::from_secs(5),
+                })?;
 
             // Backpressure: after synchronous local persistence, this mainly
             // throttles when metrics upload is available and pending DB rows
@@ -1236,6 +1239,15 @@ impl StreamWorker {
     async fn handle_processing_error(&mut self, task: ProcessingTask, error: StreamError) {
         match error {
             StreamError::Transient { message, .. } => {
+                // Repeated checkpoints for the same blocked stream shouldn't
+                // start independent retry chains or reset the existing backoff.
+                if self.delayed_tasks.iter().any(|pending| {
+                    pending.session_id == task.session_id
+                        && pending.stream_kind == task.stream_kind
+                        && pending.canonical_path == task.canonical_path
+                }) {
+                    return;
+                }
                 // Retry with exponential backoff: 5s, 30s, 5m, 30m
                 let retry_count = task.retry_count + 1;
                 let max_retries = 4;
@@ -1596,6 +1608,21 @@ mod scheduling_tests {
         assert_eq!(worker.delayed_tasks[0].session_id, "retry");
         assert_eq!(worker.delayed_tasks[0].retry_count, 1);
         assert!(worker.delayed_tasks[0].next_retry_at.is_some());
+        let pending = worker.delayed_tasks[0].clone();
+        worker
+            .handle_processing_error(
+                task("retry", None),
+                StreamError::Transient {
+                    message: "still blocked".to_string(),
+                    retry_after: Duration::from_secs(5),
+                },
+            )
+            .await;
+        let (completion, _) = tokio::sync::oneshot::channel();
+        worker
+            .handle_drain_request(DrainRequest { completion }, false)
+            .await;
+        assert_eq!(worker.delayed_tasks, [pending]);
     }
 
     #[tokio::test]

@@ -1,7 +1,7 @@
 //! Metrics storage for local history and offline buffering.
 //!
 //! Every metric event is stored here. `delivered_ts IS NULL` means the row is
-//! still pending upload; delivered rows are retained as the local history.
+//! still pending upload. Zero means skipped locally, positive means delivered.
 //! Server handles idempotency.
 
 use crate::error::GitAiError;
@@ -14,10 +14,13 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Current schema version (must match MIGRATIONS.len())
 pub(crate) const SCHEMA_VERSION: usize = 5;
+
+/// Terminal for automatic uploads, but not evidence of successful delivery.
+pub(crate) const SKIPPED_LOCALLY: u64 = 0;
 
 // This value is part of the metrics retry index schema. Changing it requires a
 // migration that rebuilds `metrics_retryable` with the same literal used by
@@ -28,6 +31,12 @@ const METRIC_PROCESSING_LOCK_TIMEOUT_SECS: u64 = 10 * 60;
 pub(crate) const METADATA_BACKFILL_BATCH_SIZE: usize = 1000;
 const EVENT_METADATA_BACKFILL_COMPLETED_KEY: &str = "event_metadata_backfill_completed";
 const NS_PER_SECOND: u128 = 1_000_000_000;
+
+// SQLite may walk the freelist for *each* page moved. Interleave reclaim
+// with pruning before the list grows large. An oversized pre-existing
+// list (e.g. after interrupted offline maintenance) needs offline compact.
+const RECLAIM_DURING_PRUNE_PAGES: u64 = 4096;
+pub(crate) const MAX_AUTO_RECLAIM_PAGES: u64 = 65536;
 
 const RETRYABLE_METRIC_IDS_SQL: &str = "SELECT id FROM metrics \
      WHERE delivered_ts IS NULL \
@@ -96,7 +105,9 @@ const MIGRATIONS: &[&str] = &[
 
 /// Global database singleton
 static METRICS_DB: OnceCell<Mutex<MetricsDatabase>> = OnceCell::new();
-static CHECK_RETENTION: AtomicBool = AtomicBool::new(false);
+static NEXT_RETENTION_CHECK: AtomicU64 = AtomicU64::new(0);
+const BUSY_RETRY_SECS: u64 = 15;
+const WAL_BACKLOG_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Record returned from database queries
 #[derive(Debug, Clone)]
@@ -133,6 +144,7 @@ pub(crate) struct SessionEventRecoveryCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricsStatus {
     pub total: usize,
+    /// Uploads plus local skips (terminal in the delivery queue).
     pub delivered: usize,
     pub not_delivered: usize,
     pub pending_retryable: usize,
@@ -165,10 +177,17 @@ struct MetricEventMetadata {
     external_tool_use_id: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Reclaim {
+    Idle,
+    Starting,
+    Moving,
+}
+
 /// Database wrapper for metrics storage
 pub struct MetricsDatabase {
     conn: Connection,
-    reclaiming: bool,
+    reclaim: Reclaim,
 }
 
 impl MetricsDatabase {
@@ -212,7 +231,7 @@ impl MetricsDatabase {
         )?;
         let mut db = Self {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema()?;
         Ok(db)
@@ -520,7 +539,6 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        CHECK_RETENTION.store(true, Ordering::Relaxed);
         Ok(ids)
     }
 
@@ -588,7 +606,7 @@ impl MetricsDatabase {
         Ok(records)
     }
 
-    /// Mark records as delivered after a successful upload.
+    /// Finalize an upload, or record a local skip with SKIPPED_LOCALLY.
     pub fn mark_records_delivered(
         &mut self,
         ids: &[i64],
@@ -613,7 +631,6 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        CHECK_RETENTION.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -848,51 +865,115 @@ impl MetricsDatabase {
         Ok(())
     }
 
-    /// Only the periodic telemetry worker calls this, with no queued writes.
-    /// Don't initialize the database, spin on its mutex or wake up to prune.
+    /// Use the existing idle tick, never a new timer or a foreground write.
+    /// Zero on startup lets interrupted work resume without another event.
     pub(crate) fn prune_if_idle() {
-        if !CHECK_RETENTION.load(Ordering::Relaxed) {
+        let now = current_unix_ts();
+        if now < NEXT_RETENTION_CHECK.load(Ordering::Relaxed) {
             return;
         }
         let Some(mut db) = METRICS_DB.get().and_then(|db| db.try_lock().ok()) else {
             return;
         };
-        let more = match db.maintain() {
-            Ok(more) => more,
+        let next = match db.maintain() {
+            Ok(next) => next.unwrap_or_default(),
             Err(GitAiError::SqliteError(err))
                 if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy) =>
             {
-                true
+                now + BUSY_RETRY_SECS
             }
             Err(error) => {
                 tracing::warn!(%error, "metrics retention deferred");
-                false
+                now + 300
             }
         };
-        CHECK_RETENTION.store(more, Ordering::Relaxed);
+        NEXT_RETENTION_CHECK.store(next, Ordering::Relaxed);
     }
 
-    fn maintain(&mut self) -> Result<bool, GitAiError> {
-        if self.reclaiming {
-            // Never wait for readers or writers, including during the final
-            // WAL reset. Restore the normal timeout even after SQLITE_FULL.
-            self.conn.busy_timeout(std::time::Duration::ZERO)?;
-            let more = reclaim_step(&mut self.conn);
-            self.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
-            self.reclaiming = more?;
-        } else {
-            if self.prune_old_metrics_if_due()? {
-                return Ok(true);
-            }
-            self.reclaiming = free_pages(&self.conn)? > 0 && incremental(&self.conn)?;
+    /// None means continue next idle tick; otherwise sleep until this Unix
+    /// timestamp. Never wait for competing SQLite users, even on the first
+    /// page read. Restore the normal timeout on success and failure.
+    fn maintain(&mut self) -> Result<Option<u64>, GitAiError> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let next = self.maintenance_step();
+        self.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
+        next
+    }
+
+    fn maintenance_step(&mut self) -> Result<Option<u64>, GitAiError> {
+        // Stop producing maintenance writes if a reader has pinned a WAL
+        // larger than the normal SQLite checkpoint window. Check only
+        // while maintenance is due, including on legacy databases.
+        let backlog = self.conn.path().is_some_and(|p| {
+            std::fs::metadata(format!("{p}-wal")).is_ok_and(|f| f.len() > WAL_BACKLOG_BYTES)
+        });
+        if backlog && !self.wal_drained()? {
+            return Ok(Some(current_unix_ts() + BUSY_RETRY_SECS));
         }
-        Ok(self.reclaiming)
+        if self.reclaim != Reclaim::Idle {
+            return Ok(self.reclaim_step()?);
+        }
+        let next = self.prune_old_metrics_if_due()?;
+        let free = free_pages(&self.conn)?;
+        if (1..=MAX_AUTO_RECLAIM_PAGES).contains(&free)
+            && (next.is_some() || free >= RECLAIM_DURING_PRUNE_PAGES)
+            && incremental(&self.conn)?
+        {
+            self.reclaim = Reclaim::Starting;
+            return Ok(None);
+        }
+        Ok(next)
+    }
+
+    fn wal_drained(&self) -> rusqlite::Result<bool> {
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                Ok(r.get::<_, i64>(0)? == 0 && r.get::<_, i64>(1)? == r.get::<_, i64>(2)?)
+            })
+    }
+
+    fn reclaim_step(&mut self) -> rusqlite::Result<Option<u64>> {
+        let free = free_pages(&self.conn)?;
+        if free > MAX_AUTO_RECLAIM_PAGES {
+            self.reclaim = Reclaim::Idle;
+            return Ok(None);
+        }
+        // Let SQLite's ordinary autocheckpoint amortize page moves. Check
+        // for a pinned snapshot at the start and before resetting the WAL.
+        if (self.reclaim == Reclaim::Starting || free == 0) && !self.wal_drained()? {
+            return Ok(Some(current_unix_ts() + BUSY_RETRY_SECS));
+        }
+        if free == 0 {
+            let busy: bool = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy {
+                return Ok(Some(current_unix_ts() + BUSY_RETRY_SECS));
+            }
+            // Resume any saved pruning cursor after the final WAL reset.
+            self.reclaim = Reclaim::Idle;
+            return Ok(None);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        {
+            // incremental_vacuum returns a row per step. execute_batch alone
+            // would stop after the first one. Bound pages as well as scan time.
+            let mut stmt = tx.prepare("PRAGMA incremental_vacuum(256)")?;
+            let mut rows = stmt.query([])?;
+            let start = std::time::Instant::now();
+            while rows.next()?.is_some() && start.elapsed().as_millis() < 5 {}
+        }
+        tx.commit()?;
+        self.reclaim = Reclaim::Moving;
+        Ok(None)
     }
 
     /// A deferred transaction keeps each scan, cursor and deletion atomic.
     /// If a concurrent writer wins the upgrade, SQLite returns BUSY and we
     /// retry the same range on a later periodic flush.
-    fn prune_old_metrics_if_due(&mut self) -> Result<bool, GitAiError> {
+    fn prune_old_metrics_if_due(&mut self) -> Result<Option<u64>, GitAiError> {
         let now = current_unix_ts();
         let tx = self.conn.transaction()?;
         let state: String = tx
@@ -904,9 +985,10 @@ impl MetricsDatabase {
             .optional()?
             .unwrap_or_default();
         if let Ok(last) = state.parse::<u64>()
-            && now.saturating_sub(last) < Self::METRICS_PRUNE_INTERVAL_SECS
+            && last <= now
+            && now - last < Self::METRICS_PRUNE_INTERVAL_SECS
         {
-            return Ok(false);
+            return Ok(Some(last + Self::METRICS_PRUNE_INTERVAL_SECS));
         }
 
         // Preserve completed timestamps for older versions. Resume interrupted
@@ -931,10 +1013,12 @@ impl MetricsDatabase {
             && policy.pending == Pending::DiscardEvents
             && policy != Retention::load(Pending::Automatic)?
         {
-            return Ok(true);
+            return Ok(None);
         }
         tx.commit()?;
-        Ok(next.is_some())
+        Ok(next
+            .is_none()
+            .then_some(now + Self::METRICS_PRUNE_INTERVAL_SECS))
     }
 
     /// Get count of pending metrics.
@@ -1448,32 +1532,6 @@ pub(crate) fn free_pages(conn: &Connection) -> rusqlite::Result<u64> {
     conn.pragma_query_value(None, "freelist_count", |r| r.get(0))
 }
 
-/// Run at most one small relocation batch per idle flush. A pinned reader
-/// must not cause more and more page moves to accumulate in the WAL.
-fn reclaim_step(conn: &mut Connection) -> rusqlite::Result<bool> {
-    let drained = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-        Ok(r.get::<_, i64>(0)? == 0 && r.get::<_, i64>(1)? == r.get::<_, i64>(2)?)
-    })?;
-    if !drained {
-        return Ok(true);
-    }
-    if free_pages(conn)? == 0 {
-        // SQLite, not the filesystem, owns WAL locking and truncation.
-        return conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0));
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    {
-        // incremental_vacuum returns a row per step. execute_batch alone
-        // would stop after the first one. Bound pages as well as scan time.
-        let mut stmt = tx.prepare("PRAGMA incremental_vacuum(256)")?;
-        let mut rows = stmt.query([])?;
-        let start = std::time::Instant::now();
-        while rows.next()?.is_some() && start.elapsed().as_millis() < 5 {}
-    }
-    tx.commit()?;
-    Ok(true)
-}
-
 /// Run a fresh pass on an explicit maintenance connection; commit each
 /// batch independently. No unsent metrics are removed without the explicit
 /// signed-out event discard option.
@@ -1572,6 +1630,7 @@ impl Retention {
                 .is_none_or(|v| v == false)
             && std::env::var_os("GIT_AI_API_KEY").is_none_or(|v| v.is_empty())
             && Config::get().api_key().is_none()
+            && Config::get().telemetry_enterprise_dsn().is_none()
             && Config::get().api_base_url() == DEFAULT_API_BASE_URL
             && !Config::get().get_feature_flags().auth_keyring
             && dirs::home_dir().is_some_and(|home| {
@@ -1605,15 +1664,25 @@ impl Retention {
         let recent = now.saturating_sub(7 * 86400);
         let mut size_check = if let Some(mb) = self.size_mb {
             let stmt = db.prepare_cached(
-                "SELECT (page_count - freelist_count) * page_size > ?1
-                 FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+                "SELECT page_count, freelist_count FROM pragma_page_count, pragma_freelist_count",
             )?;
-            Some((stmt, i64::from(mb) * 1024 * 1024))
+            let page_size: u64 = db.pragma_query_value(None, "page_size", |r| r.get(0))?;
+            let target_pages = u64::from(mb) * 1024 * 1024 / page_size;
+            let map_slots = incremental(db)?.then_some(page_size / 5);
+            Some((stmt, target_pages, map_slots))
         } else {
             None
         };
         let mut over_target = || match &mut size_check {
-            Some((stmt, target)) => stmt.query_row([*target], |r| r.get(0)),
+            Some((stmt, target, map_slots)) => stmt.query_row([], |r| {
+                let pages: u64 = r.get(0)?;
+                let free: u64 = r.get(1)?;
+                // A SQLite pointer-map entry occupies five bytes. Map pages
+                // for free pages aren't on the freelist, but disappear during
+                // reclaim. Round the credit up to avoid discarding extra history.
+                let maps = map_slots.map_or(0, |slots| free.div_ceil(slots));
+                Ok(pages.saturating_sub(free + maps) > *target)
+            }),
             None => Ok(false),
         };
         let pressure = matches!(phase, PrunePhase::Size);
@@ -1689,7 +1758,12 @@ impl Retention {
             {
                 continue;
             }
-            let delivered = row.get::<_, Option<i64>>(2)?;
+            let delivered = row
+                .get::<_, Option<i64>>(2)?
+                .filter(|ts| *ts > SKIPPED_LOCALLY as i64);
+            if delivered.is_none() && !(discard && row.get::<_, bool>(5)?) {
+                continue;
+            }
             let ts = if let Some(ts) = event_ts {
                 ts as u64
             } else {
@@ -1706,9 +1780,6 @@ impl Retention {
                 };
                 ts as u64
             };
-            if delivered.is_none() && !(discard && row.get::<_, bool>(5)?) {
-                continue;
-            }
             let expired = ts < age;
             let for_size = self.size_mb.is_some() && ts < recent;
             if expired || (pressure && for_size) {
@@ -1850,7 +1921,7 @@ mod tests {
 
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
 
@@ -2094,7 +2165,7 @@ mod tests {
 
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
 
@@ -2136,7 +2207,7 @@ mod tests {
 
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
 
@@ -2182,7 +2253,7 @@ mod tests {
 
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
 
@@ -2254,7 +2325,7 @@ mod tests {
 
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
 
@@ -2840,7 +2911,7 @@ mod tests {
             .unwrap();
         let mut db = MetricsDatabase {
             conn,
-            reclaiming: false,
+            reclaim: Reclaim::Idle,
         };
         db.initialize_schema().unwrap();
         assert!(db.event_metadata_backfill_completed().unwrap());
@@ -3475,6 +3546,29 @@ mod tests {
     }
 
     #[test]
+    fn local_skips_are_not_deliveries_or_automatic_retry_candidates() {
+        let (mut db, _dir) = create_test_db();
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,event_kind,attempts)
+              VALUES ('{}',1,9,0), ('bad',NULL,NULL,0), ('{}',1,5,2);",
+            )
+            .unwrap();
+        db.mark_records_delivered(&[1, 2, 3], SKIPPED_LOCALLY)
+            .unwrap();
+        assert_eq!(db.count_retryable().unwrap(), 0);
+        let mut policy = Retention {
+            days: 1,
+            size_mb: Some(1),
+            pending: Pending::Protect,
+        };
+        assert_eq!(policy.step(&db.conn, None, unix_now(), false).unwrap().1, 0);
+        policy.pending = Pending::DiscardEvents;
+        assert_eq!(policy.step(&db.conn, None, unix_now(), false).unwrap().1, 1);
+        assert_eq!(remaining_ids(&db), "2,3");
+    }
+
+    #[test]
     fn retention_applies_to_all_event_kinds_but_preserves_retry_and_unknown_age() {
         for by_size in [false, true] {
             let (db, _dir) = create_test_db();
@@ -3527,6 +3621,61 @@ mod tests {
     }
 
     #[test]
+    fn large_backlog_interleaves_reclamation_and_resumes_pruning() {
+        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        db.conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<300)
+             INSERT INTO metrics(event_json,event_ts,delivered_ts)
+               SELECT zeroblob(CASE WHEN i<=70 THEN 256000 ELSE 10 END),1,2 FROM n;
+             INSERT INTO metrics(event_json,event_ts) VALUES ('pending',1);",
+            )
+            .unwrap();
+        let mut interleaved = false;
+        for _ in 0..5000 {
+            if db.maintain().unwrap().is_some() {
+                break;
+            }
+            if db.reclaim != Reclaim::Idle && !interleaved {
+                interleaved = db.status().unwrap().delivered > 0;
+            }
+        }
+        assert!(interleaved);
+        assert_eq!(remaining_ids(&db), "301");
+        assert_eq!(free_pages(&db.conn).unwrap(), 0);
+    }
+
+    #[test]
+    fn pinned_legacy_wal_defers_pruning_until_reader_leaves() {
+        let (mut db, dir) = create_test_db();
+        let path = dir.path().join("test-metrics.db");
+        let wal = dir.path().join("test-metrics.db-wal");
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,delivered_ts) VALUES ('expire',1,2);
+             PRAGMA wal_checkpoint(TRUNCATE);",
+            )
+            .unwrap();
+        let reader = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        reader
+            .execute_batch("BEGIN; SELECT * FROM metrics;")
+            .unwrap();
+        db.conn
+            .execute_batch("INSERT INTO metrics(event_json,event_ts) VALUES (zeroblob(9000000),1)")
+            .unwrap();
+        let bytes = std::fs::metadata(&wal).unwrap().len();
+        assert!(bytes > WAL_BACKLOG_BYTES);
+        assert!(db.maintain().unwrap().unwrap() > unix_now());
+        assert_eq!(remaining_ids(&db), "1,2");
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), bytes);
+        reader.execute_batch("ROLLBACK").unwrap();
+        let due = db.maintain().unwrap().unwrap();
+        assert!(due > unix_now() + 86000);
+        assert_eq!(remaining_ids(&db), "2");
+        assert_eq!(db.maintain().unwrap(), Some(due));
+    }
+
+    #[test]
     fn incremental_reclaim_defers_to_a_pinned_snapshot_without_growing_wal() {
         let (mut db, dir) = MetricsDatabase::new_temp_for_tests().unwrap();
         db.conn
@@ -3545,15 +3694,15 @@ mod tests {
             .execute_batch("BEGIN; SELECT * FROM schema_metadata")
             .unwrap();
         for _ in 0..10 {
-            assert!(db.maintain().unwrap());
-            if db.reclaiming {
+            assert!(db.maintain().unwrap().is_none());
+            if db.reclaim != Reclaim::Idle {
                 break;
             }
         }
-        assert!(db.reclaiming);
+        assert!(db.reclaim != Reclaim::Idle);
         let pinned = std::fs::metadata(&wal).unwrap().len();
         for _ in 0..3 {
-            assert!(db.maintain().unwrap());
+            assert!(db.maintain().unwrap().unwrap() > unix_now());
         }
         assert_eq!(std::fs::metadata(&wal).unwrap().len(), pinned);
         assert_eq!(
@@ -3564,15 +3713,42 @@ mod tests {
         );
         reader.execute_batch("ROLLBACK").unwrap();
         for _ in 0..1024 {
-            if !db.maintain().unwrap() {
+            if db.maintain().unwrap().is_some() {
                 break;
             }
         }
-        assert!(!db.reclaiming);
+        assert!(db.reclaim == Reclaim::Idle);
         assert_eq!(remaining_ids(&db), "3");
         let total = std::fs::metadata(&path).unwrap().len()
             + std::fs::metadata(&wal).map_or(0, |f| f.len());
         assert!(total < before / 2);
+    }
+
+    #[test]
+    fn size_pressure_credits_pointer_maps_freed_after_age_expiry() {
+        let (db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        // Event 1 fits under 1 MiB. Event 2 grows the database by enough
+        // pointer-map pages to exceed that limit even after 2 expires.
+        db.conn
+            .execute_batch(
+                "INSERT INTO metrics(event_json,event_ts,event_kind,delivered_ts)
+                VALUES (zeroblob(980000),unixepoch()-10*86400,9,unixepoch()),
+                       (zeroblob(16000000),1,4,2);",
+            )
+            .unwrap();
+        let policy = Retention {
+            days: 365,
+            size_mb: Some(1),
+            pending: Pending::Protect,
+        };
+        let mut cursor = None;
+        loop {
+            (cursor, _) = policy.step(&db.conn, cursor, unix_now(), false).unwrap();
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(remaining_ids(&db), "1");
     }
 
     #[test]
@@ -3632,7 +3808,7 @@ mod tests {
         db.insert_events_with_delivered_ts(&vec![event_json(old); 400], Some(unix_now()))
             .unwrap();
         assert_eq!(db.status().unwrap().total, 400);
-        assert!(db.prune_old_metrics_if_due().unwrap());
+        assert!(db.prune_old_metrics_if_due().unwrap().is_none());
         let remaining = db.status().unwrap().total;
         assert!((1..400).contains(&remaining), "remaining: {remaining}");
         // This new arrival is beyond the fixed high-water mark.

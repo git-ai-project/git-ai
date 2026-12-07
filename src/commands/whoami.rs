@@ -234,7 +234,7 @@ fn write_metrics_status(out: &mut String, status: &MetricsStatus) {
     writeln!(out, "  Local metrics database: ok").unwrap();
     writeln!(
         out,
-        "  Events: {} total, {} delivered, {} not delivered",
+        "  Events: {} total, {} uploaded or skipped, {} not delivered",
         status.total, status.delivered, status.not_delivered
     )
     .unwrap();
@@ -383,7 +383,7 @@ mod tests {
         assert!(output.contains("Telemetry status"));
         assert!(!output.contains("Telemetry and metrics"));
         assert!(output.contains("OSS diagnostic telemetry: off"));
-        assert!(output.contains("Events: 12 total, 8 delivered, 4 not delivered"));
+        assert!(output.contains("Events: 12 total, 8 uploaded or skipped, 4 not delivered"));
         assert!(output.contains("Rows with sync errors: 1"));
         assert!(output.contains("Latest sync error: temporary outage"));
     }

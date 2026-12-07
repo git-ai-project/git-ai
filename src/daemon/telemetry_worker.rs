@@ -15,7 +15,9 @@ use crate::config::{Config, get_or_create_distinct_id};
 use crate::daemon::control_api::{CasSyncPayload, TelemetryEnvelope};
 use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
-use crate::metrics::db::{METADATA_BACKFILL_BATCH_SIZE, MetricRecord, MetricsDatabase};
+use crate::metrics::db::{
+    METADATA_BACKFILL_BATCH_SIZE, MetricRecord, MetricsDatabase, SKIPPED_LOCALLY,
+};
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::MetricEventId;
 use crate::metrics::{MetricEvent, MetricsBatch};
@@ -1081,12 +1083,12 @@ fn read_pending_metrics_batch(limit: usize) -> Result<Vec<MetricRecord>, GitAiEr
     db_lock.dequeue_pending_batch(limit)
 }
 
-fn mark_metric_records_delivered(ids: &[i64]) -> Result<(), GitAiError> {
+fn mark_metric_records_delivered(ids: &[i64], delivered_ts: u64) -> Result<(), GitAiError> {
     let db = MetricsDatabase::global()?;
     let mut db_lock = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.mark_records_delivered(ids, current_unix_ts())
+    db_lock.mark_records_delivered(ids, delivered_ts)
 }
 
 fn mark_metric_records_failed(ids: &[i64], error: &GitAiError) -> Result<(), GitAiError> {
@@ -1122,7 +1124,7 @@ fn flush_pending_metric_records_with<
 ) -> Result<PendingMetricsFlushResult, GitAiError>
 where
     DequeueBatch: FnMut(usize) -> Result<Vec<MetricRecord>, GitAiError>,
-    MarkDelivered: FnMut(&[i64]) -> Result<(), GitAiError>,
+    MarkDelivered: FnMut(&[i64], u64) -> Result<(), GitAiError>,
     MarkFailed: FnMut(&[i64], &GitAiError) -> Result<(), GitAiError>,
     MarkUndeliverable: FnMut(&[(i64, String)]) -> Result<(), GitAiError>,
     UploadBatch: FnMut(&MetricsBatch) -> Result<MetricsUploadResponse, GitAiError>,
@@ -1161,7 +1163,7 @@ where
 
         let mut events = Vec::new();
         let mut record_ids = Vec::new();
-        let mut invalid_ids = Vec::new();
+        let mut invalid_records = 0;
         let mut skipped_ids = Vec::new();
 
         for record in &batch {
@@ -1172,20 +1174,15 @@ where
                 }
                 Ok(_) => skipped_ids.push(record.id),
                 Err(_) => {
-                    invalid_ids.push(record.id);
+                    invalid_records += 1;
+                    skipped_ids.push(record.id);
                 }
             }
         }
 
-        let batch_min_id = record_ids.iter().chain(invalid_ids.iter()).min().copied();
-        let batch_max_id = record_ids.iter().chain(invalid_ids.iter()).max().copied();
-
-        if !invalid_ids.is_empty() {
-            result.invalid_records += invalid_ids.len();
-            mark_delivered(&invalid_ids)?;
-        }
         if !skipped_ids.is_empty() {
-            mark_delivered(&skipped_ids)?;
+            result.invalid_records += invalid_records;
+            mark_delivered(&skipped_ids, SKIPPED_LOCALLY)?;
         }
 
         if events.is_empty() {
@@ -1193,12 +1190,14 @@ where
             continue;
         }
 
+        let batch_min_id = record_ids.iter().min().copied();
+        let batch_max_id = record_ids.iter().max().copied();
         let metrics_batch = MetricsBatch::new(events);
         tracing::info!(
             min_id = ?batch_min_id,
             max_id = ?batch_max_id,
             events = record_ids.len(),
-            invalid_records = invalid_ids.len(),
+            invalid_records,
             "metrics upload batch sending"
         );
         let response = match upload_batch(&metrics_batch) {
@@ -1249,7 +1248,7 @@ where
             "metrics upload batch result"
         );
 
-        mark_delivered(&successful_ids)?;
+        mark_delivered(&successful_ids, current_unix_ts())?;
         mark_undeliverable(&undeliverable_records)?;
 
         result.uploaded_events += successful_ids.len();
@@ -2137,7 +2136,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2206,7 +2205,7 @@ mod tests {
                 },
                 {
                     let db = Rc::clone(&db);
-                    move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                    move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
                 },
                 {
                     let db = Rc::clone(&db);
@@ -2259,7 +2258,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2295,7 +2294,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_pending_metric_records_marks_invalid_rows_delivered() {
+    fn flush_pending_metric_records_skips_invalid_rows_locally() {
         let (metrics_db, _metrics_db_dir) = MetricsDatabase::new_temp_for_tests().unwrap();
         let db = Rc::new(RefCell::new(metrics_db));
         let ts = now_ts();
@@ -2311,7 +2310,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2380,7 +2379,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2459,7 +2458,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2535,7 +2534,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2590,7 +2589,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2636,7 +2635,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);
@@ -2677,7 +2676,7 @@ mod tests {
             },
             {
                 let db = Rc::clone(&db);
-                move |ids| db.borrow_mut().mark_records_delivered(ids, unix_now())
+                move |ids, ts| db.borrow_mut().mark_records_delivered(ids, ts)
             },
             {
                 let db = Rc::clone(&db);

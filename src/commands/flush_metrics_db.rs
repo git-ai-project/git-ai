@@ -3,7 +3,7 @@
 //! Uploads pending metrics database rows to the API.
 
 use crate::api::{ApiClient, ApiContext, metrics_upload_allowed, upload_metrics_with_retry};
-use crate::metrics::db::MetricsDatabase;
+use crate::metrics::db::{MetricsDatabase, SKIPPED_LOCALLY};
 use crate::metrics::{MetricEvent, MetricsBatch};
 
 /// Max events per batch upload
@@ -68,10 +68,9 @@ pub fn handle_flush_metrics_db(_args: &[String]) {
                 record_ids.push(record.id);
             } else {
                 total_invalid += 1;
-                // Invalid JSON cannot upload successfully. Mark it delivered so
-                // future flushes can continue past the malformed historical row.
+                // Stop retrying invalid JSON without treating it as uploaded.
                 if let Ok(mut db_lock) = db.lock() {
-                    let _ = db_lock.mark_records_delivered(&[record.id], current_unix_ts());
+                    let _ = db_lock.mark_records_delivered(&[record.id], SKIPPED_LOCALLY);
                 }
             }
         }
@@ -149,7 +148,7 @@ pub fn handle_flush_metrics_db(_args: &[String]) {
 
     if total_invalid > 0 {
         eprintln!(
-            "flush-metrics-db: marked {} invalid record(s) delivered",
+            "flush-metrics-db: skipped {} invalid record(s) locally",
             total_invalid
         );
     }

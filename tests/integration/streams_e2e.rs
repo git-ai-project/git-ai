@@ -150,6 +150,146 @@ fn test_watermark_integration() {
 }
 
 #[test]
+fn full_metrics_db_leaves_transcript_batch_replayable() {
+    use crate::repos::test_repo::TestRepo;
+    use git_ai::metrics::db::MetricsDatabase;
+    use serde_json::json;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("metrics.db");
+    drop(MetricsDatabase::open_at_path(&path).unwrap());
+    let db = git_ai::sqlite::open_with_memory_limits(&path).unwrap();
+    // Exhausting an AUTOINCREMENT sequence raises SQLITE_FULL. Fail on
+    // the second event of a batch while the watermark DB remains writable.
+    db.execute_batch(
+        "CREATE TABLE exhausted(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO exhausted VALUES (9223372036854775807);
+         CREATE TRIGGER fail_batch BEFORE INSERT ON metrics
+         WHEN NEW.external_event_id = 'third'
+         BEGIN INSERT INTO exhausted VALUES (NULL); END;",
+    )
+    .unwrap();
+    let repo =
+        TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap())]);
+    let transcript = dir.path().join("session.jsonl");
+    let code = repo.canonical_path().join("edit.txt");
+    let hook = json!({
+        "session_id": "retry", "transcript_path": transcript,
+        "cwd": repo.canonical_path(), "hook_event_name": "PostToolUse",
+        "tool_name": "Edit", "tool_input": {"file_path": code}
+    })
+    .to_string();
+    let checkpoint = |content: &str| {
+        fs::write(&code, content).unwrap();
+        repo.git_ai(&["checkpoint", "claude", "--hook-input", &hook])
+            .unwrap();
+        repo.git_ai(&["await", "--timeout", "30"]).unwrap();
+    };
+    let messages = ["first", "second", "third"]
+        .map(|id| json!({"type":"user", "uuid":id, "sessionId":"retry", "message":{"content":id}}));
+    let first = format!("{}\n", messages[0]);
+    fs::write(&transcript, &first).unwrap();
+    checkpoint("one");
+    let tracking = git_ai::daemon::DaemonConfig::from_home(&repo.daemon_home_path())
+        .internal_dir
+        .join("transcripts-db");
+    let tracking = StreamsDatabase::open(&tracking).unwrap();
+    let progress = || {
+        let stream = tracking
+            .all_streams()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.external_session_id == "retry")
+            .unwrap();
+        (stream.watermark_value, stream.last_known_size)
+    };
+    let persisted = || {
+        db.prepare("SELECT event_json FROM metrics WHERE external_session_id = 'retry' AND event_kind = 5 ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap()
+            .map(|raw| {
+                let event: MetricEvent = serde_json::from_str(&raw.unwrap()).unwrap();
+                let session = SessionEventValues::from_sparse(&event.values);
+                assert_eq!(session.external_event_id.as_deref(), session.raw_json["uuid"].as_str());
+                session.raw_json
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(progress(), (first.len().to_string(), first.len() as i64));
+    let all = format!("{first}{}\n{}\n", messages[1], messages[2]);
+    fs::write(&transcript, &all).unwrap();
+    checkpoint("two");
+    assert_eq!(persisted(), messages[..1]);
+    assert_eq!(progress(), (first.len().to_string(), first.len() as i64));
+    db.execute_batch("DROP TRIGGER fail_batch").unwrap();
+    checkpoint("three");
+    assert_eq!(progress(), (all.len().to_string(), all.len() as i64));
+    assert_eq!(persisted(), messages);
+}
+
+#[test]
+fn local_skips_are_not_recorded_as_uploads() {
+    use crate::repos::test_repo::{DaemonTestScope, TestRepo};
+    use git_ai::metrics::db::MetricsDatabase;
+
+    let event = |name: &str| {
+        serde_json::json!({
+            "e": 5, "t": chrono::Utc::now().timestamp(), "v": {},
+            "a": {"1": format!("https://example.invalid/{name}")}
+        })
+    };
+    let allowed = event("allowed");
+    let mut api = mockito::Server::new();
+    let upload = api
+        .mock("POST", "/worker/metrics/upload")
+        .match_body(mockito::Matcher::Json(serde_json::json!({
+            "v": 1, "events": [allowed]
+        })))
+        .with_body(r#"{"errors":[]}"#)
+        .create();
+    let url = api.url();
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("metrics.db");
+    let env = [
+        ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+        ("GIT_AI_API_KEY", "fixture"),
+        ("GIT_AI_API_BASE_URL", url.as_str()),
+    ];
+    let mut db = MetricsDatabase::open_at_path(&path).unwrap();
+    let conn = git_ai::sqlite::open_with_memory_limits(&path).unwrap();
+    let delivered = |id: i64| {
+        conn.query_row("SELECT delivered_ts FROM metrics WHERE id=?1", [id], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    let manual = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let malformed = db.insert_events(&["not-json".to_owned()]).unwrap()[0];
+    manual.git_ai_with_env(&["flush-metrics-db"], &env).unwrap();
+    assert_eq!(delivered(malformed), 0);
+
+    let repo = TestRepo::new_with_daemon_env(&env);
+    repo.git_ai(&[
+        "config",
+        "set",
+        "exclude_repositories",
+        "https://example.invalid/secret",
+    ])
+    .unwrap();
+    let ids = db
+        .insert_events(&[
+            "not-json".to_owned(),
+            event("secret").to_string(),
+            allowed.to_string(),
+        ])
+        .unwrap();
+    repo.git_ai(&["await", "--timeout", "30"]).unwrap();
+    upload.assert();
+    assert!(delivered(ids[2]) > 0);
+    assert_eq!([delivered(ids[0]), delivered(ids[1])], [0, 0]);
+}
+
+#[test]
 fn test_multiple_sessions_isolation() {
     let temp_dir = TempDir::new().unwrap();
     let db_path = temp_dir.path().join("transcripts.db");

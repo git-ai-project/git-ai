@@ -204,11 +204,11 @@ git-ai config set metrics_retention_days 7
 git-ai config set metrics_max_size_mb 1024
 ```
 
-Both limits apply to every metric event type, including sessions, commits, checkpoints and token usage. Deletion can reduce local usage history and attribution recovery, but does not change committed Git notes. Protected events can exceed the target.
+Both limits apply to every metric event type, including sessions, commits, checkpoints and token usage. Deletion can reduce local usage history and attribution recovery, but does not change committed Git notes. Protected events can exceed the target. Older versions marked some filtered or malformed events as uploaded; those historical rows can still expire.
 
 Without an account, most events may never be uploaded. To apply the limits to unsynced events while signed out, opt in with `git-ai config set metrics_discard_unsent_events true`. **Deleted events are gone from local history and future uploads.**
 
-New databases return free pages to disk automatically in small background steps. If status says your database needs a one-time rebuild, back up first and run these commands when repositories are idle. Tracking is paused until restart.
+New databases return free pages to disk automatically in small background steps. Older databases and unusually large backlogs of free pages need an offline rebuild. If status recommends it, back up first and run these commands when repositories are idle. Tracking is paused until restart.
 
 ```sh
 git-ai bg shutdown

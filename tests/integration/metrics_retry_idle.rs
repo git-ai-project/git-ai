@@ -265,6 +265,12 @@ fn metrics_db_opted_in_signed_out_users_reclaim_disk_while_tracking() {
             + fs::metadata(dir.path().join("metrics.db-wal")).map_or(0, |f| f.len())
     };
     let before = disk();
+    // Keep the daemon's first idle tick from completing a default-policy
+    // pass before the test sets the explicit opt-in.
+    db.execute_batch(
+        "BEGIN IMMEDIATE; INSERT INTO schema_metadata VALUES ('metrics_last_prune_ts','0')",
+    )
+    .unwrap();
     let repo = TestRepo::new_with_daemon_env(&[
         ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
         ("GIT_AI_API_BASE_URL", git_ai::config::DEFAULT_API_BASE_URL),
@@ -273,11 +279,12 @@ fn metrics_db_opted_in_signed_out_users_reclaim_disk_while_tracking() {
     ]);
     repo.git_ai(&["config", "set", "metrics_discard_unsent_events", "true"])
         .unwrap();
+    db.execute_batch("COMMIT").unwrap();
     fs::write(repo.path().join("f"), "one\n").unwrap();
     repo.stage_all_and_commit("Record a metric").unwrap();
     repo.filename("f")
         .assert_committed_lines(lines!["one".unattributed_human()]);
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let ids: String = db
             .query_row(

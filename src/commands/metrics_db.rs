@@ -1,9 +1,10 @@
 //! Explicit offline maintenance. Never use the global metrics connection:
-//! its schema migration and fallback database are inappropriate for reclaim.
+//! do not create or migrate a database while checking or reclaiming it.
 use crate::daemon::{DaemonConfig, DaemonLock};
 use crate::error::GitAiError;
 use crate::metrics::db::{
-    MetricsDatabase, Pending, Retention, SCHEMA_VERSION, free_pages, incremental, prune_metrics_now,
+    MAX_AUTO_RECLAIM_PAGES, MetricsDatabase, Pending, Retention, SCHEMA_VERSION, free_pages,
+    incremental, prune_metrics_now,
 };
 use crate::sqlite::open_for_maintenance;
 use rusqlite::Connection;
@@ -14,20 +15,23 @@ use std::time::Duration;
 const HELP: &str = "Usage: git-ai metrics-db [status | compact [--discard-unsent-events]]
 
 status (default): show policy, database, WAL, SHM and reusable space.
-After writes, the service prunes daily and returns free pages to disk in
+The service prunes daily and returns free pages to disk in
 small idle batches. Readers can delay reclamation. Older databases reuse
 free pages but need one offline compact to enable automatic disk reclaim.
+An unusually large backlog of free pages (over 65,536) also requires compact.
 
   git-ai config set metrics_retention_days 30
   git-ai config set metrics_max_size_mb 1024
 GIT_AI_METRICS_RETENTION_DAYS and GIT_AI_METRICS_MAX_SIZE_MB override config.
 Age (1-365 days; default 365) expires uploaded events of any kind first.
 Size (MiB, off by default) then removes eligible events older than 7 days
-in insertion order. This soft target counts live pages, not the WAL.
+in insertion order. This soft target estimates live pages, not the WAL.
 Recent or protected rows and bookkeeping may exceed it. Events larger
 than 1 MiB need offline cleanup and a cached timestamp.
 
-Unsynced events never expire by default. To apply these limits to them
+Unsynced and locally skipped events never expire by default. Older versions
+marked excluded or malformed events as delivered, so those historical rows
+cannot be distinguished from uploads. To apply these limits to unsynced rows
 in the background while signed out (off by default):
   git-ai config set metrics_discard_unsent_events true
 Discard skips retries, active uploads, unknown ages, accounts, keyring and
@@ -155,17 +159,15 @@ fn truncate_wal(conn: &Connection) -> Result<(), GitAiError> {
     Ok(())
 }
 
-fn free_bytes(conn: &Connection) -> rusqlite::Result<u64> {
-    let pages = free_pages(conn)?;
-    let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
-    Ok(pages * page_size)
-}
-
 fn report(path: &Path, conn: &Connection) -> Result<(), GitAiError> {
-    if incremental(conn)? {
-        println!("Automatic disk reclaim: enabled");
-    } else {
+    let free = free_pages(conn)?;
+    let page_size: u64 = conn.pragma_query_value(None, "page_size", |r| r.get(0))?;
+    if !incremental(conn)? {
         println!("Automatic disk reclaim: run git-ai metrics-db compact once to enable.");
+    } else if free > MAX_AUTO_RECLAIM_PAGES {
+        println!("Too many free pages for automatic reclaim. Run git-ai metrics-db compact.");
+    } else {
+        println!("Automatic disk reclaim: enabled");
     }
     let sidecar_bytes = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
@@ -182,7 +184,7 @@ fn report(path: &Path, conn: &Connection) -> Result<(), GitAiError> {
     let mib = (db_bytes + wal_bytes + shm_bytes) as f64 / (1024.0 * 1024.0);
     println!(
         "Total: {mib:.2} MiB; database: {db_bytes} bytes; WAL: {wal_bytes} bytes; SHM: {shm_bytes} bytes; reusable: {} bytes",
-        free_bytes(conn)?
+        free * page_size
     );
     Ok(())
 }
