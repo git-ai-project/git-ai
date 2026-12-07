@@ -828,6 +828,95 @@ fn squash_rename_at_shallow_boundary(#[case] missing: Option<&str>, #[case] ci: 
 }
 
 #[rstest::rstest]
+#[case::edited_on_rename(false, false, true)]
+#[case::edited_at_squash(true, false, true)]
+#[case::local_rename(false, false, false)]
+#[case::local_squash(true, false, false)]
+#[case::one_renamed_line_survives(true, true, true)]
+fn squash_checks_only_live_rename_credit(
+    #[case] later: bool,
+    #[case] keep_one: bool,
+    #[case] ci: bool,
+) {
+    use git_ai::authorship::authorship_log::LineRange;
+    use git_ai::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+    use git_ai::git::repository::find_repository_in_path;
+
+    let repo = TestRepo::new();
+    let anchor = "enough unchanged content for Git to detect an edited rename\n";
+    std::fs::write(repo.path().join("old"), anchor).unwrap();
+    repo.git_og(&["add", "old"]).unwrap();
+    repo.git_og(&["commit", "-m", "base"]).unwrap();
+    repo.git_og(&["branch", "-M", "main"]).unwrap();
+    let base = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    std::fs::write(repo.path().join("old"), format!("first\nsecond\n{anchor}")).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "old"]).unwrap();
+    let mut log = repo.stage_all_and_commit("credit").unwrap().authorship_log;
+    repo.git_og(&["mv", "old", "new"]).unwrap();
+    let file = repo.path().join("new");
+    let original = if later { "first\nsecond\n" } else { "" };
+    std::fs::write(&file, format!("{original}independent\n{anchor}")).unwrap();
+    repo.git_og(&["commit", "-am", "rename and add"]).unwrap();
+    let head = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let diff = repo
+        .git_og(&["diff", "-M", "--name-status", "HEAD^", "HEAD"])
+        .unwrap();
+    assert!(diff.contains("\told\tnew"), "{diff}");
+    // The new line shares the original turn, but was credited directly at "new".
+    log.metadata.base_commit_sha = head.trim().into();
+    log.attestations[0].file_path = "new".into();
+    log.attestations[0].entries[0].line_ranges = vec![LineRange::Single(if later { 3 } else { 1 })];
+    let note = log.serialize_to_string().unwrap();
+    repo.git_og(&["notes", "--ref=ai", "add", "-m", &note, "HEAD"])
+        .unwrap();
+    repo.git_og(&["checkout", "main"]).unwrap();
+    std::fs::write(repo.path().join("upstream"), "unrelated").unwrap();
+    repo.git_og(&["add", "upstream"]).unwrap();
+    repo.git_og(&["commit", "-m", "advance main"]).unwrap();
+    repo.git_og(&["merge", "--squash", "feature"]).unwrap();
+    let kept = if keep_one { "second\n" } else { "" };
+    std::fs::write(&file, format!("{kept}independent\n{anchor}")).unwrap();
+    repo.git_og(&["commit", "-am", "squash"]).unwrap();
+    let squash = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let tree = repo.git_og(&["rev-parse", "HEAD^^{tree}"]).unwrap();
+    let git_repo = find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
+    let (bucket, object) = tree.trim().split_at(2);
+    let dir = git_repo.common_dir();
+    std::fs::write(dir.join("shallow"), &squash).unwrap();
+    let path = dir.join("objects").join(bucket).join(object);
+    std::fs::rename(&path, path.with_extension("held")).unwrap();
+    if ci {
+        let args = squash_args(&squash, &head, base.trim());
+        if keep_one {
+            let error = repo.git_ai(&args).unwrap_err();
+            assert!(error.contains("fetch the landing parent"), "{error}");
+            assert!(repo.read_authorship_note(squash.trim()).is_none());
+            std::fs::rename(path.with_extension("held"), &path).unwrap();
+        }
+        repo.git_ai(&args).unwrap();
+    } else {
+        handle_rewrite_event(
+            &git_repo,
+            RewriteEvent::SquashMerge {
+                source_head: head.trim().into(),
+                squash_commit: squash.trim().into(),
+                onto: base.trim().into(),
+            },
+        )
+        .unwrap();
+    }
+    let note = repo.read_authorship_note(squash.trim()).unwrap();
+    let result = AuthorshipLog::deserialize_from_string(&note).unwrap();
+    assert_eq!(result.metadata.sessions, log.metadata.sessions);
+    let file = &result.attestations[0];
+    assert_eq!(file.file_path, "new");
+    let ranges = &file.entries[0].line_ranges;
+    assert!(ranges.iter().any(|r| r.contains(1)));
+    assert_eq!(ranges.iter().any(|r| r.contains(2)), keep_one);
+}
+
+#[rstest::rstest]
 #[case::renamed("incoming", false)]
 #[case::removed("unrelated", false)]
 #[case::shared("incoming", true)]

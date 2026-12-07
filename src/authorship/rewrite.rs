@@ -573,11 +573,13 @@ pub(crate) fn handle_squash_merge(
     let mut remapped = HashSet::new();
 
     // Shift intermediate notes to source_head's coordinate space and merge.
+    let final_diff = &diff_results[final_diff_idx];
+    let edits = (!final_diff.hunks_by_file.is_empty()).then_some(final_diff);
     let mut merged_log: Option<AuthorshipLog> = None;
     for note in source_notes {
         let mut log = note.log;
         if let Some(idx) = note.diff_idx {
-            shift_squash_log(&mut log, &diff_results[idx], &mut remapped);
+            shift_squash_log(&mut log, &diff_results[idx], edits, &mut remapped);
         }
 
         match merged_log.as_mut() {
@@ -590,7 +592,7 @@ pub(crate) fn handle_squash_merge(
         return Ok(RewriteOutcome::empty());
     };
 
-    shift_squash_log(&mut final_log, &diff_results[final_diff_idx], &mut remapped);
+    shift_squash_log(&mut final_log, final_diff, None, &mut remapped);
 
     // A deleted file can look like a rename to unrelated incoming content.
     // Check actual remaps against the squash's real parent, after all shifts
@@ -637,9 +639,12 @@ fn prepare_squash_renames(diff: &mut DiffTreeResult) {
 fn shift_squash_log<'a>(
     log: &mut AuthorshipLog,
     diff: &'a DiffTreeResult,
+    later: Option<&DiffTreeResult>,
     remapped: &mut HashSet<&'a str>,
 ) {
-    use crate::authorship::hunk_shift::apply_hunk_shifts_to_attestation_entries;
+    use crate::authorship::hunk_shift::{
+        apply_hunk_shifts_to_attestation_entries, has_preserved_line,
+    };
 
     if diff.renames.is_empty() && diff.hunks_by_file.is_empty() {
         return;
@@ -647,6 +652,7 @@ fn shift_squash_log<'a>(
     // Look up each original path once. A rename must not cascade through a
     // second rename within the same tree pair.
     log.attestations.retain_mut(|file| {
+        let mut renamed = None;
         if let Ok(idx) = diff
             .renames
             .binary_search_by(|(from, _)| from.cmp(&file.file_path))
@@ -662,12 +668,27 @@ fn shift_squash_log<'a>(
                 return false;
             }
             file.file_path.clone_from(to);
-            remapped.insert(to);
+            renamed = Some(to.as_str());
         }
         if let Some(hunks) = diff.hunks_by_file.get(&file.file_path) {
             file.entries = apply_hunk_shifts_to_attestation_entries(&file.entries, hunks);
         }
-        !file.entries.is_empty()
+        if file.entries.is_empty() {
+            return false;
+        }
+        // Another note can credit this path directly, even with the same
+        // turn ID. Before merging, check whether *this rename's* lines live
+        // through any remaining edits. Final renames are checked in turn.
+        if let Some(to) = renamed
+            && later
+                .and_then(|d| d.hunks_by_file.get(to))
+                .is_none_or(|hunks| {
+                    !remapped.contains(to) && has_preserved_line(&file.entries, hunks)
+                })
+        {
+            remapped.insert(to);
+        }
+        true
     });
 }
 
@@ -2555,7 +2576,7 @@ diff --git a/c.txt b/c.txt
                 renames: vec![(original, path.to_owned())],
                 ..Default::default()
             };
-            shift_squash_log(&mut log, &diff, &mut HashSet::new());
+            shift_squash_log(&mut log, &diff, None, &mut HashSet::new());
             assert_eq!(log.attestations.len(), 1, "{path:?}");
             assert_eq!(log.attestations[0].file_path, "other");
         }
