@@ -11,7 +11,7 @@ use glob::Pattern;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::feature_flags::FeatureFlags;
-use crate::git::repository::Repository;
+use crate::git::repository::{CheckpointBranches, Repository};
 use crate::mdm::utils::home_dir;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -444,12 +444,20 @@ impl Config {
     }
 
     pub(crate) fn allows_tracking(&self, repo: &Repository) -> bool {
+        self.allows_tracking_with(repo, None)
+    }
+
+    pub(crate) fn allows_tracking_with(
+        &self,
+        repo: &Repository,
+        batch: Option<&mut CheckpointBranches>,
+    ) -> bool {
         if self.invalid_repository_policy {
             return false;
         }
         !self.has_repository_filters()
             || repo
-                .remote_urls(true)
+                .tracking_urls(batch)
                 .is_ok_and(|remotes| self.is_allowed_repository_with_remotes(Some(&remotes)))
     }
 

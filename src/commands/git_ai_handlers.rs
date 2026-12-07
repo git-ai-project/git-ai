@@ -524,6 +524,7 @@ fn handle_checkpoint(args: &[String]) {
     if config.has_repository_filters() {
         let count = requests.len();
         let mut decisions = std::collections::HashMap::new();
+        let mut branches = (count > 1).then(crate::git::repository::CheckpointBranches::default);
         // The orchestrator partitions files by worktree. A denied sibling
         // must not erase credit for the allowed parts of the same edit.
         requests.retain(|request| {
@@ -531,9 +532,9 @@ fn handle_checkpoint(args: &[String]) {
                 return false;
             };
             let root = &file.repo_work_dir;
-            let check = || {
+            let mut check = || {
                 crate::git::repository::discover_repository_in_path_no_git_exec(root)
-                    .is_ok_and(|repo| config.allows_tracking(&repo))
+                    .is_ok_and(|repo| config.allows_tracking_with(&repo, branches.as_mut()))
             };
             if count == 1 {
                 return check();
@@ -542,7 +543,7 @@ fn handle_checkpoint(args: &[String]) {
         });
         if requests.len() != count {
             eprintln!(
-                "Skipping checkpoint because repository is excluded or not in allow_repositories list"
+                "Skipping checkpoint for a repository that is not permitted or whose policy could not be verified"
             );
             if requests.is_empty() {
                 std::process::exit(0);
