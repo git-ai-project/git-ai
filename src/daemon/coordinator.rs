@@ -31,11 +31,19 @@ impl<B: GitBackend> Coordinator<B> {
         &self,
         cmd: NormalizedCommand,
     ) -> Result<AppliedCommand, GitAiError> {
+        self.route_before_checkpoint(cmd, None).await
+    }
+
+    pub(super) async fn route_before_checkpoint(
+        &self,
+        cmd: NormalizedCommand,
+        following_base: Option<Box<str>>,
+    ) -> Result<AppliedCommand, GitAiError> {
         match &cmd.scope {
             CommandScope::Global => self.global.apply(cmd).await,
             CommandScope::Family(key) => {
                 let actor = self.get_or_create_family_actor(key.clone()).await;
-                actor.apply(cmd).await
+                actor.apply_before_checkpoint(cmd, following_base).await
             }
         }
     }

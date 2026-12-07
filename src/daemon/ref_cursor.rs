@@ -26,6 +26,7 @@ pub struct RefCursor {
     /// or behind the command's own reflog entry, so they only *bias* entry
     /// selection — they never move the cursor. See `select_entry_for_hint`.
     command_start_hints: HashMap<String, u64>,
+    following_base: Option<(Box<str>, ReflogTimestampWindow)>,
     /// Per worktree `HEAD` reflog: how far the untraced-commit fixup has
     /// settled (see `claim_untraced_commits`). Kept apart from `offsets`, the
     /// traced in-order cursor, so settling past entries nobody owns (a rebase
@@ -251,11 +252,32 @@ impl RefCursor {
             consumed_offsets: HashMap::new(),
             consumed_anchors: HashMap::new(),
             command_start_hints: HashMap::new(),
+            following_base: None,
             untraced_cursors: HashMap::new(),
             traced_owned_ranges: HashMap::new(),
             stash_stack: Vec::new(),
             pending_cherry_pick_source_oids: Vec::new(),
         }
+    }
+
+    pub(super) fn enrich_before_checkpoint(
+        &mut self,
+        cmd: &mut NormalizedCommand,
+        state: &FamilyState,
+        following_base: Option<Box<str>>,
+    ) -> Result<HashMap<String, String>, GitAiError> {
+        self.following_base = following_base.map(|base| {
+            (
+                base,
+                ReflogTimestampWindow {
+                    start_secs: unix_nanos_to_reflog_secs(cmd.started_at_ns),
+                    end_secs: unix_nanos_to_reflog_secs(cmd.finished_at_ns),
+                },
+            )
+        });
+        let result = self.enrich_command(cmd, state);
+        self.following_base = None;
+        result
     }
 
     pub fn enrich_command(
@@ -1643,21 +1665,19 @@ impl RefCursor {
         let path = git_dir.join("logs").join("HEAD");
         let start = self.reflog_start_offset(&key, &path)?;
         let command_window = reflog_timestamp_window(cmd);
-        let candidates = read_reflog_entries(key.clone(), &path, "HEAD", start)?
-            .into_iter()
-            .filter(|entry| {
-                !self.entry_consumed(entry)
-                    && expected.matches(entry)
-                    && message_matches(&entry.message, message_prefixes)
-                    && entry
-                        .timestamp_secs
-                        .is_some_and(|timestamp| command_window.contains(timestamp))
-            })
-            .collect::<Vec<_>>();
-
+        let entries = read_reflog_entries(key.clone(), &path, "HEAD", start)?;
+        let matches = |entry: &CursorEntry| {
+            !self.entry_consumed(entry)
+                && expected.matches(entry)
+                && message_matches(&entry.message, message_prefixes)
+                && entry
+                    .timestamp_secs
+                    .is_some_and(|timestamp| command_window.contains(timestamp))
+        };
         if self.command_start_hints.contains_key(&key) {
-            return Ok(self.select_candidate_with_hint(&key, candidates));
+            return Ok(self.select_candidate_with_hint(&key, entries, matches));
         }
+        let candidates = entries.into_iter().filter(matches).collect::<Vec<_>>();
         Ok(match candidates.as_slice() {
             [entry] => Some(entry.clone()),
             _ => None,
@@ -1895,15 +1915,15 @@ impl RefCursor {
     ) -> Result<Option<CursorEntry>, GitAiError> {
         let start = self.reflog_start_offset(&key, path)?;
         let entries = read_reflog_entries(key.clone(), path, reference, start)?;
-        let mut candidates = entries.into_iter().filter(|entry| {
+        let matches = |entry: &CursorEntry| {
             !self.entry_consumed(entry)
                 && expected.matches(entry)
                 && message_matches(&entry.message, message_prefixes)
-        });
+        };
         if use_hint {
-            Ok(self.select_candidate_with_hint(&key, candidates))
+            Ok(self.select_candidate_with_hint(&key, entries, matches))
         } else {
-            Ok(candidates.next())
+            Ok(entries.into_iter().find(matches))
         }
     }
 
@@ -1922,15 +1942,50 @@ impl RefCursor {
     /// match before the hint. That still preserves the single-candidate case, and
     /// it avoids consuming an older untraced duplicate-message commit when both
     /// the untraced commit and this command's commit sit before the late hint.
-    fn select_candidate_with_hint<I>(&self, key: &str, candidates: I) -> Option<CursorEntry>
-    where
-        I: IntoIterator<Item = CursorEntry>,
-    {
+    fn select_candidate_with_hint(
+        &self,
+        key: &str,
+        entries: Vec<CursorEntry>,
+        matches: impl Fn(&CursorEntry) -> bool,
+    ) -> Option<CursorEntry> {
+        let mut entries = entries.into_iter();
         let Some(hint) = self.command_start_hints.get(key).copied() else {
-            return candidates.into_iter().next();
+            return entries.find(matches);
         };
         let mut latest_before_hint: Option<CursorEntry> = None;
-        for entry in candidates {
+        let mut bound = self.following_base.as_ref();
+        while let Some(entry) = entries.find(&matches) {
+            // Cap only a late hint across adjacent identical plain commits
+            // when the preceding row could be this command's. A later reset
+            // or checkout to the same SHA makes the observation ambiguous:
+            // include non-candidates in this check, at most once per lookup.
+            if let Some((base, window)) = bound
+                && entry.reference == "HEAD"
+                && entry.old == base.as_ref()
+                && let Some(subject) = entry.message.strip_prefix("commit: ")
+                && latest_before_hint.as_ref().is_some_and(|prior| {
+                    prior.end_offset == entry.start_offset
+                        && prior.new == entry.old
+                        && prior.timestamp_secs.is_some_and(|t| window.contains(t))
+                        && (prior.message == entry.message
+                            || prior.message.strip_prefix("commit (initial): ") == Some(subject))
+                })
+            {
+                let tail = entries.as_slice();
+                if tail.len() <= 128
+                    && std::iter::once(&entry)
+                        .chain(tail)
+                        .zip(tail)
+                        .all(|(prev, later)| {
+                            prev.end_offset == later.start_offset
+                                && prev.new == later.old
+                                && later.new != entry.old
+                        })
+                {
+                    return latest_before_hint;
+                }
+                bound = None;
+            }
             // An entry "at/after the hint" is one whose start offset is >= the
             // hint. Prefer the first such entry (skips an untraced collision the
             // hint was captured after). If the hint raced past the command's own
@@ -4816,6 +4871,131 @@ mod tests {
             }],
             "late ingress offset must not skip the commit's own entry"
         );
+    }
+
+    #[test]
+    fn queued_base_caps_only_an_overshooting_same_subject_hint() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("repo");
+        let git_dir = create_git_dir(&worktree);
+        let head_log = git_dir.join("logs/HEAD");
+        fs::create_dir_all(head_log.parent().unwrap()).unwrap();
+        let base = reflog_line_at(A, B, 1, "commit: base") + "\n";
+        let own = reflog_line_at(B, C, 1, "commit: same") + "\n";
+        let next = reflog_line_at(C, D, 1, "commit: same") + "\n";
+        let start = base.len() as u64;
+        let middle = start + own.len() as u64;
+        let end = middle + next.len() as u64;
+        fs::write(&head_log, format!("{base}{own}{next}")).unwrap();
+        let family = FamilyKey::new(git_dir.to_string_lossy().to_string());
+        let state = family_state(&family);
+        for (hint, following, expected) in [
+            (middle, Some(C), C),
+            (end, Some(C), C),
+            (middle, Some(D), D), // untraced duplicate before this command
+            (middle, Some(A), D), // unrelated checkpoint
+            (middle, None, D),
+            (start, Some(D), C), // never push an on-time hint forward
+        ] {
+            let mut cursor = RefCursor::new(family.clone());
+            cursor
+                .initialize_reflog_cursor(&head_key(&git_dir), start)
+                .unwrap();
+            let mut cmd =
+                command_with_worktree(&family, Some(worktree.clone()), &["commit", "-m", "same"]);
+            cmd.started_at_ns = 1_000_000_000;
+            cmd.finished_at_ns = cmd.started_at_ns + 1;
+            cmd.reflog_start_offsets.insert(head_key(&git_dir), hint);
+            cursor
+                .enrich_before_checkpoint(&mut cmd, &state, following.map(Into::into))
+                .unwrap();
+            assert_eq!(cmd.ref_changes[0].new, expected);
+            assert!(cursor.following_base.is_none());
+        }
+
+        // A checkpoint after D can observe C again following an untraced
+        // reset. In that case the hint between rows was on time.
+        let tail = (reflog_line_at(D, A, 1, "reset: moving")
+            + "\n"
+            + &reflog_line_at(A, D, 1, "reset: moving")
+            + "\n")
+            .repeat(64);
+        for (secs, subject, suffix, expected) in [
+            (
+                1,
+                "rewritten",
+                reflog_line_at(D, C, 1, "checkout: moving to another") + "\n",
+                D,
+            ),
+            (
+                1,
+                "same",
+                reflog_line_at(D, C, 1, "reset: moving to HEAD~1") + "\n",
+                D,
+            ),
+            (
+                1,
+                "same",
+                reflog_line_at(B, A, 1, "reset: unrelated") + "\n",
+                D,
+            ),
+            (
+                1,
+                "same",
+                format!("gap\n{}\n", reflog_line_at(D, A, 1, "reset: moving")),
+                D,
+            ),
+            (1, "rewritten", tail.clone(), C),
+            (
+                1,
+                "same",
+                tail + &reflog_line_at(D, A, 1, "reset: moving") + "\n",
+                D,
+            ),
+            (2, "same", String::new(), D), // cold start; C predates command
+            (2, "rewritten", String::new(), D),
+        ] {
+            fs::write(&head_log, format!("{base}{own}{next}{suffix}")).unwrap();
+            let mut cursor = RefCursor::new(family.clone());
+            if secs == 1 {
+                cursor
+                    .initialize_reflog_cursor(&head_key(&git_dir), start)
+                    .unwrap();
+            }
+            let mut cmd =
+                command_with_worktree(&family, Some(worktree.clone()), &["commit", "-m", subject]);
+            cmd.started_at_ns = secs * 1_000_000_000;
+            cmd.finished_at_ns = cmd.started_at_ns + 1;
+            cmd.reflog_start_offsets.insert(head_key(&git_dir), middle);
+            cursor
+                .enrich_before_checkpoint(&mut cmd, &state, Some(C.into()))
+                .unwrap();
+            assert_eq!(cmd.ref_changes[0].new, expected);
+        }
+
+        // B -> C was untraced. A client observed C before the traced
+        // C -> D started, but delivered its checkpoint after D finished.
+        use crate::commands::checkpoint_agent::orchestrator::{BaseCommit, CheckpointFile};
+        let mut cmd =
+            command_with_worktree(&family, Some(worktree.clone()), &["commit", "-m", "same"]);
+        cmd.started_at_ns = 10;
+        cmd.finished_at_ns = 20;
+        cmd.reflog_start_offsets.insert(head_key(&git_dir), middle);
+        let file = CheckpointFile {
+            path: worktree.join("file"),
+            content: None,
+            repo_work_dir: worktree,
+            base_commit: BaseCommit::Sha(C.into()),
+        };
+        let following = crate::daemon::following_checkpoint_base(&cmd, &file, 5, 30);
+        let mut cursor = RefCursor::new(family);
+        cursor
+            .initialize_reflog_cursor(&head_key(&git_dir), start)
+            .unwrap();
+        cursor
+            .enrich_before_checkpoint(&mut cmd, &state, following)
+            .unwrap();
+        assert_eq!(cmd.ref_changes[0].new, D);
     }
 
     #[test]

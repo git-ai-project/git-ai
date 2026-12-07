@@ -32,6 +32,9 @@ pub struct CheckpointFile {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRequest {
+    /// Lower time bound on the client's HEAD reads. Older clients omit it.
+    #[serde(default, rename = "head_ns", skip_serializing_if = "Option::is_none")]
+    pub head_after_ns: Option<std::num::NonZeroU64>,
     pub trace_id: String,
     pub checkpoint_kind: CheckpointKind,
     pub agent_id: Option<AgentId>,
@@ -190,6 +193,9 @@ pub fn execute_preset_checkpoint(
     let perf = std::env::var("GIT_AI_DEBUG_PERFORMANCE").is_ok_and(|v| !v.is_empty() && v != "0");
     let t0 = std::time::Instant::now();
 
+    let head_after_ns = u64::try_from(crate::daemon::bash_history_db::unix_time_ns())
+        .ok()
+        .and_then(std::num::NonZeroU64::new);
     let trace_id = generate_trace_id();
     let preset = super::presets::resolve_preset(preset_name)?;
     let events = preset.parse(hook_input, &trace_id)?;
@@ -226,6 +232,9 @@ pub fn execute_preset_checkpoint(
         write_checkpoint_debug_log(preset_name, hook_input, &trace_id, events_len, &requests);
     }
 
+    for request in &mut requests {
+        request.head_after_ns = head_after_ns;
+    }
     Ok(requests)
 }
 
@@ -333,6 +342,7 @@ fn split_files_into_requests(
     by_repo
         .into_values()
         .map(|files| CheckpointRequest {
+            head_after_ns: None,
             trace_id: trace_id.clone(),
             checkpoint_kind,
             agent_id: agent_id.clone(),

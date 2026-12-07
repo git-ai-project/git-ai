@@ -1657,6 +1657,7 @@ fn daemon_stalled_unidentified_trace_connection_does_not_block_checkpoint_contro
     fs::write(&file_path, "checkpoint content\n").unwrap();
 
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "checkpoint-after-stalled-trace".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: None,
@@ -1697,6 +1698,7 @@ fn daemon_checkpoint_resolution_applies_total_content_budget() {
     fs::write(repo.path().join("z_skipped.txt"), "z".repeat(64)).unwrap();
 
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "daemon-checkpoint-budget".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: None,
@@ -1849,6 +1851,7 @@ fn daemon_checkpoint_ack_preserves_order_with_immediate_commit() {
     let file_path = repo.path().join("slow-checkpoint.txt");
     fs::write(&file_path, "AI content\n").unwrap();
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "slow-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -1926,6 +1929,7 @@ fn daemon_soft_shutdown_drains_acknowledged_checkpoints() {
     )]);
     let control_socket = daemon_control_socket_path(&repo);
     let request = |trace_id: &str, path: &str, content: &str| CheckpointRequest {
+        head_after_ns: None,
         trace_id: trace_id.to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2036,6 +2040,7 @@ fn daemon_drains_independent_checkpoint_families_concurrently() {
     let second_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let control_socket = daemon_control_socket_path(&first_repo);
     let request = |repo: &TestRepo, trace_id: &str, path: &str| CheckpointRequest {
+        head_after_ns: None,
         trace_id: trace_id.to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2133,6 +2138,7 @@ fn family_side_effect_grind_does_not_stall_independent_checkpoint_admission() {
     )
     .unwrap();
     let checkpoint = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "independent-grind-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2202,6 +2208,7 @@ fn checkpoint_admission_proceeds_while_same_family_side_effects_grind() {
 
     fs::write(repo.path().join("same-family.txt"), "same-family\n").unwrap();
     let checkpoint = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "same-family-grind-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2458,6 +2465,7 @@ fn delayed_checkpoint_admission_is_logged() {
 
     fs::write(repo.path().join("delayed.txt"), "delayed\n").unwrap();
     let checkpoint = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "delayed-admission-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2508,6 +2516,7 @@ fn daemon_checkpoint_processing_failure_is_logged_after_receipt_ack() {
     let file_path = repo.path().join("failing-checkpoint.txt");
     fs::write(&file_path, "content\n").unwrap();
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "failing-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: None,
@@ -2590,6 +2599,7 @@ fn daemon_async_checkpoint_receipts_preserve_file_edit_order_before_commit() {
     )
     .unwrap();
     let pre_edit = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "pre-edit-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: Some(AgentId {
@@ -2623,6 +2633,7 @@ fn daemon_async_checkpoint_receipts_preserve_file_edit_order_before_commit() {
     )
     .unwrap();
     let post_edit = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "post-edit-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -2747,6 +2758,7 @@ fn daemon_checkpoint_initial_base_does_not_fall_back_to_processing_time_head() {
     )
     .unwrap();
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "checkpoint-captured-with-initial-base".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -3089,6 +3101,7 @@ fn daemon_partial_trace_line_does_not_block_checkpoint_control_request() {
     fs::write(&file_path, "checkpoint content\n").unwrap();
 
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "checkpoint-after-partial-trace".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: None,
@@ -6336,6 +6349,7 @@ fn daemon_memory_threshold_logs_uploads_and_aborts_without_draining() {
 
     fs::write(&file_path, "Untracked base\nAI before emergency\n").unwrap();
     let request = CheckpointRequest {
+        head_after_ns: None,
         trace_id: "memory-limit-checkpoint".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -8830,4 +8844,45 @@ fn await_rejects_zero_timeout() {
         error.contains("--timeout must be a positive integer"),
         "await should report an input validation error: {error}"
     );
+}
+
+#[test]
+fn lagging_reflog_capture_keeps_repeated_subjects_with_their_checkpoints() {
+    use git_ai::authorship::authorship_log::LineRange;
+    use git_ai::authorship::authorship_log_serialization::AuthorshipLog;
+
+    let gate = tempfile::tempdir().unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_REFLOG_CAPTURE_DELAY_MS", "120"),
+        (
+            "GIT_AI_TEST_CHECKPOINT_SIDE_EFFECT_BARRIER_DIR",
+            gate.path().to_str().unwrap(),
+        ),
+    ]);
+    let mut content = String::new();
+    for i in 1..=5 {
+        content.push_str(&format!("line {i}\n"));
+        fs::write(repo.path().join("file"), &content).unwrap();
+        repo.git_ai_without_pre_sync_for_test(&["checkpoint", "mock_ai", "file"])
+            .unwrap();
+        repo.git_without_test_sync_for_test(&["add", "file"], &[])
+            .unwrap();
+        repo.git_without_test_sync_for_test(&["commit", "-m", "same"], &[])
+            .unwrap();
+    }
+    fs::write(gate.path().join("release"), []).unwrap();
+    repo.sync_daemon();
+    let commits = repo.git(&["rev-list", "--reverse", "-5", "HEAD"]).unwrap();
+    assert_eq!(commits.lines().count(), 5);
+    for (i, sha) in commits.lines().enumerate() {
+        let note = repo.read_authorship_note(sha).expect("missing note");
+        let log = AuthorshipLog::deserialize_from_string(&note).unwrap();
+        assert_eq!(log.attestations.len(), 1);
+        let file = &log.attestations[0];
+        assert_eq!(file.file_path, "file");
+        assert_eq!(file.entries.len(), 1);
+        let entry = &file.entries[0];
+        assert!(entry.hash.starts_with("s_"), "commit {i} lost AI credit");
+        assert_eq!(entry.line_ranges, [LineRange::Single(i as u32 + 1)]);
+    }
 }
