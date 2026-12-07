@@ -8,7 +8,7 @@ use crate::daemon::bash_history_db::{BashCheckpointCall, distance_to_call_window
 use crate::error::GitAiError;
 use crate::git::repo_state::worktree_root_for_path;
 use crate::git::repository::{Repository, exec_git};
-use crate::metrics::db::SessionEventRecoveryCandidate;
+use crate::metrics::db::{MetricsDatabase, SessionEventRecoveryCandidate};
 use crate::metrics::{CheckpointValues, EventAttributes, MetricEvent, PosEncoded};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -318,6 +318,40 @@ pub(crate) fn try_lock_with_budget<T>(
     }
 }
 
+enum RecoveryReader<'a> {
+    Locked(std::sync::MutexGuard<'a, MetricsDatabase>),
+    Snapshot(Box<MetricsDatabase>),
+}
+
+impl std::ops::Deref for RecoveryReader<'_> {
+    type Target = MetricsDatabase;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Locked(db) => db,
+            Self::Snapshot(db) => db,
+        }
+    }
+}
+
+/// Most idle steps finish within one normal lock retry. If SQLite is
+/// still moving pages or syncing the WAL, consult the committed history
+/// rather than lose attribution. Never bypass an ordinary writer.
+fn recovery_reader(db: &std::sync::Mutex<MetricsDatabase>) -> Option<RecoveryReader<'_>> {
+    if let Ok(guard) = db.try_lock() {
+        return Some(RecoveryReader::Locked(guard));
+    }
+    let start = std::time::Instant::now();
+    if let Some(guard) = try_lock_with_budget(db, std::time::Duration::from_millis(10)) {
+        return Some(RecoveryReader::Locked(guard));
+    }
+    if let Some(snapshot) = MetricsDatabase::recovery_snapshot() {
+        return Some(RecoveryReader::Snapshot(Box::new(snapshot)));
+    }
+    let remaining = SESSION_EVENT_CANDIDATE_LOCK_BUDGET.saturating_sub(start.elapsed());
+    try_lock_with_budget(db, remaining).map(RecoveryReader::Locked)
+}
+
 /// Whether a matching session-event recovery candidate exists.
 ///
 /// `Some(true)`/`Some(false)` are definitive answers; `None` means the
@@ -335,7 +369,7 @@ pub(crate) fn matching_session_event_candidate_exists(
     }
 
     let db = crate::metrics::db::MetricsDatabase::global().ok()?;
-    let candidates = try_lock_with_budget(db, SESSION_EVENT_CANDIDATE_LOCK_BUDGET)?
+    let candidates = recovery_reader(db)?
         .session_event_candidates_near_timestamps(timestamps_ns, SESSION_EVENT_RECOVERY_WINDOW_NS)
         .map_err(|error| {
             tracing::debug!(%error, "session-event candidate query failed");
@@ -505,7 +539,7 @@ fn recover_session_event_mtime(
         // Bounded acquire: recovery is best-effort and must not stall commit
         // processing behind telemetry holding the metrics DB. An expired
         // budget is recorded as "unavailable", never as "no candidates".
-        Ok(db) => match try_lock_with_budget(db, SESSION_EVENT_CANDIDATE_LOCK_BUDGET) {
+        Ok(db) => match recovery_reader(db) {
             Some(db) => match db.session_event_candidates_near_timestamps(
                 &all_timestamps,
                 SESSION_EVENT_RECOVERY_WINDOW_NS,
@@ -1102,7 +1136,7 @@ fn select_nearest_commit_metadata_metric_session(
         // Bounded acquire: recovery is best-effort and must not stall commit
         // processing behind telemetry holding the metrics DB. An expired
         // budget is recorded as "unavailable", never as "no candidates".
-        Ok(db) => match try_lock_with_budget(db, SESSION_EVENT_CANDIDATE_LOCK_BUDGET) {
+        Ok(db) => match recovery_reader(db) {
             Some(db) => match db.session_event_candidates_near_timestamps(
                 latest_timestamps,
                 SESSION_EVENT_RECOVERY_WINDOW_NS,
@@ -1195,7 +1229,7 @@ fn select_latest_commit_metadata_metric_session(
     // Bounded acquire: recovery is best-effort and must not stall commit
     // processing behind telemetry holding the metrics DB. An expired budget
     // is recorded as "unavailable", never as "no candidates".
-    let Some(db) = try_lock_with_budget(db, SESSION_EVENT_CANDIDATE_LOCK_BUDGET) else {
+    let Some(db) = recovery_reader(db) else {
         *metrics_db_unavailable = true;
         return Ok(None);
     };

@@ -104,8 +104,27 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
-/// Global database singleton
-static METRICS_DB: OnceCell<Mutex<MetricsDatabase>> = OnceCell::new();
+/// Keep the actual database path with its writer. Recovery must never
+/// reopen a different store (e.g. after a home-directory override).
+struct GlobalDatabase {
+    writer: Mutex<MetricsDatabase>,
+    path: PathBuf,
+    // Only periodic maintenance holds this guard; the scope clears it
+    // even on errors. Ordinary writes still use the existing lock budget.
+    maintenance: std::sync::RwLock<()>,
+}
+
+impl GlobalDatabase {
+    fn open(path: PathBuf) -> Result<Self, GitAiError> {
+        Ok(Self {
+            writer: Mutex::new(MetricsDatabase::open(&path)?),
+            path,
+            maintenance: std::sync::RwLock::new(()),
+        })
+    }
+}
+
+static METRICS_DB: OnceCell<GlobalDatabase> = OnceCell::new();
 static NEXT_RETENTION_CHECK: AtomicU64 = AtomicU64::new(0);
 const BUSY_RETRY_SECS: u64 = 15;
 const WAL_BACKLOG_BYTES: u64 = 8 * 1024 * 1024;
@@ -217,7 +236,27 @@ impl MetricsDatabase {
     pub fn global() -> Result<&'static Mutex<MetricsDatabase>, GitAiError> {
         // Failures such as a full filesystem must be retryable. Never
         // strand new events in a temporary database after storage recovers.
-        METRICS_DB.get_or_try_init(|| Self::open(&Self::database_path()?).map(Mutex::new))
+        METRICS_DB
+            .get_or_try_init(|| GlobalDatabase::open(Self::database_path()?))
+            .map(|store| &store.writer)
+    }
+
+    /// A short-lived WAL reader for commit recovery during idle maintenance.
+    /// No migrations, creation, writer locks or SQLite busy waits.
+    pub(crate) fn recovery_snapshot() -> Option<Self> {
+        let store = METRICS_DB.get()?;
+        if !matches!(
+            store.maintenance.try_read(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            return None;
+        }
+        let conn = crate::sqlite::open_for_maintenance(&store.path, false).ok()?;
+        conn.pragma_update(None, "cache_size", -128).ok()?;
+        Some(Self {
+            conn,
+            reclaim: Reclaim::Idle,
+        })
     }
 
     #[cfg(test)]
@@ -909,7 +948,13 @@ impl MetricsDatabase {
         if now < NEXT_RETENTION_CHECK.load(Ordering::Relaxed) {
             return;
         }
-        let Some(mut db) = METRICS_DB.get().and_then(|db| db.try_lock().ok()) else {
+        let Some(store) = METRICS_DB.get() else {
+            return;
+        };
+        let Ok(mut db) = store.writer.try_lock() else {
+            return;
+        };
+        let Ok(_step) = store.maintenance.try_write() else {
             return;
         };
         let next = match db.maintain() {
@@ -2668,6 +2713,70 @@ mod tests {
                 }}
             }}"#
         )
+    }
+
+    #[test]
+    fn stalled_maintenance_reads_the_committed_recovery_candidate() {
+        use crate::authorship::attribution_recovery::matching_session_event_candidate_exists;
+
+        // Exercise the real recovery entry point without reusing the test
+        // process's singleton. The parent owns and cleans up the entire DB.
+        const CHILD: &str = "GIT_AI_TEST_RECOVERY_READER";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("metrics.db");
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "metrics::db::tests::stalled_maintenance_reads_the_committed_recovery_candidate",
+                ])
+                .env(CHILD, "1")
+                .env("GIT_AI_TEST_METRICS_DB_PATH", &path)
+                .status()
+                .unwrap();
+            assert!(status.success() && path.is_file());
+            return;
+        }
+        let path = PathBuf::from(std::env::var_os("GIT_AI_TEST_METRICS_DB_PATH").unwrap());
+        assert!(!path.exists() && METRICS_DB.get().is_none());
+        let mut db = MetricsDatabase::global().unwrap().lock().unwrap();
+        let global = METRICS_DB.get().unwrap();
+        assert_eq!(global.path, path);
+        let ts = seconds_ago(60);
+        let repo = "https://example.invalid/maintenance";
+        let row = session_event_json(ts, "maintenance-test", "external", "codex", Some(repo));
+        let id = db.insert_events(&[row]).unwrap()[0];
+        let marker = global.maintenance.try_write().unwrap();
+        let tx = db.conn.transaction().unwrap();
+        tx.execute("DELETE FROM metrics WHERE id = ?", [id])
+            .unwrap();
+
+        // Keep the mutex and uncommitted write until after recovery. A
+        // reader must see the committed row, not miss a possible AI edit.
+        let result = std::thread::spawn(move || {
+            matching_session_event_candidate_exists(&[ts as u128 * NS_PER_SECOND], repo)
+        })
+        .join()
+        .unwrap();
+        tx.commit().unwrap();
+        let reader = MetricsDatabase::recovery_snapshot().unwrap();
+        let conn = &reader.conn;
+        assert_eq!(conn.path(), db.conn.path());
+        assert_eq!(
+            conn.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i32>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.execute("DELETE FROM metrics WHERE id = ?", [id])
+                .unwrap_err()
+                .sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ReadOnly)
+        );
+        drop(marker);
+        assert!(MetricsDatabase::recovery_snapshot().is_none());
+        drop(db);
+        assert_eq!(result, Some(true));
     }
 
     #[test]
