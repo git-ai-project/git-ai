@@ -1711,7 +1711,7 @@ pub fn flush_notes() {
     }
 
     // Dequeue up to 50 pending notes.
-    let pending = match crate::notes::db::NotesDatabase::global() {
+    let mut pending = match crate::notes::db::NotesDatabase::global() {
         Ok(db) => match db.lock() {
             Ok(mut lock) => match lock.dequeue_pending(50) {
                 Ok(rows) => rows,
@@ -1747,54 +1747,39 @@ pub fn flush_notes() {
         std::thread::sleep(std::time::Duration::from_millis(stall_ms));
     }
 
-    let commit_shas: Vec<String> = pending.iter().map(|p| p.commit_sha.clone()).collect();
-
-    let entries: Vec<NoteEntry> = pending
-        .iter()
+    // Only the SHA and claim are needed at acknowledgment. Move each note
+    // into the request instead of keeping a second copy of the payload.
+    let entries = pending
+        .iter_mut()
         .map(|p| NoteEntry {
             commit_sha: p.commit_sha.clone(),
-            content: p.content.clone(),
+            content: std::mem::take(&mut p.content),
         })
         .collect();
 
-    let request = NotesUploadRequest { entries };
-
-    match client.upload_notes(request) {
-        Ok(resp) => {
-            tracing::info!(
-                batch = commit_shas.len(),
-                success = resp.success_count,
-                failure = resp.failure_count,
-                "notes: uploaded batch"
-            );
-            if let Ok(db) = crate::notes::db::NotesDatabase::global()
-                && let Ok(mut lock) = db.lock()
-            {
-                if resp.failure_count == 0 {
-                    let _ = lock.mark_synced(&commit_shas);
-                } else {
-                    // Server reported partial failures but doesn't identify which
-                    // entries failed. Mark the entire batch as failed so all entries
-                    // are retried on the next flush cycle.
-                    let _ = lock.mark_failed(
-                        &commit_shas,
-                        &format!(
-                            "partial failure: {}/{} entries failed",
-                            resp.failure_count,
-                            commit_shas.len()
-                        ),
-                    );
-                }
-            }
+    let error = match client.upload_notes(NotesUploadRequest { entries }) {
+        Ok(resp) if resp.failure_count == 0 => {
+            tracing::info!(batch = pending.len(), "notes: uploaded batch");
+            None
         }
-        Err(e) => {
-            tracing::warn!(%e, "notes: upload error");
-            if let Ok(db) = crate::notes::db::NotesDatabase::global()
-                && let Ok(mut lock) = db.lock()
-            {
-                let _ = lock.mark_failed(&commit_shas, &e.to_string());
-            }
-        }
+        // Counts alone cannot identify which rows were saved. Retry the
+        // unchanged rows only; the backend contract makes upserts idempotent.
+        Ok(resp) => Some(format!(
+            "incomplete notes upload: {} successes and {} failures for {} entries",
+            resp.success_count,
+            resp.failure_count,
+            pending.len()
+        )),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(error) = &error {
+        tracing::warn!(%error, "notes: upload error");
+    }
+    if let Ok(db) = crate::notes::db::NotesDatabase::global()
+        && let Ok(mut lock) = db.lock()
+        && let Err(error) = lock.finish_upload(&pending, error.as_deref())
+    {
+        tracing::warn!(%error, "notes: could not record upload result");
     }
 
     // Opportunistic cache eviction (~every 5 minutes at 3s flush interval).
