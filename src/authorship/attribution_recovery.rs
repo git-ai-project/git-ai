@@ -319,7 +319,7 @@ pub(crate) fn try_lock_with_budget<T>(
 }
 
 /// The query is side-effect free: after a lock handoff we may discard
-/// the snapshot result and rerun it under the usual writer mutex.
+/// a stale snapshot and rerun it, always within the original lock budget.
 pub(crate) fn read_for_recovery<T>(
     query: impl Fn(&MetricsDatabase) -> Result<T, GitAiError>,
 ) -> Option<T> {
@@ -333,20 +333,30 @@ pub(crate) fn read_for_recovery<T>(
         return locked(guard);
     }
 
-    // Most idle steps finish within one normal retry. Recheck for
-    // maintenance while contended, but open at most one WAL reader.
+    // Cleanup may hand off to an upload claim while a snapshot is
+    // reading. Allow one fresh read in a distinct safe interval. Never
+    // reuse stale results, reopen repeatedly, or bypass an evidence writer.
     let start = std::time::Instant::now();
     let remaining = || SESSION_EVENT_CANDIDATE_LOCK_BUDGET.saturating_sub(start.elapsed());
+    let mut tried = None;
     loop {
-        if let Some(guard) = try_lock_with_budget(db, std::time::Duration::from_millis(10)) {
+        let grace = remaining().min(std::time::Duration::from_millis(10));
+        if let Some(guard) = try_lock_with_budget(db, grace) {
             return locked(guard);
         }
         if remaining().is_zero() {
             return None;
         }
-        if let Some(epoch) = MetricsDatabase::maintenance_epoch() {
-            return MetricsDatabase::recovery_snapshot(epoch, &query)
-                .or_else(|| try_lock_with_budget(db, remaining()).and_then(locked));
+        if let Some(epoch) = MetricsDatabase::maintenance_epoch()
+            && tried != Some(epoch)
+        {
+            if let Some(result) = MetricsDatabase::recovery_snapshot(epoch, &query) {
+                return Some(result);
+            }
+            if tried.is_some() {
+                return try_lock_with_budget(db, remaining()).and_then(locked);
+            }
+            tried = Some(epoch);
         }
     }
 }

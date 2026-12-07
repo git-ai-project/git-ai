@@ -109,17 +109,22 @@ const MIGRATIONS: &[&str] = &[
 struct GlobalDatabase {
     writer: Mutex<MetricsDatabase>,
     path: PathBuf,
-    // Odd only during maintenance. While holding the writer mutex,
-    // advance the epoch on both entry and exit to detect handoffs.
+    // Odd only during cleanup or an upload claim. Advance on entry
+    // and exit under the writer mutex to detect handoffs.
     epoch: AtomicU64,
 }
 
 impl GlobalDatabase {
-    fn open(path: PathBuf) -> Result<Self, GitAiError> {
-        Ok(Self {
-            writer: Mutex::new(MetricsDatabase::open(&path)?),
-            path,
-            epoch: AtomicU64::new(0),
+    fn get() -> Result<&'static Self, GitAiError> {
+        // A full filesystem must be retryable; never strand new events in
+        // a temporary database after storage recovers.
+        METRICS_DB.get_or_try_init(|| {
+            let path = MetricsDatabase::database_path()?;
+            Ok(Self {
+                writer: Mutex::new(MetricsDatabase::open(&path)?),
+                path,
+                epoch: AtomicU64::new(0),
+            })
         })
     }
 
@@ -223,6 +228,18 @@ pub struct MetricsDatabase {
     reclaim: Reclaim,
 }
 
+/// Claiming uploads changes processing locks, not attribution evidence.
+/// Mark only the claim, never transcript writes or metadata backfill.
+pub(crate) fn read_pending_metrics_batch(limit: usize) -> Result<Vec<MetricRecord>, GitAiError> {
+    let store = GlobalDatabase::get()?;
+    let mut db = store
+        .writer
+        .lock()
+        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
+    let _claim = store.begin_maintenance();
+    db.dequeue_pending_batch(limit)
+}
+
 /// Serialize outside the lock. Use the same events to index each row without
 /// parsing whole transcripts back into JSON values inside the transaction.
 pub(crate) fn store_metrics_in_db(events: &[MetricEvent]) -> Result<Vec<i64>, GitAiError> {
@@ -247,11 +264,7 @@ impl MetricsDatabase {
 
     /// Get or initialize the global database
     pub fn global() -> Result<&'static Mutex<MetricsDatabase>, GitAiError> {
-        // Failures such as a full filesystem must be retryable. Never
-        // strand new events in a temporary database after storage recovers.
-        METRICS_DB
-            .get_or_try_init(|| GlobalDatabase::open(Self::database_path()?))
-            .map(|store| &store.writer)
+        Ok(&GlobalDatabase::get()?.writer)
     }
 
     pub(crate) fn maintenance_epoch() -> Option<u64> {
@@ -2799,43 +2812,80 @@ mod tests {
         assert!(MetricsDatabase::maintenance_epoch().is_none());
         assert_eq!(result, Some(true));
 
-        let marker = global.begin_maintenance();
-        assert_ne!(MetricsDatabase::maintenance_epoch(), Some(epoch));
-        assert!(MetricsDatabase::recovery_snapshot(epoch, |_| Ok(())).is_none());
-        let (seen, wait) = std::sync::mpsc::channel();
-        let (proceed, resume) = std::sync::mpsc::channel();
-        let checker = std::thread::spawn(move || {
-            crate::authorship::attribution_recovery::read_for_recovery(|reader| {
-                let found = reader
-                    .session_event_candidates_near_timestamps(
-                        &[(ts + 1) as u128 * NS_PER_SECOND],
-                        NS_PER_SECOND,
-                    )?
-                    .into_iter()
-                    .max_by_key(|r| r.event_ts)
-                    .unwrap();
-                if found.row_id == id {
-                    seen.send(()).unwrap();
-                    resume.recv().unwrap();
-                }
-                Ok(found.session_id)
-            })
-        });
-        wait.recv().unwrap();
-        drop(marker);
         drop(db);
-        // An ordinary transcript writer wins the mutex before recovery
-        // returns. Its newer evidence must not be bypassed.
-        let closer = session_event_json(ts + 1, "closer", "external", "codex", Some(repo));
-        global
-            .writer
-            .lock()
-            .unwrap()
-            .insert_events(&[closer])
-            .unwrap();
-        proceed.send(()).unwrap();
-        drop(proceed);
-        assert_eq!(checker.join().unwrap().as_deref(), Some("closer"));
+        for (offset, claim, expected) in [
+            (10, false, Some("closer")),
+            (20, true, Some("older")),
+            (30, true, Some("closer")),
+            (40, true, None),
+        ] {
+            let ts = ts + offset;
+            let mut db = global.writer.lock().unwrap();
+            let older = session_event_json(ts, "older", "external", "codex", Some(repo));
+            let id = db.insert_events(&[older]).unwrap()[0];
+            let marker = global.begin_maintenance();
+            assert_ne!(MetricsDatabase::maintenance_epoch(), Some(epoch));
+            assert!(MetricsDatabase::recovery_snapshot(epoch, |_| Ok(())).is_none());
+            let (seen, wait) = std::sync::mpsc::channel();
+            let (proceed, resume) = std::sync::mpsc::channel();
+            let checker = std::thread::spawn(move || {
+                let first = std::cell::Cell::new(true);
+                crate::authorship::attribution_recovery::read_for_recovery(|reader| {
+                    let found = reader
+                        .session_event_candidates_near_timestamps(
+                            &[(ts + 1) as u128 * NS_PER_SECOND],
+                            NS_PER_SECOND,
+                        )?
+                        .into_iter()
+                        .max_by_key(|r| r.event_ts)
+                        .map(|r| r.session_id);
+                    if first.replace(false) {
+                        assert_eq!(found.as_deref(), Some("older"));
+                        seen.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    Ok(found)
+                })
+            });
+            wait.recv().unwrap();
+            if expected.is_none() {
+                db.conn
+                    .execute("DELETE FROM metrics WHERE id = ?", [id])
+                    .unwrap();
+            }
+            drop(marker);
+            drop(db);
+            if expected == Some("closer") {
+                let closer = session_event_json(ts + 1, "closer", "external", "codex", Some(repo));
+                global
+                    .writer
+                    .lock()
+                    .unwrap()
+                    .insert_events(&[closer])
+                    .unwrap();
+            }
+
+            // Hold a separate WAL write transaction to keep the real upload
+            // claim inside SQLite until after the recovery decision.
+            let blocked = claim.then(|| {
+                let gate = crate::sqlite::open_with_memory_limits(&path).unwrap();
+                gate.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let uploader = std::thread::spawn(|| read_pending_metrics_batch(1));
+                let start = std::time::Instant::now();
+                while global.writer.try_lock().is_ok() {
+                    assert!(start.elapsed().as_secs() < 3);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                (gate, uploader)
+            });
+            proceed.send(()).unwrap();
+            let answer = checker.join().unwrap();
+            if let Some((gate, uploader)) = blocked {
+                gate.execute_batch("ROLLBACK").unwrap();
+                uploader.join().unwrap().unwrap();
+            }
+            assert_eq!(answer, Some(expected.map(str::to_owned)));
+        }
     }
 
     #[test]

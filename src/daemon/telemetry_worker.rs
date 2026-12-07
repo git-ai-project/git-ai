@@ -17,7 +17,7 @@ use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::db::{
     METADATA_BACKFILL_BATCH_SIZE, MetricRecord, MetricsDatabase, SKIPPED_LOCALLY,
-    store_metrics_in_db,
+    read_pending_metrics_batch, store_metrics_in_db,
 };
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::MetricEventId;
@@ -1053,14 +1053,6 @@ fn flush_pending_metrics_from_db(
             paced: pace,
         },
     )
-}
-
-fn read_pending_metrics_batch(limit: usize) -> Result<Vec<MetricRecord>, GitAiError> {
-    let db = MetricsDatabase::global()?;
-    let mut db_lock = db
-        .lock()
-        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.dequeue_pending_batch(limit)
 }
 
 fn mark_metric_records_delivered(ids: &[i64], delivered_ts: u64) -> Result<(), GitAiError> {
