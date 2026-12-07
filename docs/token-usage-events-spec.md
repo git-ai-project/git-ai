@@ -221,7 +221,10 @@ reclassified. Persisted state from an older extractor has an unknown write
 baseline: a repeated legacy cumulative snapshot stays a repeat, and an
 advanced snapshot without `last_token_usage` preserves the old input split
 for that one delta while establishing the write baseline. An explicit
-`last_token_usage` supplies its own write count directly.
+`last_token_usage` supplies its own write count directly. Null, negative or
+otherwise invalid write counters also mean unknown, while a valid zero is a
+known baseline. Malformed arrays and maps in numeric fields are consumed
+without building a `serde_json::Value` tree.
 
 Top-level `token_usage_record` is a separate per-response view, with
 `usage`, `turn_token_usage` and `thread_token_usage`. This extractor continues

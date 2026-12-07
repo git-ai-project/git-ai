@@ -146,17 +146,66 @@ impl CodexTotals {
 fn lossy_optional_u64<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<u64>, D::Error> {
-    lossy_u64(deserializer).map(Some)
+    struct CountVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for CountVisitor {
+        type Value = Option<u64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an unsigned integer or numeric string")
+        }
+
+        fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+
+        fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+            Ok(u64::try_from(value).ok())
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(value.trim().parse().ok())
+        }
+
+        fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut values: A,
+        ) -> Result<Self::Value, A::Error> {
+            while values.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut values: A,
+        ) -> Result<Self::Value, A::Error> {
+            while values
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
+    }
+
+    deserializer.deserialize_any(CountVisitor)
 }
 
 /// Accept unsigned integers or numeric strings; anything else counts as
 /// absent (ccusage `deserialize_optional_u64_lossy`).
 fn lossy_u64<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
-    let value = serde_json::Value::deserialize(deserializer)?;
-    Ok(value
-        .as_u64()
-        .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
-        .unwrap_or(0))
+    lossy_optional_u64(deserializer).map(Option::unwrap_or_default)
 }
 
 /// Fork-replay filter state (ccusage `CodexReplayState`). The burst arms
@@ -1076,6 +1125,79 @@ mod tests {
         let later = extractor.extract_line(&cache_write_line("2026-01-01T00:00:40Z", 400, 140, 70));
         assert_eq!(later[0].tokens.cache_write, 20);
         assert_eq!(later[0].tokens.input, 40);
+    }
+
+    #[test]
+    fn cache_write_counter_deserialization_distinguishes_invalid_from_zero() {
+        for (raw, expected) in [
+            ("null", None),
+            ("-1", None),
+            ("false", None),
+            ("1.5", None),
+            (r#""invalid""#, None),
+            (r#""18446744073709551616""#, None),
+            ("[]", None),
+            (r#"{"nested":[1,true,null]}"#, None),
+            ("0", Some(0)),
+            ("42", Some(42)),
+            (r#"" 23 ""#, Some(23)),
+            ("18446744073709551615", Some(u64::MAX)),
+        ] {
+            let totals: CodexTotals =
+                serde_json::from_str(&format!(r#"{{"cache_write_input_tokens":{raw}}}"#)).unwrap();
+            assert_eq!(totals.cache_write_input_tokens, expected, "counter {raw}");
+        }
+        let mut extractor = CodexUsageExtractor::default();
+        extractor.extract_line(&cache_write_line("2026-01-01T00:00:10Z", 100, 40, 0));
+        let next = extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+        assert_eq!(next[0].tokens.cache_write, 50, "zero is a known baseline");
+        assert_eq!(next[0].tokens.input, 90);
+    }
+
+    #[test]
+    fn invalid_prior_cache_writes_keep_the_next_cumulative_split_unknown() {
+        let mut results = Vec::new();
+        for invalid in ["null", "-1"] {
+            let old = format!(
+                r#"{{"prev_totals":{{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":{invalid},"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":150}}}}"#
+            );
+            let mut extractor = CodexUsageExtractor::default();
+            assert!(extractor.restore_state(&old));
+            let persisted = extractor.state_json().unwrap();
+            assert!(extractor.restore_state(&persisted));
+            let next =
+                extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+            results.push((
+                invalid,
+                next[0].tokens.cache_write,
+                next[0].tokens.input,
+                next[0].tokens.total,
+            ));
+            let later =
+                extractor.extract_line(&cache_write_line("2026-01-01T00:00:40Z", 400, 140, 70));
+            assert_eq!(later[0].tokens.cache_write, 20);
+            assert_eq!(later[0].tokens.input, 40);
+        }
+        assert_eq!(results, vec![("null", 0, 140, 200), ("-1", 0, 140, 200)]);
+    }
+
+    #[test]
+    fn malformed_cache_write_array_is_unknown_and_later_usage_still_counts() {
+        // Construct the JSON text without materializing its array in the test.
+        let array = format!("[{}0]", "0,".repeat(524_288));
+        let line = format!(
+            r#"{{"timestamp":"2026-01-01T00:00:10Z","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":100,"cached_input_tokens":40,"cache_write_input_tokens":{array},"output_tokens":50,"reasoning_output_tokens":10,"total_tokens":150}}}}}}}}"#
+        );
+        let mut extractor = CodexUsageExtractor::default();
+        let first = extractor.extract_line(&line);
+        assert_eq!(first[0].tokens.input, 60);
+        assert_eq!(first[0].tokens.cache_write, 0);
+        let next = extractor.extract_line(&cache_write_line("2026-01-01T00:00:30Z", 300, 100, 50));
+        assert_eq!(
+            next[0].tokens.cache_write, 0,
+            "the array was not a zero baseline"
+        );
+        assert_eq!(next[0].tokens.input, 140);
     }
 
     #[test]
