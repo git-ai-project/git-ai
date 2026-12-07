@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Current schema version (must match MIGRATIONS.len())
 pub(crate) const SCHEMA_VERSION: usize = 5;
@@ -142,6 +142,16 @@ impl Drop for MaintenanceStep<'_> {
     }
 }
 
+static QUEUED_EVIDENCE: AtomicUsize = AtomicUsize::new(0);
+
+struct QueuedEvidence;
+
+impl Drop for QueuedEvidence {
+    fn drop(&mut self) {
+        QUEUED_EVIDENCE.fetch_sub(1, Ordering::Release);
+    }
+}
+
 static METRICS_DB: OnceCell<GlobalDatabase> = OnceCell::new();
 static NEXT_RETENTION_CHECK: AtomicU64 = AtomicU64::new(0);
 const BUSY_RETRY_SECS: u64 = 15;
@@ -250,9 +260,11 @@ pub(crate) fn store_metrics_in_db(events: &[MetricEvent]) -> Result<Vec<i64>, Gi
         .iter()
         .map(serde_json::to_string)
         .collect::<Result<_, _>>()?;
-    let mut db = MetricsDatabase::global()?
-        .lock()
-        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
+    let mut db = MetricsDatabase::lock_for_update(|| {
+        events
+            .iter()
+            .any(|event| event.event_id == MetricEventId::SessionEvent as u16)
+    })?;
     db.insert_batch(&json, None, Some(events))
 }
 
@@ -267,14 +279,38 @@ impl MetricsDatabase {
         Ok(&GlobalDatabase::get()?.writer)
     }
 
+    /// Only classify a batch on contention. A transcript (or metadata
+    /// backfill) waiting behind maintenance must precede recovery reads.
+    pub(crate) fn lock_for_update(
+        adds_evidence: impl FnOnce() -> bool,
+    ) -> Result<std::sync::MutexGuard<'static, Self>, GitAiError> {
+        let db = Self::global()?;
+        if let Ok(guard) = db.try_lock() {
+            return Ok(guard);
+        }
+        let _queued = adds_evidence().then(|| {
+            QUEUED_EVIDENCE.fetch_add(1, Ordering::AcqRel);
+            QueuedEvidence
+        });
+        db.lock()
+            .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))
+    }
+
+    pub(crate) fn evidence_queued() -> bool {
+        QUEUED_EVIDENCE.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn maintenance_epoch() -> Option<u64> {
+        if Self::evidence_queued() {
+            return None;
+        }
         let epoch = METRICS_DB.get()?.epoch.load(Ordering::Acquire);
         (epoch & 1 == 1).then_some(epoch)
     }
 
     /// Consult committed history with no migrations, creation or busy wait.
     /// A handoff to an ordinary writer can add closer evidence. Discard
-    /// the entire result unless it came from the same maintenance interval.
+    /// the result unless it came from one interval with no evidence queued.
     pub(crate) fn recovery_snapshot<T>(
         epoch: u64,
         query: impl FnOnce(&Self) -> Result<T, GitAiError>,
@@ -2886,6 +2922,73 @@ mod tests {
             }
             assert_eq!(answer, Some(expected.map(str::to_owned)));
         }
+        test_queued_recovery(global, ts + 60);
+    }
+
+    fn test_queued_recovery(global: &GlobalDatabase, ts: u32) {
+        use crate::authorship::attribution_recovery::read_for_recovery;
+        let session = move |offset, name: &str| {
+            let json = session_event_json(ts + offset, name, "external", "codex", None);
+            serde_json::from_str::<MetricEvent>(&json).unwrap()
+        };
+        let best = move |reader: &MetricsDatabase| {
+            Ok(reader
+                .session_event_candidates_near_timestamps(
+                    &[(ts + 2) as u128 * NS_PER_SECOND],
+                    2 * NS_PER_SECOND,
+                )?
+                .into_iter()
+                .max_by_key(|r| r.event_ts)
+                .map(|r| r.session_id))
+        };
+        let wait_for = |count| {
+            let start = std::time::Instant::now();
+            while QUEUED_EVIDENCE.load(Ordering::Acquire) != count {
+                assert!(start.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+
+        store_metrics_in_db(&[session(0, "older")]).unwrap();
+        let guard = global.writer.lock().unwrap();
+        let marker = global.begin_maintenance();
+        let epoch = MetricsDatabase::maintenance_epoch().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let middle = std::thread::spawn(move || {
+            rx.recv().unwrap();
+            store_metrics_in_db(&[session(1, "middle")]).unwrap();
+        });
+        let stale = MetricsDatabase::recovery_snapshot(epoch, |reader| {
+            let result = best(reader);
+            tx.send(()).unwrap();
+            wait_for(1);
+            result
+        });
+        assert!(stale.is_none(), "writer queued during snapshot");
+        let closer = std::thread::spawn(move || {
+            store_metrics_in_db(&[session(2, "closer")]).unwrap();
+        });
+        wait_for(2);
+        // A prolonged stall is unavailable evidence, not a stale match
+        // or a definitive negative. On handoff neither writer is skipped.
+        assert_eq!(read_for_recovery(best), None);
+        let reader = std::thread::spawn(move || read_for_recovery(best));
+        drop(marker);
+        drop(guard);
+        assert_eq!(reader.join().unwrap(), Some(Some("closer".to_owned())));
+        middle.join().unwrap();
+        closer.join().unwrap();
+        assert_eq!(QUEUED_EVIDENCE.load(Ordering::Acquire), 0);
+
+        let guard = global.writer.lock().unwrap();
+        let marker = global.begin_maintenance();
+        let mut commit = session(0, "commit");
+        commit.event_id = MetricEventId::Committed as u16;
+        let writer = std::thread::spawn(move || store_metrics_in_db(&[commit]).unwrap());
+        assert_eq!(read_for_recovery(best), Some(Some("closer".to_owned())));
+        drop(marker);
+        drop(guard);
+        writer.join().unwrap();
     }
 
     #[test]

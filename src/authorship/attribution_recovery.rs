@@ -329,7 +329,9 @@ pub(crate) fn read_for_recovery<T>(
             .inspect_err(|error| tracing::debug!(%error, "session-event candidate query failed"))
             .ok()
     };
-    if let Ok(guard) = db.try_lock() {
+    if let Ok(guard) = db.try_lock()
+        && !MetricsDatabase::evidence_queued()
+    {
         return locked(guard);
     }
 
@@ -339,23 +341,28 @@ pub(crate) fn read_for_recovery<T>(
     let start = std::time::Instant::now();
     let remaining = || SESSION_EVENT_CANDIDATE_LOCK_BUDGET.saturating_sub(start.elapsed());
     let mut tried = None;
+    let mut attempts = 0;
     loop {
         let grace = remaining().min(std::time::Duration::from_millis(10));
         if let Some(guard) = try_lock_with_budget(db, grace) {
-            return locked(guard);
+            if !MetricsDatabase::evidence_queued() {
+                return locked(guard);
+            }
+            // Do not steal the lock on handoff from a transcript writer.
+            drop(guard);
+            std::thread::sleep(remaining().min(grace));
         }
         if remaining().is_zero() {
             return None;
         }
-        if let Some(epoch) = MetricsDatabase::maintenance_epoch()
+        if attempts < 2
+            && let Some(epoch) = MetricsDatabase::maintenance_epoch()
             && tried != Some(epoch)
         {
             if let Some(result) = MetricsDatabase::recovery_snapshot(epoch, &query) {
                 return Some(result);
             }
-            if tried.is_some() {
-                return try_lock_with_budget(db, remaining()).and_then(locked);
-            }
+            attempts += 1;
             tried = Some(epoch);
         }
     }

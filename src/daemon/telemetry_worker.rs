@@ -672,14 +672,11 @@ fn spawn_metrics_metadata_backfill(telemetry_runtime: &tokio::runtime::Runtime) 
 }
 
 fn backfill_metrics_event_metadata() -> Result<(), GitAiError> {
-    let db = MetricsDatabase::global()?;
     let mut after_id = 0;
 
     loop {
         let (summary, last_id) = {
-            let mut db_lock = db
-                .lock()
-                .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
+            let mut db_lock = MetricsDatabase::lock_for_update(|| true)?;
             db_lock.backfill_event_metadata_batch_once(after_id, METADATA_BACKFILL_BATCH_SIZE)?
         };
 
