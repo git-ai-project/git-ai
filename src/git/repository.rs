@@ -2411,6 +2411,15 @@ impl CheckpointBranches {
         } else {
             let exact = branches.linked.get(&repo.workdir);
             let canonical = branches.linked.get(&repo.canonical_workdir);
+            #[cfg(windows)]
+            let canonical = {
+                let ordinary = windows_worktree_spelling(&repo.canonical_workdir)
+                    .and_then(|path| branches.linked.get(path.as_ref()));
+                if canonical.is_some() && ordinary.is_some() {
+                    return Err(unknown_policy_branch()); // two registrations for one path
+                }
+                canonical.or(ordinary)
+            };
             if exact.is_some() && canonical.is_some() && exact != canonical {
                 return Err(unknown_policy_branch());
             }
@@ -2421,6 +2430,30 @@ impl CheckpointBranches {
             Some(HeadKind::Detached(_)) => Ok(None),
             None => Err(unknown_policy_branch()),
         }
+    }
+}
+
+// Windows canonicalize expands short names and adds a verbatim prefix;
+// Git may list the same absolute path without it. Preserve component case
+// and never reinterpret a device namespace or canonicalize Git's entire list.
+#[cfg(windows)]
+fn windows_worktree_spelling(path: &Path) -> Option<std::borrow::Cow<'_, Path>> {
+    use std::borrow::Cow;
+    use std::path::{Component, Prefix};
+
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    let raw = path.to_str()?;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(_) if path.is_absolute() => {
+            Some(Cow::Borrowed(Path::new(raw.strip_prefix(r"\\?\")?)))
+        }
+        Prefix::VerbatimUNC(_, _) => {
+            let unc = raw.strip_prefix(r"\\?\UNC\")?;
+            Some(Cow::Owned(PathBuf::from(format!(r"\\{unc}"))))
+        }
+        _ => None,
     }
 }
 
@@ -3578,6 +3611,20 @@ mod tests {
         assert!(
             crate::git::sync_authorship::push_remote_from_args(repo.gitai_repo(), &push).is_err()
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn canonical_windows_worktree_matches_gits_disk_and_unc_spellings() {
+        for (canonical, git) in [
+            (r"\\?\C:\Repo\linked", "C:/Repo/linked"),
+            (r"\\?\UNC\host\share\linked", "//host/share/linked"),
+        ] {
+            let path = windows_worktree_spelling(Path::new(canonical)).unwrap();
+            assert_eq!(path.as_ref(), Path::new(git));
+            assert_ne!(path.as_ref(), Path::new(&git.replace("linked", "LINKED")));
+        }
+        assert!(windows_worktree_spelling(Path::new(r"\\?\GLOBALROOT\Device\linked")).is_none());
     }
 
     #[test]
