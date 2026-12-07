@@ -2800,47 +2800,14 @@ struct FamilySequencerOrder {
 
 /// Only an immediately following checkpoint for this worktree can
 /// bound the commit. Never wait for a future checkpoint or consult HEAD.
-struct CheckpointBound<'a> {
-    sha: Box<str>,
-    alias: Option<(&'a crate::daemon::domain::NormalizedCommand, PathBuf)>,
-}
-
-impl CheckpointBound<'_> {
-    // Only on the side-effect worker, after dropping all shared locks.
-    fn resolve(self) -> Option<Box<str>> {
-        if let Some((command, alias)) = self.alias {
-            let worktree = command.worktree.as_deref()?;
-            if command.invoked_args.iter().any(|a| a == "--amend")
-                || !worktree.is_absolute()
-                || !alias.is_absolute()
-                || !run_blocking_side_effect(|| {
-                    Some(worktree.canonicalize().ok()? == alias.canonicalize().ok()?)
-                })?
-            {
-                return None;
-            }
-        }
-        Some(self.sha)
-    }
-}
-
-#[cfg(test)]
 fn following_checkpoint_base(
     command: &crate::daemon::domain::NormalizedCommand,
     file: &crate::commands::checkpoint_agent::orchestrator::CheckpointFile,
-    head_after_ns: u64,
+    head: &crate::commands::checkpoint_agent::orchestrator::HeadObservation,
     received_at_ns: u64,
 ) -> Option<Box<str>> {
-    checkpoint_bound(command, file, head_after_ns, received_at_ns)?.resolve()
-}
-
-fn checkpoint_bound<'a>(
-    command: &'a crate::daemon::domain::NormalizedCommand,
-    file: &crate::commands::checkpoint_agent::orchestrator::CheckpointFile,
-    head_after_ns: u64,
-    received_at_ns: u64,
-) -> Option<CheckpointBound<'a>> {
-    use crate::commands::checkpoint_agent::orchestrator::BaseCommit;
+    use crate::commands::checkpoint_agent::orchestrator::{BaseCommit, MAX_HEAD_DIR_BYTES};
+    let head_after_ns = head.ns.get();
 
     if command.primary_command.as_deref() != Some("commit") || command.exit_code != 0 {
         return None;
@@ -2856,12 +2823,30 @@ fn checkpoint_bound<'a>(
     }
     match &file.base_commit {
         BaseCommit::Sha(sha) if matches!(sha.len(), 40 | 64) => {
-            let worktree = command.worktree.as_deref()?;
-            Some(CheckpointBound {
-                sha: sha.as_str().into(),
-                alias: (worktree != file.repo_work_dir)
-                    .then(|| (command, file.repo_work_dir.clone())),
-            })
+            // Compare the recorded HEAD identities, not live paths: a symlink
+            // can switch to another linked checkout while this batch waits.
+            if command.worktree.is_none() || command.reflog_start_offsets.is_empty() {
+                return None;
+            }
+            let inferred;
+            let dir = match head.dir.as_deref() {
+                Some(dir) => dir,
+                None => {
+                    if file.repo_work_dir.as_os_str().len() > MAX_HEAD_DIR_BYTES {
+                        return None;
+                    }
+                    inferred = file.repo_work_dir.join(".git");
+                    &inferred
+                }
+            };
+            if dir.as_os_str().len() > MAX_HEAD_DIR_BYTES || !dir.is_absolute() {
+                return None;
+            }
+            let id = dir.to_str()?;
+            command
+                .reflog_start_offsets
+                .contains_key(&format!("worktree:{id}:HEAD"))
+                .then(|| sha.as_str().into())
         }
         _ => None,
     }
@@ -6127,15 +6112,15 @@ impl ActorDaemonCoordinator {
             else {
                 return None;
             };
-            checkpoint_bound(
+            following_checkpoint_base(
                 command,
                 request.files.first()?,
-                request.head_after_ns?.get(),
+                request.head_observation.as_ref()?,
                 *received_at_ns,
             )
         };
         if let Some(next) = next {
-            return bound(next)?.resolve();
+            return bound(next);
         }
         // The next checkpoint can have arrived while this batch was running.
         // Inspect only the admitted queue front, without popping or waiting.
@@ -6168,9 +6153,7 @@ impl ActorDaemonCoordinator {
                 return None;
             }
         }
-        let candidate = bound(&slot.entry)?;
-        drop(map);
-        candidate.resolve()
+        bound(&slot.entry)
     }
 
     async fn drain_ready_family_sequencer_entries_locked(
@@ -12107,6 +12090,13 @@ mod tests {
         );
     }
 
+    fn observation(ns: u64) -> crate::commands::checkpoint_agent::orchestrator::HeadObservation {
+        crate::commands::checkpoint_agent::orchestrator::HeadObservation {
+            ns: ns.try_into().unwrap(),
+            dir: None,
+        }
+    }
+
     #[tokio::test]
     async fn checkpoint_bound_looks_across_a_batch_only_when_front_is_clear() {
         use crate::commands::checkpoint_agent::orchestrator::{BaseCommit, CheckpointFile};
@@ -12116,12 +12106,19 @@ mod tests {
         let file = CheckpointFile {
             path: "file".into(),
             content: None,
-            repo_work_dir: "/repo".into(),
+            repo_work_dir: std::env::temp_dir().join("repo"),
             base_commit: BaseCommit::Sha("a".repeat(40)),
         };
+        cmd.reflog_start_offsets.insert(
+            format!(
+                "worktree:{}:HEAD",
+                file.repo_work_dir.join(".git").display()
+            ),
+            1,
+        );
         let entry = FamilySequencerEntry::Checkpoint {
             request: Box::new(CheckpointRequest {
-                head_after_ns: std::num::NonZeroU64::new(3),
+                head_observation: Some(observation(3)),
                 trace_id: "test".into(),
                 checkpoint_kind: crate::authorship::working_log::CheckpointKind::Human,
                 agent_id: None,
@@ -12203,6 +12200,68 @@ mod tests {
         assert!(peek().is_none());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_bound_tracks_the_checkout_at_head_read_not_a_movable_alias() {
+        use crate::commands::checkpoint_agent::orchestrator::execute_preset_checkpoint;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let main = temp.path().join("main");
+        let linked = temp.path().join("linked");
+        let alias = temp.path().join("alias");
+        run_git_for_test(temp.path(), &["init", "main"]);
+        run_git_for_test(
+            &main,
+            &[
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "same",
+            ],
+        );
+        run_git_for_test(&main, &["worktree", "add", "--detach", "../linked", "HEAD"]);
+        symlink(&linked, &alias).unwrap();
+
+        let input = serde_json::json!({"cwd": alias, "file_paths": [alias.join("f")]});
+        let request = execute_preset_checkpoint("mock_ai", &input.to_string())
+            .unwrap()
+            .remove(0);
+        assert_eq!(request.files[0].repo_work_dir, alias);
+        let mut old = serde_json::to_value(&request).unwrap();
+        old.as_object_mut().unwrap().remove("head");
+        old["head_ns"] = serde_json::json!(42);
+        assert!(
+            serde_json::from_value::<CheckpointRequest>(old)
+                .unwrap()
+                .head_observation
+                .is_none()
+        );
+        let check = |tree: &Path| {
+            let mut cmd = test_rebase_command(&[], vec![]);
+            cmd.primary_command = Some("commit".into());
+            cmd.worktree = Some(tree.into());
+            cmd.reflog_start_offsets =
+                crate::daemon::ref_cursor::capture_reflog_start_offsets_for_worktree(tree);
+            following_checkpoint_base(
+                &cmd,
+                &request.files[0],
+                request.head_observation.as_ref().unwrap(),
+                u64::MAX,
+            )
+        };
+        assert!(check(&linked).is_some());
+        assert!(check(&main).is_none());
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&main, &alias).unwrap();
+        assert!(check(&main).is_none());
+        assert!(check(&linked).is_some());
+    }
+
     #[test]
     fn checkpoint_bound_requires_same_worktree_after_command_exit() {
         use crate::commands::checkpoint_agent::orchestrator::{BaseCommit, CheckpointFile};
@@ -12211,45 +12270,35 @@ mod tests {
         let mut file = CheckpointFile {
             path: "file".into(),
             content: None,
-            repo_work_dir: "/repo".into(),
+            repo_work_dir: std::env::temp_dir().join("repo"),
             base_commit: BaseCommit::Sha("a".repeat(40)),
         };
-        assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_some());
-        for start in [0, 1, 2, 5] {
-            assert!(following_checkpoint_base(&cmd, &file, start, 4).is_none());
+        cmd.reflog_start_offsets.insert(
+            format!(
+                "worktree:{}:HEAD",
+                file.repo_work_dir.join(".git").display()
+            ),
+            1,
+        );
+        assert!(following_checkpoint_base(&cmd, &file, &observation(3), 4).is_some());
+        for start in [1, 2, 5] {
+            assert!(following_checkpoint_base(&cmd, &file, &observation(start), 4).is_none());
         }
         cmd.started_at_ns = 4;
-        assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
+        assert!(following_checkpoint_base(&cmd, &file, &observation(3), 4).is_none());
         cmd.started_at_ns = 1;
         file.repo_work_dir = "/linked-tree".into();
-        assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
-        let temp = tempfile::tempdir().unwrap();
-        let tree = temp.path().join("tree");
-        std::fs::create_dir(&tree).unwrap();
-        cmd.worktree = Some(tree.clone());
-        file.repo_work_dir = temp.path().join("other");
-        std::fs::create_dir(&file.repo_work_dir).unwrap();
-        assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
-        #[cfg(unix)]
-        {
-            file.repo_work_dir = temp.path().join("alias");
-            std::os::unix::fs::symlink(&tree, &file.repo_work_dir).unwrap();
-            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_some());
-            cmd.invoked_args.push("--amend".into());
-            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
-            cmd.invoked_args.pop();
-            std::fs::remove_dir(&tree).unwrap();
-            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_none());
-        }
+        assert!(following_checkpoint_base(&cmd, &file, &observation(3), 4).is_none());
         #[cfg(windows)]
         {
-            file.repo_work_dir = tree.canonicalize().unwrap();
-            assert!(following_checkpoint_base(&cmd, &file, 3, 4).is_some());
-            file.repo_work_dir = temp.path().join("TREE");
-            assert_eq!(
-                following_checkpoint_base(&cmd, &file, 3, 4).is_some(),
-                file.repo_work_dir.exists()
-            );
+            // Git's C:/ path and a case variant can share the physical
+            // verbatim directory key, without case-folding any directory.
+            let mut head = observation(3);
+            head.dir = Some(PathBuf::from(r"\\?\C:\Repo\.git").into_boxed_path());
+            file.repo_work_dir = "c:/repo".into();
+            cmd.reflog_start_offsets
+                .insert(r"worktree:\\?\C:\Repo\.git:HEAD".into(), 1);
+            assert!(following_checkpoint_base(&cmd, &file, &head, 4).is_some());
         }
     }
 

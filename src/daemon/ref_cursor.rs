@@ -4987,7 +4987,11 @@ mod tests {
             repo_work_dir: worktree,
             base_commit: BaseCommit::Sha(C.into()),
         };
-        let following = crate::daemon::following_checkpoint_base(&cmd, &file, 5, 30);
+        let head = crate::commands::checkpoint_agent::orchestrator::HeadObservation {
+            ns: 5u64.try_into().unwrap(),
+            dir: Some(git_dir.canonicalize().unwrap().into_boxed_path()),
+        };
+        let following = crate::daemon::following_checkpoint_base(&cmd, &file, &head, 30);
         let mut cursor = RefCursor::new(family);
         cursor
             .initialize_reflog_cursor(&head_key(&git_dir), start)

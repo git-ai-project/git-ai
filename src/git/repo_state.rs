@@ -34,6 +34,10 @@ pub fn worktree_root_for_path(path: &Path) -> Option<PathBuf> {
 
 pub fn git_dir_for_worktree(worktree: &Path) -> Option<PathBuf> {
     let worktree_root = worktree_root_for_path(worktree)?;
+    git_dir_at_root(&worktree_root)
+}
+
+pub(crate) fn git_dir_at_root(worktree_root: &Path) -> Option<PathBuf> {
     let dot_git = worktree_root.join(".git");
     if dot_git.is_dir() {
         return Some(dot_git);
@@ -146,10 +150,13 @@ fn main_worktree_for_common_dir(common_dir: &Path) -> Option<PathBuf> {
 }
 
 pub fn read_head_state_for_worktree(worktree: &Path) -> Option<HeadState> {
+    read_head_state_for_git_dir(&git_dir_for_worktree(worktree)?)
+}
+
+pub(crate) fn read_head_state_for_git_dir(git_dir: &Path) -> Option<HeadState> {
     use crate::git::fast_reader::{FastRefReader, HeadKind};
-    let git_dir = git_dir_for_worktree(worktree)?;
-    let common_dir = common_dir_for_git_dir(&git_dir)?;
-    let reader = FastRefReader::new(&git_dir, &common_dir);
+    let common_dir = common_dir_for_git_dir(git_dir)?;
+    let reader = FastRefReader::new(git_dir, &common_dir);
     match reader.try_read_head()? {
         HeadKind::Symbolic(refname) => {
             let branch = refname.strip_prefix("refs/heads/").map(|s| s.to_string());
