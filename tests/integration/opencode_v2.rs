@@ -18,10 +18,17 @@ enum StorageLocation {
     Home,
 }
 
+// The running daemon expires old metrics. Use one timestamp per fixture
+// inside retention, but distinct from the file's modification time.
+fn fixture_time_ms() -> i64 {
+    (Utc::now().timestamp() - 86400) * 1000
+}
+
 fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
     use git_ai::authorship::authorship_log_serialization::generate_session_id;
     use git_ai::streams::watermark::WatermarkType;
 
+    let start_ms = fixture_time_ms();
     let storage = tempfile::tempdir().unwrap();
     let source_path = storage.path().join("opencode.db");
     let source = git_ai::sqlite::open_with_memory_limits(&source_path).unwrap();
@@ -41,7 +48,7 @@ fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
     let append_message = |index: i64| {
         source.execute(
             "INSERT INTO session_message VALUES (?1, 'ses_late_legacy', 'assistant', ?2, ?3, ?3, ?4)",
-            rusqlite::params![format!("msg_{index}"), index + 1, 1_700_000_000_000_i64 + index,
+            rusqlite::params![format!("msg_{index}"), index + 1, start_ms + index,
                 json!({"model": {"providerID": "openai", "id": "gpt-5"}, "content": []}).to_string()],
         ).unwrap();
     };
@@ -81,12 +88,12 @@ fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
             stream_path: canonical_source.clone(),
             stream_format: "OpenCodeSqlite".into(),
             watermark_type: "Timestamp".into(),
-            watermark_value: DateTime::<Utc>::from_timestamp_millis(1_700_000_000_000)
+            watermark_value: DateTime::<Utc>::from_timestamp_millis(start_ms)
                 .unwrap()
                 .to_rfc3339(),
             external_session_id: "ses_late_legacy".into(),
             external_parent_session_id: None,
-            first_seen_at: 1_700_000_000,
+            first_seen_at: start_ms / 1000,
             last_processed_at: 0,
             last_known_size: 0,
             last_modified: None,
@@ -137,11 +144,8 @@ fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
     // OpenCode attaches its transcript source only to post-tool checkpoints.
     // A completed no-op edit triggers the first read without adding a message.
     checkpoint(&repo, "PostToolUse");
-    wait_for_cursor(if initially_empty {
-        "1700000000000|"
-    } else {
-        "1700000000000|msg_0"
-    });
+    let first = if initially_empty { "" } else { "msg_0" };
+    wait_for_cursor(&format!("{start_ms}|{first}"));
     checkpoint(&repo, "PreToolUse");
     append_message(1);
     fs::write(&path, "// baseline\n// first edit\n").unwrap();
@@ -153,7 +157,7 @@ fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
             "// baseline".unattributed_human(),
             "// first edit".ai()
         ]);
-    wait_for_cursor("1700000000001|msg_1");
+    wait_for_cursor(&format!("{}|msg_1", start_ms + 1));
 
     repo.sync_daemon();
     repo.git_ai(&["await", "--timeout", "60"]).unwrap();
@@ -170,7 +174,7 @@ fn assert_late_legacy_watermark_recovers(initially_empty: bool) {
             "// first edit".ai(),
             "// after restart".ai()
         ]);
-    wait_for_cursor("1700000000002|msg_2");
+    wait_for_cursor(&format!("{}|msg_2", start_ms + 2));
 
     let expected: BTreeSet<_> = (usize::from(initially_empty)..=2)
         .map(|index| format!("msg_{index}"))
@@ -231,6 +235,7 @@ fn assert_opencode_v2_transcript_and_checkpoint(
     large_payloads: bool,
     storage_location: StorageLocation,
 ) {
+    let start_ms = fixture_time_ms();
     let storage = tempfile::tempdir().unwrap();
     let opencode_root = match storage_location {
         StorageLocation::Home => storage.path().join(".local/share/opencode"),
@@ -270,12 +275,12 @@ fn assert_opencode_v2_transcript_and_checkpoint(
     let mut message = json!({
         "agent": "build",
         "model": {"providerID": "openai", "id": "gpt-5"},
-        "time": {"created": 1_700_000_000_000_i64},
+        "time": {"created": start_ms},
         "content": [{
             "type": "tool", "id": "call_v2", "name": "edit",
             "state": {"status": "completed", "input": {"path": "example.ts"},
                 "content": [{"type": "text", "text": "Updated example.ts"}]},
-            "time": {"created": 1_700_000_000_000_i64}
+            "time": {"created": start_ms}
         }]
     });
     let mut tool_part = message["content"][0].clone();
@@ -291,13 +296,13 @@ fn assert_opencode_v2_transcript_and_checkpoint(
         ).unwrap();
         conn.execute(
             "INSERT INTO session_part VALUES ('msg_v2', 'ses_v2', 0, 'tool', 'call_v2', ?1, ?1, ?2)",
-            rusqlite::params![1_700_000_000_000_i64, tool_part.to_string()],
+            rusqlite::params![start_ms, tool_part.to_string()],
         ).unwrap();
         message["content"] = json!([]);
     }
     conn.execute(
         "INSERT INTO session_message VALUES ('msg_v2', 'ses_v2', 'assistant', 1, ?1, ?1, ?2)",
-        rusqlite::params![1_700_000_000_000_i64, message.to_string()],
+        rusqlite::params![start_ms, message.to_string()],
     )
     .unwrap();
     drop(conn);
@@ -349,7 +354,7 @@ fn assert_opencode_v2_transcript_and_checkpoint(
     if separate_parts {
         // OpenCode's projector advances the parent message timestamp in the
         // same transaction as its part update when a running tool completes.
-        let completed_at = 1_700_000_000_100_i64;
+        let completed_at = start_ms + 100;
         let mut completed_tool_part = completed_tool_part;
         completed_tool_part["time"]["completed"] = json!(completed_at);
         let mut conn = git_ai::sqlite::open_with_memory_limits(&db_path).unwrap();
@@ -434,14 +439,14 @@ fn assert_opencode_v2_transcript_and_checkpoint(
             }
             tx.execute(
                 "INSERT INTO session_message VALUES (?1, 'ses_v2', 'assistant', ?2, ?3, ?3, ?4)",
-                rusqlite::params![id, index + 1, 1_700_000_000_000_i64, data.to_string()],
+                rusqlite::params![id, index + 1, start_ms, data.to_string()],
             )
             .unwrap();
             if large_payloads && separate_parts {
                 for ordinal in 0..payload_bytes / (64 * 1024) {
                     tx.execute(
                         "INSERT INTO session_part VALUES (?1, 'ses_v2', ?2, 'text', NULL, ?3, ?3, ?4)",
-                        rusqlite::params![id, ordinal, 1_700_000_000_000_i64,
+                        rusqlite::params![id, ordinal, start_ms,
                             json!({"type": "text", "padding": "x".repeat(64 * 1024)}).to_string()],
                     ).unwrap();
                 }
@@ -561,7 +566,7 @@ fn assert_opencode_v2_transcript_and_checkpoint(
         .unwrap();
         tx.execute(
             "INSERT INTO session_message VALUES ('msg_model_selected', 'ses_v2', 'model-switched', ?1, ?2, ?2, ?3)",
-            rusqlite::params![message_count + 1, 1_700_000_001_000_i64,
+            rusqlite::params![message_count + 1, start_ms + 1000,
                 json!({"model": selected, "previous": {"providerID": "openai", "id": "gpt-5"}}).to_string()],
         )
         .unwrap();
@@ -625,7 +630,8 @@ fn assert_opencode_v2_transcript_and_checkpoint(
                 })
                 .unwrap();
             assert_eq!(
-                record.event.timestamp, 1_700_000_000,
+                i64::from(record.event.timestamp),
+                start_ms / 1000,
                 "Session events use the message creation time, not the database file time"
             );
             assert_eq!(

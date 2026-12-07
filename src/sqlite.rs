@@ -32,6 +32,24 @@ pub fn open_with_flags_and_memory_limits(
     Ok(conn)
 }
 
+/// Read status or take exclusive access for offline maintenance. Never
+/// create a missing database or wait on an active reader/writer. Set the
+/// locking mode before the first page access (including cache_size).
+pub(crate) fn open_for_maintenance(path: &Path, exclusive: bool) -> rusqlite::Result<Connection> {
+    let flags = if exclusive {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(Duration::ZERO)?;
+    if exclusive {
+        conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=FILE;")?;
+    }
+    apply_memory_limits(&conn)?;
+    Ok(conn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

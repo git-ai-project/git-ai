@@ -3,7 +3,8 @@
 use crate::daemon::{DaemonConfig, DaemonLock};
 use crate::error::GitAiError;
 use crate::metrics::db::{MetricsDatabase, Pending, Retention, SCHEMA_VERSION, prune_metrics_now};
-use rusqlite::{Connection, OpenFlags};
+use crate::sqlite::open_for_maintenance;
+use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
@@ -86,8 +87,7 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
         return Ok(());
     }
     if !compact {
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        conn.busy_timeout(Duration::ZERO)?;
+        let conn = open_for_maintenance(&path, false)?;
         report(&path, &conn)?;
         println!("For retention settings and offline reclaim, see git-ai metrics-db --help.");
         return Ok(());
@@ -104,12 +104,8 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
         "Cannot acquire background service lock. Run git-ai bg shutdown when idle, wait for it to exit, retry compact, then git-ai bg start.".into()
     ))?;
     eprintln!("Tracking is offline. Start it again with git-ai bg start after maintenance.");
-    let mut conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    conn.busy_timeout(Duration::ZERO)?;
     // Exclusive mode retains the lock across pruning transactions and VACUUM.
-    // Refuse a competing connection before pruning anything.
-    conn.execute_batch("PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=FILE;")?;
-    crate::sqlite::apply_memory_limits(&conn)?;
+    let mut conn = open_for_maintenance(&path, true)?;
     let version: String = conn.query_row(
         "SELECT value FROM schema_metadata WHERE key='version'",
         [],
