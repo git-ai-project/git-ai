@@ -493,7 +493,7 @@ fn with_disabled_hooks(mut args: Vec<String>) -> Vec<String> {
     args
 }
 
-fn build_authorship_fetch_args(
+pub(crate) fn build_authorship_fetch_args(
     global_args: Vec<String>,
     remote_name: &str,
     fetch_refspec: &str,
@@ -505,6 +505,9 @@ fn build_authorship_fetch_args(
     args.push("--no-write-fetch-head".to_string());
     args.push("--no-write-commit-graph".to_string());
     args.push("--no-auto-maintenance".to_string());
+    // Only update the explicit tracking ref. A configured mirror of refs/notes/*
+    // could overwrite refs/notes/ai before we merge or filter incoming notes.
+    args.push("--refmap=".to_string());
     args.push(remote_name.to_string());
     args.push(fetch_refspec.to_string());
     args

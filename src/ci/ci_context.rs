@@ -8,14 +8,9 @@ use crate::git::refs::{
 use crate::git::repository::{
     CommitRange, Repository, exec_git, exec_git_allow_nonzero, exec_git_stdin,
 };
-use crate::git::sync_authorship::fetch_authorship_notes;
+use crate::git::sync_authorship::{build_authorship_fetch_args, fetch_authorship_notes};
 use std::fs;
 use std::path::PathBuf;
-
-#[cfg(windows)]
-const NULL_HOOKS: &str = "NUL";
-#[cfg(not(windows))]
-const NULL_HOOKS: &str = "/dev/null";
 
 #[derive(Debug)]
 pub enum CiEvent {
@@ -600,18 +595,8 @@ impl CiContext {
 
         // Fetch notes from the fork URL into a tracking ref
         let fetch_refspec = format!("+refs/notes/ai:{}", tracking_ref);
-        let mut fetch_args = repo.global_args_for_exec();
-        fetch_args.push("-c".to_string());
-        fetch_args.push(format!("core.hooksPath={}", NULL_HOOKS));
-        fetch_args.push("fetch".to_string());
-        fetch_args.push("--no-tags".to_string());
-        fetch_args.push("--recurse-submodules=no".to_string());
-        fetch_args.push("--no-write-fetch-head".to_string());
-        fetch_args.push("--no-write-commit-graph".to_string());
-        fetch_args.push("--no-auto-maintenance".to_string());
-        fetch_args.push(fork_url.to_string());
-        fetch_args.push(fetch_refspec);
-
+        let fetch_args =
+            build_authorship_fetch_args(repo.global_args_for_exec(), fork_url, &fetch_refspec);
         exec_git(&fetch_args)?;
 
         Ok(true)
