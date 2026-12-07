@@ -28,6 +28,7 @@ pub struct UntracedClaimOutcome {
 pub enum FamilyMsg {
     Apply(
         Box<NormalizedCommand>,
+        Option<Box<str>>,
         oneshot::Sender<Result<AppliedCommand, GitAiError>>,
     ),
     ClaimUntracedCommits(
@@ -49,9 +50,17 @@ pub struct FamilyActorHandle {
 
 impl FamilyActorHandle {
     pub async fn apply(&self, cmd: NormalizedCommand) -> Result<AppliedCommand, GitAiError> {
+        self.apply_before_checkpoint(cmd, None).await
+    }
+
+    pub(super) async fn apply_before_checkpoint(
+        &self,
+        cmd: NormalizedCommand,
+        following_base: Option<Box<str>>,
+    ) -> Result<AppliedCommand, GitAiError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(FamilyMsg::Apply(Box::new(cmd), tx))
+            .send(FamilyMsg::Apply(Box::new(cmd), following_base, tx))
             .await
             .map_err(|_| GitAiError::Generic("family actor apply send failed".to_string()))?;
         rx.await
@@ -146,10 +155,11 @@ pub fn spawn_family_actor(family_key: FamilyKey) -> FamilyActorHandle {
 
         while let Some(msg) = rx.recv().await {
             match msg {
-                FamilyMsg::Apply(cmd, respond_to) => {
+                FamilyMsg::Apply(cmd, following_base, respond_to) => {
                     let mut cmd = *cmd;
-                    let result = ref_cursor.enrich_command(&mut cmd, &state).and_then(
-                        |command_start_refs| {
+                    let result = ref_cursor
+                        .enrich_before_checkpoint(&mut cmd, &state, following_base)
+                        .and_then(|command_start_refs| {
                             reducer::reduce_family_command_with_ref_snapshot(
                                 &mut state,
                                 cmd,
@@ -157,8 +167,7 @@ pub fn spawn_family_actor(family_key: FamilyKey) -> FamilyActorHandle {
                                 &command_start_refs,
                             )
                             .map(|(applied, _)| applied)
-                        },
-                    );
+                        });
                     let _ = respond_to.send(result);
                 }
                 FamilyMsg::ClaimUntracedCommits(request, respond_to) => {

@@ -17,6 +17,7 @@ fn build_scoped_human_checkpoint_request(
     static TEST_HUMAN_SCOPE_COUNTER: AtomicU64 = AtomicU64::new(0);
     let session = TEST_HUMAN_SCOPE_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
     CheckpointRequest {
+        head_observation: None,
         trace_id: format!("test-human-scope-{}", session),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: Some(AgentId {
@@ -134,6 +135,7 @@ fn test_apply_default_checkpoint_scope_preserves_existing_explicit_scope() {
     scope_paths.sort();
 
     let original = CheckpointRequest {
+        head_observation: None,
         trace_id: "test-session".to_string(),
         checkpoint_kind: CheckpointKind::Human,
         agent_id: Some(AgentId {

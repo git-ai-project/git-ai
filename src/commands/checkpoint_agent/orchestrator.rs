@@ -8,7 +8,9 @@ use crate::commands::checkpoint_agent::presets::{
 use crate::config;
 use crate::daemon::checkpoint::PreparedPathRole;
 use crate::error::GitAiError;
-use crate::git::repo_state::{read_head_state_for_worktree, worktree_root_for_path};
+use crate::git::repo_state::{
+    git_dir_at_root, read_head_state_for_git_dir, worktree_root_for_path,
+};
 use crate::git::repository::discover_repository_in_path_no_git_exec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -30,8 +32,21 @@ pub struct CheckpointFile {
     pub base_commit: BaseCommit,
 }
 
+pub(crate) const MAX_HEAD_DIR_BYTES: usize = 4096;
+
+/// Physical per-worktree git directory used in the HEAD read. Only clients
+/// that resolved it before reading may omit a redundant work_dir/.git path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadObservation {
+    pub ns: std::num::NonZeroU64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<Box<Path>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRequest {
+    #[serde(default, rename = "head", skip_serializing_if = "Option::is_none")]
+    pub head_observation: Option<HeadObservation>,
     pub trace_id: String,
     pub checkpoint_kind: CheckpointKind,
     pub agent_id: Option<AgentId>,
@@ -54,6 +69,13 @@ struct CheckpointDebugLogEntry<'a> {
 struct RepoContext {
     repo_work_dir: PathBuf,
     base_commit: BaseCommit,
+    head_observation: Option<HeadObservation>,
+    files: Vec<CheckpointFile>,
+}
+
+struct CheckpointFiles {
+    files: Vec<CheckpointFile>,
+    repos: HashMap<PathBuf, RepoContext>,
 }
 
 const MAX_CHECKPOINT_FILES: usize = 1000;
@@ -82,7 +104,7 @@ fn apply_dirty_file_overrides(
     apply_checkpoint_content_budget(files);
 }
 
-fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<Vec<CheckpointFile>, GitAiError> {
+fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<CheckpointFiles, GitAiError> {
     let perf = std::env::var("GIT_AI_DEBUG_PERFORMANCE").is_ok_and(|v| !v.is_empty() && v != "0");
 
     if file_paths.len() > MAX_CHECKPOINT_FILES {
@@ -99,6 +121,9 @@ fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<Vec<CheckpointFile>,
     let mut content_budget = CheckpointContentBudget::from_config(config::Config::get());
     let max_size = content_budget.max_file_size_bytes();
 
+    let head_after_ns = u64::try_from(crate::daemon::bash_history_db::unix_time_ns())
+        .ok()
+        .and_then(std::num::NonZeroU64::new);
     for path in capped_paths {
         if !path.is_absolute() {
             return Err(GitAiError::PresetError(format!(
@@ -117,7 +142,27 @@ fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<Vec<CheckpointFile>,
             })?;
             if !repo_cache.contains_key(&repo_work_dir) {
                 let t_head = std::time::Instant::now();
-                let base_commit = match read_head_state_for_worktree(&repo_work_dir) {
+                let dir = git_dir_at_root(&repo_work_dir);
+                let physical = dir.as_ref().and_then(|dir| dir.canonicalize().ok());
+                let state = physical
+                    .as_deref()
+                    .or(dir.as_deref())
+                    .and_then(read_head_state_for_git_dir);
+                let head_observation = physical.and_then(|path| {
+                    let ns = head_after_ns?;
+                    if path.as_os_str().len() > MAX_HEAD_DIR_BYTES
+                        || path.to_str().is_none()
+                        || state.as_ref()?.head.is_none()
+                    {
+                        return None;
+                    }
+                    let implied = path.as_os_str() == repo_work_dir.join(".git").as_os_str();
+                    Some(HeadObservation {
+                        ns,
+                        dir: (!implied).then(|| path.into_boxed_path()),
+                    })
+                });
+                let base_commit = match state {
                     Some(state) => match state.head {
                         Some(sha) => BaseCommit::Sha(sha),
                         None => BaseCommit::Initial,
@@ -141,6 +186,8 @@ fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<Vec<CheckpointFile>,
                     RepoContext {
                         repo_work_dir: repo_work_dir.clone(),
                         base_commit,
+                        head_observation,
+                        files: Vec::new(),
                     },
                 );
             }
@@ -180,7 +227,10 @@ fn build_checkpoint_files(file_paths: &[PathBuf]) -> Result<Vec<CheckpointFile>,
         });
     }
 
-    Ok(files)
+    Ok(CheckpointFiles {
+        files,
+        repos: repo_cache,
+    })
 }
 
 pub fn execute_preset_checkpoint(
@@ -223,7 +273,15 @@ pub fn execute_preset_checkpoint(
         .get_feature_flags()
         .checkpoint_debug_log
     {
+        // The physical git directory and observation time are wire-only.
+        let heads: Vec<_> = requests
+            .iter_mut()
+            .map(|r| r.head_observation.take())
+            .collect();
         write_checkpoint_debug_log(preset_name, hook_input, &trace_id, events_len, &requests);
+        for (request, head) in requests.iter_mut().zip(heads) {
+            request.head_observation = head;
+        }
     }
 
     Ok(requests)
@@ -313,7 +371,7 @@ fn execute_event(
 }
 
 fn split_files_into_requests(
-    all_files: Vec<CheckpointFile>,
+    mut batch: CheckpointFiles,
     trace_id: String,
     checkpoint_kind: CheckpointKind,
     agent_id: Option<AgentId>,
@@ -321,22 +379,25 @@ fn split_files_into_requests(
     stream_source: Option<StreamSource>,
     metadata: HashMap<String, String>,
 ) -> Vec<CheckpointRequest> {
-    let all_files: Vec<CheckpointFile> = all_files
-        .into_iter()
-        .filter(|f| f.content.is_some())
-        .collect();
-    let mut by_repo: HashMap<PathBuf, Vec<CheckpointFile>> = HashMap::new();
-    for f in all_files {
-        by_repo.entry(f.repo_work_dir.clone()).or_default().push(f);
+    for file in batch.files.into_iter().filter(|f| f.content.is_some()) {
+        batch
+            .repos
+            .get_mut(&file.repo_work_dir)
+            .expect("file from this batch")
+            .files
+            .push(file);
     }
 
-    by_repo
+    batch
+        .repos
         .into_values()
-        .map(|files| CheckpointRequest {
+        .filter(|repo| !repo.files.is_empty())
+        .map(|repo| CheckpointRequest {
+            head_observation: repo.head_observation,
             trace_id: trace_id.clone(),
             checkpoint_kind,
             agent_id: agent_id.clone(),
-            files,
+            files: repo.files,
             path_role,
             stream_source: stream_source.clone(),
             metadata: metadata.clone(),
@@ -347,7 +408,7 @@ fn split_files_into_requests(
 fn execute_pre_file_edit(e: PreFileEdit) -> Result<Vec<CheckpointRequest>, GitAiError> {
     let mut files = build_checkpoint_files(&e.file_paths)?;
     if let Some(ref dirty) = e.dirty_files {
-        apply_dirty_file_overrides(&mut files, dirty);
+        apply_dirty_file_overrides(&mut files.files, dirty);
     }
     let mut metadata = e.context.metadata;
     if let Some(tuid) = e.tool_use_id {
@@ -370,7 +431,7 @@ fn execute_post_file_edit(
 ) -> Result<Vec<CheckpointRequest>, GitAiError> {
     let mut files = build_checkpoint_files(&e.file_paths)?;
     if let Some(ref dirty) = e.dirty_files {
-        apply_dirty_file_overrides(&mut files, dirty);
+        apply_dirty_file_overrides(&mut files.files, dirty);
     }
     let checkpoint_kind = match preset_name {
         "ai_tab" => CheckpointKind::AiTab,
@@ -397,7 +458,7 @@ fn execute_post_file_edit(
 fn execute_known_human_edit(e: KnownHumanEdit) -> Result<Vec<CheckpointRequest>, GitAiError> {
     let mut files = build_checkpoint_files(&e.file_paths)?;
     if let Some(ref dirty) = e.dirty_files {
-        apply_dirty_file_overrides(&mut files, dirty);
+        apply_dirty_file_overrides(&mut files.files, dirty);
     }
     Ok(split_files_into_requests(
         files,
