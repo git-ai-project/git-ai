@@ -150,16 +150,34 @@ impl CiContext {
                 // Skip simple merge commits (2+ parents) and fast-forward merges (merge commit == head).
                 let merge_commit = self.repo.find_commit(merge_commit_sha.clone())?;
                 let mut parents = merge_commit.parents().peekable();
-                let first_parent = parents.peek().map(|p| p.id());
-                let parent_count = parents.count();
+                let mut first_parent = parents.peek().map(|p| p.id());
+                let mut parent_count = parents.count();
+                if parent_count == 0 || fork_clone_url.is_some() {
+                    let shallow = self.repo.common_dir().join("shallow");
+                    if shallow.try_exists()? {
+                        // No other boundary may hide upstream history from
+                        // the allowlist used for untrusted fork notes.
+                        if fork_clone_url.is_some()
+                            && (fs::metadata(&shallow)?.len() > merge_commit_sha.len() as u64 + 2
+                                || fs::read_to_string(&shallow)?.trim() != merge_commit_sha)
+                        {
+                            return Err(GitAiError::Generic("Cannot verify fork ancestry in a shallow checkout; fetch full history".into()));
+                        }
+                        if parent_count == 0 {
+                            (first_parent, parent_count) =
+                                shallow_landing_parents(&self.repo, merge_commit_sha)?;
+                        }
+                    }
+                }
                 if parent_count > 1 {
                     // For fork PRs with merge commits, the merged commits keep
                     // their fork SHAs. Import only notes for those PR commits,
                     // then push the scoped local authorship ref.
-                    if fork_clone_url.is_some() {
+                    if fork_clone_url.is_some()
+                        && let Some(parent) = &first_parent
+                    {
                         // The reported base may already contain the merge.
-                        let (_, original_commits) =
-                            self.fork_pr_commits(&merge_commit.parent(0)?.id(), head_sha, "")?;
+                        let (_, original_commits) = self.fork_pr_commits(parent, head_sha, "")?;
                         let fork_notes_imported = self.import_fork_notes_for_commits(
                             fork_clone_url,
                             &original_commits,
@@ -460,12 +478,7 @@ impl CiContext {
 
                 // The event can name an outdated base. Exclude the actual base
                 // branch from both ranges before pairing any PR commits.
-                let base_tip = self.repo.revparse_single(base_ref)?.id();
-                let resolved_base_sha = if base_sha.is_empty() || *base_sha == base_tip {
-                    base_tip.clone()
-                } else {
-                    self.repo.revparse_single(base_sha)?.id()
-                };
+                let (base_tip, resolved_base_sha) = sync_bases(&self.repo, base_ref, base_sha)?;
                 let resolved_previous_base_sha = match previous_base_sha {
                     Some(previous_base_sha) if !previous_base_sha.is_empty() => {
                         let previous = self.repo.revparse_single(previous_base_sha)?.id();
@@ -813,6 +826,102 @@ impl CiContext {
         commits.reverse();
         (commits, parent)
     }
+}
+
+// Inspect only objects already present, including on older Git without
+// GIT_NO_LAZY_FETCH. A missing CI boundary is not permission to fetch.
+fn local_git(repo: &Repository, command: &[&str]) -> Result<std::process::Output, GitAiError> {
+    let mut args = repo.global_args_for_exec();
+    args.extend(command.iter().map(|s| s.to_string()));
+    crate::git::repository::exec_git_allow_nonzero_with_env(
+        &args,
+        &[
+            ("GIT_NO_LAZY_FETCH", "1".as_ref()),
+            ("GIT_ALLOW_PROTOCOL", ":".as_ref()),
+        ],
+    )
+}
+
+// A shallow landing can hide locally fetched parents. Inspect only the
+// landing, never change the shallow file or expand subsequent history
+// walks. Missing parents are not grounds to trust a possibly stale base.
+fn shallow_landing_parents(
+    repo: &Repository,
+    tip: &str,
+) -> Result<(Option<String>, usize), GitAiError> {
+    use crate::git::repo_state::is_valid_git_oid;
+    let unavailable = || {
+        GitAiError::Generic("Could not verify landing parents locally; fetch more history".into())
+    };
+    if !is_valid_git_oid(tip) {
+        return Err(unavailable());
+    }
+    let output = local_git(
+        repo,
+        &[
+            "--no-replace-objects",
+            "--shallow-file",
+            "",
+            "rev-list",
+            "--parents",
+            "-1",
+            tip,
+            "--",
+        ],
+    )?;
+    let mut ids = std::str::from_utf8(&output.stdout)?.split_whitespace();
+    if !output.status.success() || ids.next() != Some(tip) || !ids.clone().all(is_valid_git_oid) {
+        return Err(unavailable());
+    }
+    let count = ids.clone().count();
+    Ok((ids.next().map(str::to_owned), count))
+}
+
+// In a checkout of the PR, only the remote-tracking branch may exist.
+// Resolve the actual branch rather than a stale event SHA or a
+// same-named tag. Keep explicitly qualified refs and SHA-only runs.
+fn sync_bases(repo: &Repository, name: &str, sha: &str) -> Result<(String, String), GitAiError> {
+    use crate::git::repo_state::is_valid_git_oid;
+    let hex = (4..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
+    if !(sha.is_empty() || hex) {
+        return Err(GitAiError::Generic("Invalid PR base commit ID".into()));
+    }
+    let oid = |args: &[&str]| -> Option<String> {
+        let result = local_git(repo, args).ok()?;
+        let id = std::str::from_utf8(&result.stdout).ok()?.trim();
+        (result.status.success() && is_valid_git_oid(id)).then(|| id.to_owned())
+    };
+    let branch = |r: &str| oid(&["show-ref", "--hash", "--verify", r]);
+    let commit = |id: &str| {
+        oid(&["rev-parse", "--verify", &format!("{id}^{{commit}}")])
+            .filter(|full| id == "HEAD" || full.starts_with(&id.to_ascii_lowercase()))
+    };
+    let tip = if name == "HEAD" || is_valid_git_oid(name) || (!sha.is_empty() && name == sha) {
+        commit(name)
+    } else if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") {
+        branch(name)
+    } else if name.starts_with("origin/") {
+        branch(&format!("refs/remotes/{name}"))
+    } else {
+        branch(&format!("refs/heads/{name}"))
+            .or_else(|| branch(&format!("refs/remotes/origin/{name}")))
+            .or_else(|| {
+                name.contains('/')
+                    .then(|| branch(&format!("refs/remotes/{name}")))
+                    .flatten()
+            })
+    }
+    .ok_or_else(|| GitAiError::Generic(format!(
+        "Cannot resolve PR base {name} locally. Fetch the branch or, for SHA-only local sync, omit --base-ref and supply a verified --base-sha."
+    )))?;
+    // An unavailable event object is safe to replace only with the very
+    // tip we exclude. sync_commits verifies the linear range starts there.
+    let base = if sha.is_empty() || sha == tip {
+        tip.clone()
+    } else {
+        commit(sha).unwrap_or_else(|| tip.clone())
+    };
+    Ok((tip, base))
 }
 
 // Each PR head must lead straight back to its declared base without

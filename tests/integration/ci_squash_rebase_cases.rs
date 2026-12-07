@@ -110,6 +110,78 @@ fn test_ci_squash_merge_basic() {
 }
 
 #[test]
+fn test_ci_local_shallow_landing_with_available_parents() {
+    for squash in [true, false] {
+        let repo = TestRepo::new();
+        let stale = setup_main(&repo);
+        repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+        let mut file = repo.filename("feature.txt");
+        file.set_contents(crate::lines!["added".ai()]);
+        let head = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+        file.assert_committed_lines(crate::lines!["added".ai()]);
+        repo.git_og(&["checkout", "main"]).unwrap();
+        repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+            .unwrap();
+        if squash {
+            squash_feature_with_raw_git(&repo, "squash");
+        } else {
+            repo.git_og(&["merge", "--no-edit", "feature"]).unwrap();
+        }
+        let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+        if squash {
+            let dir = tempfile::tempdir().unwrap();
+            let dst = dir.path().to_str().unwrap();
+            let url = url::Url::from_directory_path(repo.path()).unwrap();
+            repo.git_og(&["clone", "--depth=1", url.as_str(), dst])
+                .unwrap();
+            repo.git_og(&[
+                "-C",
+                dst,
+                "fetch",
+                "origin",
+                "feature",
+                "refs/notes/ai:refs/notes/ai",
+            ])
+            .unwrap();
+            let missing = repo
+                .git_ai_command_without_pre_sync_for_test(
+                    &merge_args(tip.trim(), &head, &stale),
+                    &[],
+                )
+                .current_dir(dst)
+                .output()
+                .unwrap();
+            assert!(!missing.status.success());
+            assert!(
+                repo.git_og(&["-C", dst, "notes", "--ref=ai", "show", "HEAD"])
+                    .is_err()
+            );
+        }
+        // A depth-one checkout can have fetched the parents separately.
+        let shallow = repo.path().join(".git/shallow");
+        let lock = repo.path().join(".git/shallow.lock");
+        std::fs::write(&shallow, &tip).unwrap();
+        std::fs::write(&lock, "busy").unwrap();
+        assert!(
+            repo.git_og(&["show", "-s", "--format=%P", "HEAD"])
+                .unwrap()
+                .trim()
+                .is_empty()
+        );
+        let output = run_ci_local_merge(&repo, tip.trim(), &head, &stale);
+        assert_eq!(std::fs::read_to_string(&shallow).unwrap(), tip);
+        assert_eq!(std::fs::read_to_string(&lock).unwrap(), "busy");
+        if squash {
+            assert_ci_rewrite_succeeded(&output);
+            assert_eq!(authorship_files(&repo, tip.trim()), ["feature.txt"]);
+        } else {
+            assert!(output.contains("skipped simple merge"), "{output}");
+            assert!(repo.read_authorship_note(tip.trim()).is_none());
+        }
+    }
+}
+
+#[test]
 fn test_ci_squash_merge_multiple_files() {
     let repo = TestRepo::new();
     let base_sha = setup_main(&repo);
@@ -939,7 +1011,7 @@ fn test_ci_github_sync_with_stale_base_never_credits_main() {
         .unwrap();
     let stale = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
     repo.git_og(&["checkout", &a, "--", "first.txt"]).unwrap();
-    repo.git_og(&["commit", "-m", "independent"]).unwrap();
+    repo.git_og(&["commit", "-C", &a]).unwrap();
     let teammate = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
     repo.git_og(&["checkout", "feature"]).unwrap();
     repo.git_og(&["rebase", "main"]).unwrap(); // drops the duplicate edit
@@ -947,6 +1019,33 @@ fn test_ci_github_sync_with_stale_base_never_credits_main() {
 
     repo.git_og(&["tag", "main", stale.trim()]).unwrap(); // not the base branch
     let (output, _) = github_sync(&repo, stale.trim(), &before, after.trim());
+    assert!(
+        repo.read_authorship_note(teammate.trim()).is_none(),
+        "{output}"
+    );
+    first.assert_lines_and_blame(crate::lines!["first".unattributed_human()]);
+    // Local CI may have only a remote-tracking branch and a shadowing
+    // tag. Neither the tag nor the supplied stale SHA is today's base.
+    repo.git_og(&["update-ref", "refs/remotes/origin/main", teammate.trim()])
+        .unwrap();
+    repo.git_og(&["branch", "-D", "main"]).unwrap();
+    let output = repo
+        .git_ai(&[
+            "ci",
+            "local",
+            "sync",
+            "--base-ref",
+            "main",
+            "--base-sha",
+            stale.trim(),
+            "--previous-head-sha",
+            &before,
+            "--head-sha",
+            after.trim(),
+            "--skip-fetch",
+            "--skip-push",
+        ])
+        .unwrap();
     assert!(
         repo.read_authorship_note(teammate.trim()).is_none(),
         "{output}"
@@ -1094,8 +1193,39 @@ fn test_ci_github_closed_stale_fork_cannot_claim_shared_main_history() {
     )
     .unwrap();
 
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let parent = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
     let merged = squash_feature_with_raw_git(&repo, "squash fork");
     repo.git_og(&["branch", "-D", "feature"]).unwrap();
+    // A shallow boundary at the parent hides its shared ancestor from
+    // parent..head, which would make the unrelated fork note look eligible.
+    repo.git_og(&["fetch", path, "refs/notes/ai:refs/notes/ai-remote/fork"])
+        .unwrap();
+    let shallow = repo.path().join(".git/shallow");
+    std::fs::write(&shallow, &parent).unwrap();
+    let mut args = merge_args(&merged, before.trim(), &stale).to_vec();
+    args.extend(["--fork-clone-url", path]);
+    let result = repo
+        .git_ai_command_without_pre_sync_for_test(&args, &[])
+        .output()
+        .unwrap();
+    assert!(repo.read_authorship_note(upstream.trim()).is_none());
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fork ancestry"));
+
+    // With only the landing marked shallow the parent..head allowlist
+    // is complete. Check local CI, then reset for the GitHub event.
+    let saved = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+    std::fs::write(&shallow, format!("{merged}\n")).unwrap();
+    assert_ci_rewrite_succeeded(&repo.git_ai(&args).unwrap());
+    assert!(repo.read_authorship_note(upstream.trim()).is_none());
+    assert_eq!(authorship_files(&repo, &merged), ["feature.txt"]);
+    repo.git_og(&["update-ref", "refs/notes/ai", saved.trim()])
+        .unwrap();
+    std::fs::remove_file(shallow).unwrap();
+
     let (output, _) = github_event_from(
         &repo,
         &stale,
@@ -1595,15 +1725,80 @@ fn test_ci_github_sync_does_not_transfer_whitespace_folded_edits() {
 
 #[test]
 fn test_ci_sync_of_identical_edits_does_not_fetch_missing_blobs() {
-    check_partial_clone_sync(false);
+    check_partial_clone_sync(false, false);
+}
+
+#[test]
+fn test_ci_local_sync_with_only_origin_main() {
+    check_partial_clone_sync(false, true);
+}
+
+#[test]
+fn test_ci_local_sync_unavailable_event_base_requires_exact_branch_boundary() {
+    let repo = TestRepo::new();
+    setup_main(&repo);
+    repo.git_og(&["checkout", "-b", "feature"]).unwrap();
+    let mut file = repo.filename("feature.txt");
+    file.set_contents(crate::lines!["feature".ai()]);
+    let old = repo.stage_all_and_commit("feature").unwrap().commit_sha;
+    file.assert_committed_lines(crate::lines!["feature".ai()]);
+    repo.git_og(&["checkout", "main"]).unwrap();
+    repo.git_og(&["commit", "--allow-empty", "-m", "advance"])
+        .unwrap();
+    let actual = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.git_og(&["rebase", "main", "feature"]).unwrap();
+    let tip = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let missing = "1111111111111111111111111111111111111111";
+    let sync = |name: &str, sha: &str| {
+        let mut args = vec!["ci", "local", "sync", "--skip-fetch", "--skip-push"];
+        args.extend(["--previous-head-sha", &old, "--head-sha", tip.trim()]);
+        args.extend(["--base-sha", sha]);
+        if !name.is_empty() {
+            args.extend(["--base-ref", name]);
+        }
+        repo.git_ai_command_without_pre_sync_for_test(&args, &[])
+            .output()
+            .unwrap()
+    };
+    // A tag, revision expression or missing branch cannot stand in for the base.
+    repo.git_og(&["tag", "tag-only", actual.trim()]).unwrap();
+    assert!(!sync("absent", missing).status.success());
+    let absent = sync("absent", actual.trim());
+    assert!(!absent.status.success());
+    assert!(String::from_utf8_lossy(&absent.stderr).contains("omit --base-ref"));
+    assert!(!sync("tag-only", missing).status.success());
+    assert!(!sync("main~0", actual.trim()).status.success());
+    assert!(!sync("main", "HEAD^").status.success());
+
+    let other = repo
+        .git_og(&["commit-tree", "main^{tree}", "-p", "main", "-m", "newer"])
+        .unwrap();
+    repo.git_og(&["branch", "newer", other.trim()]).unwrap();
+    let result = sync("newer", missing);
+    assert!(result.status.success());
+    assert!(repo.read_authorship_note(tip.trim()).is_none());
+
+    let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
+    for (name, sha) in [("", actual.trim()), ("main", missing)] {
+        repo.git_og(&["update-ref", "refs/notes/ai", notes.trim()])
+            .unwrap();
+        let result = sync(name, sha);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(authorship_files(&repo, tip.trim()), ["feature.txt"]);
+        file.assert_lines_and_blame(crate::lines!["feature".ai()]);
+    }
 }
 
 #[test]
 fn test_ci_sync_of_different_edits_does_not_fetch_missing_blobs() {
-    check_partial_clone_sync(true);
+    check_partial_clone_sync(true, false);
 }
 
-fn check_partial_clone_sync(different: bool) {
+fn check_partial_clone_sync(different: bool, plain_base: bool) {
     let repo = TestRepo::new();
     setup_main(&repo);
     repo.git_og(&["checkout", "-b", "feature"]).unwrap();
@@ -1650,7 +1845,7 @@ fn check_partial_clone_sync(different: bool) {
     };
     let before = inventory();
     assert!(before.lines().any(|l| l.starts_with('?')));
-    let args = [
+    let mut args = vec![
         "ci",
         "local",
         "sync",
@@ -1659,10 +1854,20 @@ fn check_partial_clone_sync(different: bool) {
         "--head-sha",
         tip.trim(),
         "--base-ref",
-        "origin/main",
+        if plain_base { "main" } else { "origin/main" },
         "--skip-fetch-notes",
         "--skip-push",
     ];
+    let base = repo
+        .git_og(&["-C", dst, "rev-parse", "origin/main"])
+        .unwrap();
+    if plain_base {
+        assert!(
+            repo.git_og(&["-C", dst, "rev-parse", "--verify", "refs/heads/main"])
+                .is_err()
+        );
+        args.extend(["--base-sha", base.trim()]);
+    }
     let output = repo
         .git_ai_command_without_pre_sync_for_test(&args, &[])
         .current_dir(dst)
