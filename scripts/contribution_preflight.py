@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Optional local evidence for the existing Taskfile, without publishing anything."""
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+VERSION = 1
+HARNESS_ROOT = Path(__file__).resolve().parent.parent
+HARNESS_FILES = ('scripts/contribution_preflight.py',
+                 'scripts/tests/test_contribution_preflight.py',
+                 'docs/contribution-preflight.md', '.github/PULL_REQUEST_TEMPLATE.md')
+SUMMARY = re.compile(r'test result: ok\. (\d+) passed; 0 failed; \d+ ignored; '
+                     r'\d+ measured; \d+ filtered out; finished in \d+(?:\.\d+)?s\r?\n')
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def file_digest(path):
+    with path.open('rb') as stream:
+        result = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def harness_identity():
+    return {'version': VERSION, 'files': {
+        name: file_digest(HARNESS_ROOT / name) if (HARNESS_ROOT / name).is_file() else None
+        for name in HARNESS_FILES}}
+
+
+def git(repo, *args):
+    # Fixed number of batched Git calls per snapshot, never one spawn per file.
+    env = dict(os.environ, GIT_OPTIONAL_LOCKS='0', GIT_TRACE2='0',
+               GIT_TRACE2_EVENT='0', GIT_TRACE2_PERF='0')
+    return subprocess.check_output(['git', '-C', str(repo), *args], env=env,
+                                   stderr=subprocess.PIPE, timeout=30, cwd=repo)
+
+
+def snapshot(repo):
+    head = git(repo, 'rev-parse', '--verify', 'HEAD').decode().strip()
+    index = git(repo, 'ls-files', '--stage', '-z')
+    if any(entry.startswith(b'160000 ') for entry in index.split(b'\0')):
+        raise ValueError('submodules are not supported by this snapshot')
+    paths = git(repo, 'ls-files', '--cached', '--others', '--exclude-standard', '-z')
+    entries = []
+    visible = set(paths.split(b'\0')) - {b''}
+    for name in sorted(visible):
+        path = repo / os.fsdecode(name)
+        if not path.parent.resolve().is_relative_to(repo):
+            raise ValueError('a working file has a parent outside the repository')
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            value = ['missing']
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                target = path.resolve(strict=True)
+                if (not target.is_relative_to(repo) or not target.is_file() or
+                        os.fsencode(target.relative_to(repo)) not in visible):
+                    raise ValueError('symlink target is outside visible regular working files')
+                value = ['symlink', digest(os.fsencode(os.readlink(path)))]
+            elif stat.S_ISREG(info.st_mode):
+                value = ['file', stat.S_IMODE(info.st_mode), file_digest(path)]
+            else:
+                raise ValueError('unsupported working file type')
+        entries.append([name.hex(), value])
+    # Includes effective Git rules, but never stores their values or file contents.
+    config = git(repo, 'config', '--null', '--list', '--show-origin')
+    return {'head': head, 'index': digest(index),
+            'worktree': digest(json.dumps(entries, sort_keys=True).encode()),
+            'git_config': digest(config)}
+
+
+def prerequisites(task, repo):
+    result = {'python': platform.python_version(), 'platform': platform.platform()}
+    search_path = os.pathsep.join(str((repo / part).resolve()) for part in os.get_exec_path())
+    for name, command in (('task', task), ('git', 'git'), ('cargo', 'cargo'), ('rustc', 'rustc')):
+        if os.sep in command and not os.path.isabs(command):
+            command = str(repo / command)
+        path = shutil.which(command, path=search_path)
+        if not path:
+            raise ValueError('missing prerequisite: ' + name)
+        version = subprocess.check_output([path, '--version'], stderr=subprocess.STDOUT,
+                                          timeout=30, cwd=repo).decode().strip()
+        result[name] = {'path': str(Path(path).absolute()), 'version': version,
+                        'sha256': file_digest(Path(path))}
+    return result
+
+
+def plan(task, filters):
+    commands = [[task, 'fmt', '--force'], [task, 'lint', '--force']]
+    for test_filter in filters or ['']:
+        commands.append([task, 'test', '--force', 'TEST_FILTER=' + test_filter,
+                         'CARGO_TEST_ARGS=', 'EXTRA_TEST_BINARY_ARGS=', 'SUBTASK_BINARY_ARGS=',
+                         'NO_CAPTURE=false'])
+    return commands
+
+
+def execute(command, repo, directory, number, timeout):
+    log = directory / ('%02d.log' % number)
+    result = {'command': command, 'status': 'unknown', 'log': log.name}
+    start = time.monotonic()
+    with log.open('xb') as stream:
+        try:
+            process = subprocess.Popen(command, cwd=repo, stdout=stream, stderr=subprocess.STDOUT,
+                                       start_new_session=True)
+            try:
+                result['exit_code'] = process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                result['reason'] = 'timed out or interrupted, process group killed'
+        except OSError:
+            result['reason'] = 'could not start command'
+    result['seconds'] = round(time.monotonic() - start, 3)
+    result['sha256'] = file_digest(log)
+    if 'exit_code' in result:
+        result['status'] = 'passed' if result['exit_code'] == 0 else 'failed'
+    # Parse complete on-disk output, never a terminal excerpt or a Task exit alone.
+    output = log.read_text(errors='replace')
+    if result['status'] == 'passed' and re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
+        result.update(status='unknown', reason='output reports truncation')
+    if command[1] == 'test':
+        summaries = [SUMMARY.fullmatch(line) for line in output.splitlines(keepends=True)
+                     if line.startswith('test result:')]
+        result['tests_passed'] = sum(int(match[1]) for match in summaries if match)
+        if result['status'] == 'passed' and (not result['tests_passed'] or
+                                            not all(summaries)):
+            result.update(status='unknown', reason='no complete nonzero passing Rust test summary')
+    return result
+
+
+def verify(report_path, repo):
+    report = json.loads(report_path.read_text())
+    if report['schema'] != VERSION or report['status'] != 'passed':
+        raise ValueError('report is not a passing report of this schema')
+    if report['repo'] != str(repo) or report['harness'] != harness_identity():
+        raise ValueError('repository or harness changed')
+    if report['before'] != report['after'] or snapshot(repo) != report['after']:
+        raise ValueError('Git inputs changed')
+    if prerequisites(report['task'], repo) != report['prerequisites']:
+        raise ValueError('prerequisites changed')
+    expected = plan(report['task'], report['test_filters'])
+    if [step['command'] for step in report['steps']] != expected:
+        raise ValueError('required steps omitted or changed')
+    for step in report['steps']:
+        if step['status'] != 'passed' or step['exit_code'] != 0:
+            raise ValueError('step did not pass')
+        log = report_path.parent / step['log']
+        if log.parent != report_path.parent or file_digest(log) != step['sha256']:
+            raise ValueError('log missing or changed')
+        if step['command'][1] == 'test' and not step['tests_passed']:
+            raise ValueError('zero tests')
+    # A second snapshot detects changes during revalidation too.
+    if snapshot(repo) != report['after']:
+        raise ValueError('Git inputs changed during revalidation')
+
+
+def run(args, repo):
+    git_dir = Path(git(repo, 'rev-parse', '--absolute-git-dir').decode().strip())
+    destination = (args.output_dir or git_dir / 'contribution-preflight').resolve()
+    if destination.is_relative_to(repo) and not destination.is_relative_to(git_dir):
+        raise ValueError('output directory must be outside working files')
+    destination.mkdir(parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix='run-', dir=destination))
+    report_path = directory / 'report.json'
+    report = {'schema': VERSION, 'status': 'unknown', 'repo': str(repo),
+              'harness': harness_identity(), 'task': args.task,
+              'test_filters': args.test_filter, 'steps': [],
+              'commands': plan(args.task, args.test_filter),
+              'timeout_seconds_per_command': args.timeout,
+              'started_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}
+    try:
+        report['before'] = snapshot(repo)
+        if snapshot(repo) != report['before']:
+            raise ValueError('Git inputs changed during initial snapshot')
+        report['prerequisites'] = prerequisites(args.task, repo)
+        report['task'] = report['prerequisites']['task']['path']
+        commands = plan(report['task'], args.test_filter)
+        report['commands'] = commands
+        for number, command in enumerate(commands, 1):
+            print('Checking: ' + ' '.join(command), file=sys.stderr, flush=True)
+            step = execute(command, repo, directory, number, args.timeout)
+            report['steps'].append(step)
+            report['after'] = snapshot(repo)
+            if report['after'] != report['before'] or harness_identity() != report['harness']:
+                raise ValueError('Git inputs or harness changed during checks')
+            if step['status'] != 'passed':
+                report['status'] = step['status']
+                break
+        else:
+            report['status'] = 'passed'
+    except (OSError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        # Do not echo subprocess stderr, config values, file contents or environment.
+        report['status'] = 'unknown'
+        report['reason'] = str(error) if isinstance(error, ValueError) else type(error).__name__
+    finally:
+        try:
+            report['after'] = snapshot(repo)
+            if 'prerequisites' in report and prerequisites(report['task'], repo) != report['prerequisites']:
+                report['status'] = 'unknown'
+                report['reason'] = 'prerequisites changed during checks'
+            if report.get('before') != report['after']:
+                report['status'] = 'unknown'
+                report['reason'] = 'Git inputs changed'
+        except (OSError, ValueError, subprocess.SubprocessError):
+            report['status'] = 'unknown'
+            report['reason'] = 'final input or prerequisite check unavailable'
+        for command in report['commands'][len(report['steps']):]:
+            report['steps'].append({'command': command, 'status': 'unknown', 'reason': 'not run'})
+        report_path.write_text(json.dumps(report, indent=2) + '\n')
+    print(report_path)
+    return 0 if report['status'] == 'passed' else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--repo', '--root', required=True, type=Path, help='explicit target checkout')
+    parser.add_argument('--task', default='task', help='Task executable (default: PATH)')
+    parser.add_argument('--test-filter', action='append', default=[], help='repeat for focused task test scopes')
+    parser.add_argument('--timeout', type=float, default=3600, help='deadline per command in seconds')
+    parser.add_argument('--output-dir', type=Path, help='external output directory (default: worktree Git directory)')
+    parser.add_argument('--verify', type=Path, help='revalidate an existing report without running checks')
+    args = parser.parse_args()
+    if os.name != 'posix':
+        parser.error('this optional helper currently requires POSIX process groups')
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error('--timeout must be finite and positive')
+    if any(os.environ.get(key) for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE')):
+        parser.error('unset GIT_DIR, GIT_WORK_TREE and GIT_INDEX_FILE')
+    repo = args.repo.resolve()
+    os.umask(0o077)
+    try:
+        if Path(git(repo, 'rev-parse', '--show-toplevel').decode().strip()).resolve() != repo:
+            raise ValueError('--repo must name the checkout root')
+        if args.verify:
+            verify(args.verify.resolve(), repo)
+            print('Report still matches the checked inputs')
+            return 0
+        return run(args, repo)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print('Preflight unavailable or report no longer valid. No passing evidence.', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())
