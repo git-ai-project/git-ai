@@ -495,6 +495,15 @@ fn test_ci_fork_notes_ignores_notes_outside_pr_commit_range() {
     upstream
         .git_og(&["fetch", "fork", "main:refs/fork/main"])
         .unwrap();
+    // A named fork must not bypass the PR filter via its fetch mapping.
+    upstream
+        .git_og(&[
+            "config",
+            "--add",
+            "remote.fork.fetch",
+            "+refs/notes/*:refs/notes/*",
+        ])
+        .unwrap();
 
     fs::write(
         &upstream_file,
@@ -522,7 +531,7 @@ fn test_ci_fork_notes_ignores_notes_outside_pr_commit_range() {
             head_sha: fork_head_sha.clone(),
             base_ref: "main".to_string(),
             base_sha: base_sha.clone(),
-            fork_clone_url: Some(fork.path().to_str().unwrap().to_string()),
+            fork_clone_url: Some("fork".to_string()),
         },
     );
 
