@@ -1930,10 +1930,20 @@ fn test_ci_local_sync_unavailable_event_base_requires_exact_branch_boundary() {
     assert!(result.status.success());
     assert!(repo.read_authorship_note(tip.trim()).is_none());
 
+    // for-each-ref also returns descendants. They must not mask the
+    // exact origin branch, or a named remote such as team/release.
+    for name in ["release/one", "release/two", "team/release/sub"] {
+        repo.git_og(&["branch", name, &base]).unwrap();
+    }
+    for name in ["refs/remotes/origin/release", "refs/remotes/team/release"] {
+        repo.git_og(&["update-ref", name, actual.trim()]).unwrap();
+    }
     let notes = repo.git_og(&["rev-parse", "refs/notes/ai"]).unwrap();
     for (name, sha) in [
         ("", actual.trim()),
         ("main", missing),
+        ("release", actual.trim()),
+        ("team/release", actual.trim()),
         ("main", actual.trim()),
     ] {
         if name == "main" && sha == actual.trim() {

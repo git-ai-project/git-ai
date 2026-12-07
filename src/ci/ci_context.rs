@@ -941,7 +941,8 @@ fn sync_bases(repo: &Repository, name: &str, sha: &str) -> Result<(String, Strin
             ));
         }
         let mut found = None;
-        for line in std::str::from_utf8(&output.stdout)?.lines() {
+        let refs = std::str::from_utf8(&output.stdout)?;
+        for line in refs.lines() {
             let Some((id, r)) = line.split_once(' ') else {
                 continue;
             };
@@ -954,11 +955,16 @@ fn sync_bases(repo: &Repository, name: &str, sha: &str) -> Result<(String, Strin
                 found = Some(id);
             }
         }
-        found.map(str::to_owned).or_else(|| {
-            (output.stdout.is_empty() && name.contains('/'))
-                .then(|| branch(&format!("refs/remotes/{name}")))
-                .flatten()
-        })
+        // Two local descendants can exhaust --count before origin is
+        // listed. They cannot coexist with the exact local branch.
+        found
+            .map(str::to_owned)
+            .or_else(|| refs.lines().nth(1).and_then(|_| branch(&origin)))
+            .or_else(|| {
+                name.contains('/')
+                    .then(|| branch(&format!("refs/remotes/{name}")))
+                    .flatten()
+            })
     }
     .ok_or_else(|| GitAiError::Generic(format!(
         "Cannot resolve PR base {name} locally. Fetch the branch or, for SHA-only local sync, omit --base-ref and supply a verified --base-sha."
