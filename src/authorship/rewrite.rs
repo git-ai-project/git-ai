@@ -760,6 +760,7 @@ fn retain_squash_renames(
         // independent paths, but never publish a partially read diff.
         let unavailable = matches!(&err, GitAiError::GitCliError { stderr, .. }
             if stderr.contains(" from promisor remote")
+                || stderr.contains("unable to read tree ")
                 || (stderr.contains("unable to parse commit ")
                     && repo.common_dir().join("shallow").is_file()));
         if saw_output || !unavailable {

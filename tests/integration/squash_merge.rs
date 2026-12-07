@@ -721,9 +721,10 @@ fn squash_does_not_credit_incoming_lookalike_as_a_rename(
 }
 
 #[rstest::rstest]
-#[case::present(true)]
-#[case::missing(false)]
-fn squash_rename_at_shallow_boundary(#[case] have_parent: bool) {
+#[case::present(None)]
+#[case::missing_commit(Some("HEAD"))]
+#[case::missing_tree(Some("HEAD^{tree}"))]
+fn squash_rename_at_shallow_boundary(#[case] missing: Option<&str>) {
     use git_ai::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
     use git_ai::git::repository::find_repository_in_path;
 
@@ -746,7 +747,7 @@ fn squash_rename_at_shallow_boundary(#[case] have_parent: bool) {
     std::fs::write(repo.path().join("incoming"), deleted).unwrap();
     repo.git_og(&["add", "incoming"]).unwrap();
     repo.git_og(&["commit", "-m", "advance main"]).unwrap();
-    let parent = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let missing_oid = missing.map(|rev| repo.git_og(&["rev-parse", rev]).unwrap());
     repo.git_og(&["merge", "--squash", "feature"]).unwrap();
     repo.git_og(&["rm", "-f", "deleted"]).unwrap();
     repo.git_og(&["mv", "old", "new"]).unwrap();
@@ -760,8 +761,8 @@ fn squash_rename_at_shallow_boundary(#[case] have_parent: bool) {
     let dir = git_repo.common_dir();
     std::fs::write(dir.join("shallow"), &squash).unwrap();
     std::fs::write(dir.join("shallow.lock"), "busy").unwrap();
-    if !have_parent {
-        let (bucket, object) = parent.trim().split_at(2);
+    if let Some(oid) = missing_oid {
+        let (bucket, object) = oid.trim().split_at(2);
         let path = dir.join("objects").join(bucket).join(object);
         std::fs::rename(&path, path.with_extension("unavailable")).unwrap();
     }
@@ -780,6 +781,7 @@ fn squash_rename_at_shallow_boundary(#[case] have_parent: bool) {
     let credits = |path: &str| log.attestations.iter().any(|a| a.file_path == path);
     assert!(credits("other"));
     assert!(!credits("incoming"));
+    let have_parent = missing.is_none();
     assert_eq!(credits("new"), have_parent);
     assert_eq!(log.metadata.sessions.len(), 1 + usize::from(have_parent));
     let marker = std::fs::read_to_string(dir.join("shallow")).unwrap();
