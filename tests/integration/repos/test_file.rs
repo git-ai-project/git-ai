@@ -15,6 +15,7 @@ const AI_AUTHOR_NAMES: &[&str] = &[
     "codex",
     "opencode",
     "gemini",
+    "antigravity",
     "amp",
     "windsurf",
     "devin",

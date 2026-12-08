@@ -323,6 +323,15 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
             "shell" | "run_shell_command" => ToolClass::Bash,
             _ => ToolClass::Skip,
         },
+        Agent::Antigravity => match tool_name {
+            "write_file"
+            | "edit_file"
+            | "write_to_file"
+            | "replace_file_content"
+            | "multi_replace_file_content" => ToolClass::FileEdit,
+            "run_command" => ToolClass::Bash,
+            _ => ToolClass::Skip,
+        },
         Agent::ContinueCli => match tool_name {
             "edit" => ToolClass::FileEdit,
             "terminal" | "local_shell_call" => ToolClass::Bash,
@@ -395,6 +404,7 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
 pub enum Agent {
     Claude,
     Gemini,
+    Antigravity,
     ContinueCli,
     Droid,
     Amp,
