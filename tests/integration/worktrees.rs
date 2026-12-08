@@ -67,7 +67,30 @@ fn expected_worktree_storage_prefix(main_repo_root: &Path) -> PathBuf {
 }
 
 fn canonicalize_for_assert(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    match path.canonicalize() {
+        Ok(resolved) => resolved,
+        // Storage is created lazily. Resolve aliases in the existing directory
+        // (including Windows short names) and preserve the missing suffix.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            canonicalize_for_assert(path.parent().expect("storage parent"))
+                .join(path.file_name().expect("storage component"))
+        }
+        Err(e) => panic!("cannot canonicalize {}: {e}", path.display()),
+    }
+}
+
+#[test]
+fn worktree_storage_paths_match_before_creation() {
+    let repo = crate::repos::test_repo::TestRepo::new();
+    let git_dir = repo.path().join(".git");
+    // Two spellings of the same directory, without requiring Windows short names.
+    let alias = git_dir.join("..").join(".git");
+    let prefix = alias.join("ai").join("worktrees");
+    assert!(!prefix.exists());
+    assert_eq!(
+        canonicalize_for_assert(&prefix),
+        git_dir.canonicalize().unwrap().join("ai").join("worktrees")
+    );
 }
 
 fn normalize_blame_output(blame_output: &str) -> String {

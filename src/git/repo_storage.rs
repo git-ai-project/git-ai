@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const MAX_CHECKPOINTS_JSONL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -132,6 +132,12 @@ impl RepoStorage {
             if !cfg!(debug_assertions) {
                 self.prune_expired_old_working_logs();
             }
+        } else if !cfg!(debug_assertions)
+            && let Ok(root) = fs::metadata(&self.working_logs)
+            && root.is_dir()
+        {
+            // A commit without a parent log can still have older archives to expire.
+            self.prune_old_working_logs(root.modified().ok());
         }
         Ok(())
     }
@@ -144,11 +150,30 @@ impl RepoStorage {
     /// Errors are intentionally swallowed so pruning never breaks the commit flow.
     #[doc(hidden)]
     pub fn prune_expired_old_working_logs(&self) {
+        self.prune_old_working_logs(None);
+    }
+
+    fn prune_old_working_logs(&self, dir_modified: Option<SystemTime>) {
+        // Only reuse scans for commits without a log. A new directory entry
+        // or the earliest archive expiry invalidates the result.
+        type ScanTimes = HashMap<PathBuf, (SystemTime, u64)>;
+        static SCANS: LazyLock<Mutex<ScanTimes>> = LazyLock::new(Mutex::default);
+
         let now_secs = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
+        if let Some(modified) = dir_modified
+            && let Ok(scans) = SCANS.lock()
+            && let Some(&(previous, due)) = scans.get(&self.working_logs)
+            && modified == previous
+            && now_secs < due
+        {
+            return;
+        }
+        // Also retry within an hour for marker edits or coarse directory mtimes.
+        let mut next_scan = now_secs + 3600;
         let entries = match fs::read_dir(&self.working_logs) {
             Ok(e) => e,
             Err(_) => return,
@@ -177,7 +202,19 @@ impl RepoStorage {
             if now_secs.saturating_sub(archived_at) >= Self::OLD_WORKING_LOG_RETENTION_SECS {
                 tracing::debug!("Pruning expired old working log: {}", name_str);
                 let _ = fs::remove_dir_all(&dir_path);
+            } else {
+                next_scan =
+                    next_scan.min(archived_at.saturating_add(Self::OLD_WORKING_LOG_RETENTION_SECS));
             }
+        }
+
+        if let Some(modified) = dir_modified
+            && let Ok(mut scans) = SCANS.lock()
+        {
+            if scans.len() >= 64 {
+                scans.clear();
+            }
+            scans.insert(self.working_logs.clone(), (modified, next_scan));
         }
     }
 

@@ -672,6 +672,31 @@ fn test_prune_does_not_touch_active_working_logs() {
 }
 
 #[test]
+fn commit_without_parent_working_log_respects_archive_retention() {
+    use crate::repos::test_file::ExpectedLineExt;
+
+    let repo = TestRepo::new();
+    let storage = storage_for(&repo);
+    let path = repo.path().join("edit.txt");
+    fs::write(&path, "tracked\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+    let parent = repo.stage_all_and_commit("tracked").unwrap();
+    let mut file = repo.filename("edit.txt");
+    file.assert_committed_lines(crate::lines!["tracked".ai()]);
+
+    let archive = storage.working_logs.join("old-initial");
+    assert!(archive.join("checkpoints.jsonl").is_file());
+    fs::write(archive.join(".archived_at"), "1").unwrap();
+    assert!(!storage.has_working_log(&parent.commit_sha));
+
+    fs::write(&path, "tracked\nlocal\n").unwrap();
+    repo.stage_all_and_commit("no checkpoint").unwrap();
+    file.assert_committed_lines(crate::lines!["tracked".ai(), "local".unattributed_human()]);
+    assert!(!storage.has_working_log(&format!("old-{}", parent.commit_sha)));
+    assert_eq!(archive.exists(), cfg!(debug_assertions));
+}
+
+#[test]
 fn excluded_project_does_not_initialize_storage_on_commit_or_discovery() {
     use crate::repos::test_file::ExpectedLineExt;
 
