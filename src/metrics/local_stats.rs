@@ -11,7 +11,7 @@ use crate::metrics::events::{checkpoint_pos, committed_pos, token_usage_pos};
 use crate::metrics::pos_encoded::{
     sparse_get_string, sparse_get_u32, sparse_get_u64, sparse_get_vec_string, sparse_get_vec_u32,
 };
-use crate::metrics::types::MetricEvent;
+use crate::metrics::types::{MetricEvent, MetricEventId};
 use chrono::{DateTime, Datelike, Local, NaiveDate, TimeZone, Timelike};
 use serde::Serialize;
 use std::cmp::Reverse;
@@ -198,7 +198,19 @@ fn fetch_metric_history(
     let db_lock = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.get_metric_history(since_ts, repo_filter, USAGE_EVENT_IDS)
+    usage_history(&db_lock, since_ts, repo_filter)
+}
+
+fn usage_history(
+    db: &MetricsDatabase,
+    since_ts: u32,
+    repo_filter: Option<&str>,
+) -> Result<Vec<MetricHistoryRecord>, GitAiError> {
+    // Both usage views need session timestamps and attributes, not entire
+    // transcripts. Drop each body before adding its record to the snapshot.
+    db.collect_metric_history(since_ts, repo_filter, USAGE_EVENT_IDS, |id| {
+        id != MetricEventId::SessionEvent as u16
+    })
 }
 
 /// Aggregate metric history since `since_ts` (Unix seconds) into activity stats.
@@ -1170,6 +1182,31 @@ mod tests {
 
     fn claude_session(ts: u32, repo_url: Option<&str>, session_id: &str) -> MetricHistoryRecord {
         claude_session_with_model(ts, repo_url, session_id, "claude-sonnet-4-6-20250101")
+    }
+
+    #[test]
+    fn usage_keeps_session_metadata_but_not_transcript_bodies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = MetricsDatabase::open_at_path(&tmp.path().join("metrics-db")).unwrap();
+        let repo = "github.com/acme/project";
+        let ts = now_ts();
+        let events = [
+            claude_session(ts, Some(repo), "first"),
+            checkpoint(ts, repo, 3),
+            claude_session(ts, None, "unrelated"),
+        ];
+        let rows = events.map(|e| serde_json::to_string(&e.event).unwrap());
+        db.insert_events(&rows).unwrap();
+
+        let stats = usage_history(&db, ts, Some(repo)).unwrap();
+        let full = db
+            .get_metric_history(ts, Some(repo), USAGE_EVENT_IDS)
+            .unwrap();
+        assert_eq!(stats.len(), 2);
+        assert!(stats[0].event.values.is_empty());
+        assert!(!full[0].event.values.is_empty());
+        assert_eq!(stats[0].event.attrs, full[0].event.attrs);
+        assert_eq!(stats[1].event.values, full[1].event.values);
     }
 
     fn claude_session_with_model(
