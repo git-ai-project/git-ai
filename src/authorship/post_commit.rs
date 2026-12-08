@@ -374,20 +374,7 @@ where
             let diff_base = single_commit_diff_base(&parent_sha, &commit_sha);
             repo.diff_added_lines(&diff_base, &commit_sha, None)
                 .ok()
-                .map(|added_lines| {
-                    added_lines
-                        .into_iter()
-                        .filter(|(_, lines)| !lines.is_empty())
-                        .map(|(path, lines)| {
-                            (
-                                path,
-                                crate::authorship::authorship_log::LineRange::compress_lines(
-                                    &lines,
-                                ),
-                            )
-                        })
-                        .collect()
-                })
+                .map(compress_added_lines)
         };
         if let Some(committed_hunks) = committed_hunks {
             crate::authorship::background_agent::fill_unattributed_lines(
@@ -401,17 +388,30 @@ where
     authorship_log = transform(authorship_log)?;
     authorship_log.metadata.base_commit_sha = commit_sha.clone();
 
+    let mut merge_status = None;
     let is_debug_self_check = repo.workdir().is_ok_and(|workdir| {
         crate::diagnostic_sentinels::path_is_in_debug_self_check_root(&workdir)
     });
     // Synthetic self-check commits already provide explicit attribution for every line.
     if options.recover_attribution && !is_debug_self_check {
-        let recovery_hunks = recovery_committed_hunks(
-            repo,
-            &parent_sha,
-            &commit_sha,
-            context.precomputed_parent_diff,
-        )?;
+        // The recovery diff can also supply the parent check needed for stats.
+        // Preserve the empty-tree baseline and any batched rewrite diff.
+        let recovery_hunks = if parent_sha != "initial" && context.precomputed_parent_diff.is_none()
+        {
+            let (is_merge, added) = repo.commit_recovery_lines(&commit_sha)?;
+            merge_status = Some(is_merge);
+            if is_merge {
+                restrict_shell_credit(&mut authorship_log, &parent_working_log, &added);
+            }
+            compress_added_lines(added)
+        } else {
+            recovery_committed_hunks(
+                repo,
+                &parent_sha,
+                &commit_sha,
+                context.precomputed_parent_diff,
+            )?
+        };
         crate::authorship::attribution_recovery::recover_attribution(
             repo,
             &parent_sha,
@@ -456,10 +456,10 @@ where
 
     if options.compute_stats {
         let stats_diff_base = single_commit_diff_base(&parent_sha, &commit_sha);
-        let is_merge_commit = repo
-            .find_commit(commit_sha.clone())
-            .map(|commit| commit.parent_count().unwrap_or(0) > 1)
-            .unwrap_or(false);
+        let is_merge_commit = merge_status.unwrap_or_else(|| {
+            repo.find_commit(commit_sha.clone())
+                .is_ok_and(|commit| commit.parent_count().unwrap_or(0) > 1)
+        });
         let ignore_patterns = effective_ignore_patterns(repo, &[], &[]);
         skip_reason = if is_merge_commit {
             Some(StatsSkipReason::MergeCommit)
@@ -610,6 +610,60 @@ fn commit_tree_snapshot_for_files(
     Ok(snapshot)
 }
 
+/// A shell snapshot includes writes by Git itself. Keep explicit edit
+/// checkpoints, even from the same session, by matching the shell trace.
+fn restrict_shell_credit(
+    log: &mut AuthorshipLog,
+    checkpoints: &[Checkpoint],
+    added: &HashMap<String, Vec<u32>>,
+) {
+    use crate::authorship::authorship_log::LineRange;
+
+    let traces: HashSet<_> = checkpoints
+        .iter()
+        .filter(|cp| {
+            cp.agent_metadata
+                .as_ref()
+                .and_then(|m| m.get("edit_kind"))
+                .is_some_and(|kind| kind == "bash")
+        })
+        .filter_map(|cp| cp.trace_id.as_deref())
+        .collect();
+    if traces.is_empty() {
+        return;
+    }
+    log.attestations.retain_mut(|file| {
+        file.entries.retain_mut(|entry| {
+            if !entry
+                .hash
+                .split_once("::")
+                .is_some_and(|(_, trace)| traces.contains(trace))
+            {
+                return true;
+            }
+            let Some(lines) = added.get(&file.file_path) else {
+                return false;
+            };
+            let mut kept = Vec::new();
+            for range in &entry.line_ranges {
+                let start = match range {
+                    LineRange::Single(n) | LineRange::Range(n, _) => *n,
+                };
+                let first = lines.partition_point(|&n| n < start);
+                kept.extend(
+                    lines[first..]
+                        .iter()
+                        .copied()
+                        .take_while(|&n| range.contains(n)),
+                );
+            }
+            entry.line_ranges = LineRange::compress_lines(&kept);
+            !entry.line_ranges.is_empty()
+        });
+        !file.entries.is_empty()
+    });
+}
+
 fn recovery_committed_hunks(
     repo: &Repository,
     parent_sha: &str,
@@ -626,7 +680,13 @@ fn recovery_committed_hunks(
     // diff must be bounded to that single commit (see `single_commit_diff_base`).
     let diff_base = single_commit_diff_base(parent_sha, commit_sha);
     let added_lines = repo.diff_added_lines(&diff_base, commit_sha, None)?;
-    Ok(added_lines
+    Ok(compress_added_lines(added_lines))
+}
+
+fn compress_added_lines(
+    added_lines: HashMap<String, Vec<u32>>,
+) -> HashMap<String, Vec<crate::authorship::authorship_log::LineRange>> {
+    added_lines
         .into_iter()
         .filter(|(_, lines)| !lines.is_empty())
         .map(|(path, lines)| {
@@ -635,7 +695,7 @@ fn recovery_committed_hunks(
                 crate::authorship::authorship_log::LineRange::compress_lines(&lines),
             )
         })
-        .collect())
+        .collect()
 }
 
 /// Amend-specific post-commit that merges blame-sourced attributions from the

@@ -1763,6 +1763,73 @@ impl Repository {
         Ok(files)
     }
 
+    /// Return merge status and additions using the same immutable commit.
+    /// --always prints the parent header even when the patch is empty.
+    pub(crate) fn commit_recovery_lines(
+        &self,
+        commit: &str,
+    ) -> Result<(bool, HashMap<String, Vec<u32>>), GitAiError> {
+        let mut args = self.global_args_for_exec();
+        args.extend(
+            [
+                "diff-tree",
+                "--always",
+                "--no-notes",
+                "--no-show-signature",
+                "--format=%H %P",
+                "-c",
+                "-p",
+                "-U0",
+                "--find-renames=1%",
+                commit,
+                "--",
+            ]
+            .map(String::from),
+        );
+        let output = exec_git_with_profile(&args, InternalGitProfile::PatchParse)?;
+        let diff = String::from_utf8_lossy(&output.stdout);
+        let (header, patch) = diff
+            .split_once('\n')
+            .ok_or_else(|| GitAiError::Generic("Missing diff-tree parent header".into()))?;
+        if header.split_whitespace().nth(2).is_none() {
+            let (lines, _) = parse_diff_added_lines(patch)?;
+            return Ok((false, lines));
+        }
+        let mut added = HashMap::new();
+        // Git omits paths identical to any parent. Hunk body lines have
+        // one prefix column per parent, even when their text looks like a header.
+        for file in diff.split("\ndiff ").skip(1) {
+            let mut patch = file.lines();
+            let Some(Some(path)) = patch.find_map(parse_new_file_path_from_plus_header_line) else {
+                continue;
+            };
+            let mut lines = Vec::new();
+            let mut parents = 0;
+            let mut number = 0;
+            for line in patch {
+                if line.starts_with("@@@") {
+                    parents = line.bytes().take_while(|&b| b == b'@').count() - 1;
+                    let (start, _, _) = parse_hunk_header_counts(&line[parents - 1..])
+                        .ok_or_else(|| GitAiError::Generic("Invalid combined diff hunk".into()))?;
+                    number = start;
+                } else if parents > 0
+                    && let Some(prefix) = line.as_bytes().get(..parents)
+                    && prefix.iter().all(|b| matches!(b, b'+' | b' '))
+                {
+                    // A space means the line came from that parent.
+                    if !prefix.contains(&b' ') {
+                        lines.push(number);
+                    }
+                    number += 1;
+                }
+            }
+            if !lines.is_empty() {
+                added.insert(path, lines);
+            }
+        }
+        Ok((true, added))
+    }
+
     /// Get added line ranges from git diff between two commits
     /// Returns a HashMap of file paths to vectors of added line numbers
     ///
