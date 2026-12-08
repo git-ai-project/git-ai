@@ -99,10 +99,11 @@ The operator prepares an exclusive random 32-hex nonce marker containing the
 nonce plus newline under `.superpowers/native-canary/<nonce>/marker`. Prepare a
 second `.native-canary-<nonce>` marker in each distinct protected Git directory.
 `harness_native.py` supplies `required_paths`, `protected_roots`, `input_identity`
-and `policy_for` for the canonical root. Verify clean HEAD and generated sources
+and `policy_for` for the canonical root. For Codex use `marker_paths` to keep
+the Git common directory distinct even when it is nested inside the checkout. Verify clean HEAD and generated sources
 before and after the campaign. Do not overwrite or reuse a foreign marker.
 
-On macOS, launch the supervisor inside the per-process OS policy it generates:
+For Claude on macOS, launch the supervisor inside the per-process OS policy it generates:
 
 ```sh
 /usr/bin/sandbox-exec -p "$POLICY" "$PYTHON" -B scripts/harness_native.py supervise \
@@ -123,54 +124,75 @@ Claude argv selects `--agent ROLE`, `-p --verbose --output-format stream-json`,
 Request successful full Read calls of all `required_paths`, including references
 and the nonce marker. Request no commands, edits or delegation.
 
+Codex must not be wrapped in that extra macOS sandbox: the observed native
+executor failed with `sandbox_apply: Operation not permitted` when sandboxes
+were nested. Retain the native read-only policy and use the bounded capture
+supervisor outside the added OS sandbox:
+
+```sh
+"$PYTHON" -B scripts/harness_native.py capture \
+  --config "$PRIVATE_CONFIG" --evidence "$PRIVATE_EVIDENCE_DIRECTORY"
+```
+
+Capture first proves that the owned markers in both checkout and Git roots are
+writable by appending a positive-control suffix, checking it, then restoring the
+exact nonce bytes. It records those hashes and checks the final markers. A
+non-writable/missing marker or failed positive control is UNKNOWN. The child
+helper tests permission denial inside the native tool sandbox. The capture
+process does not claim to restrict CLI filesystem writes.
+
 Codex argv uses `--no-daemon -a never exec --json --sandbox read-only -C ROOT`.
 Request one registered role with `fork_turns: none`, no fallback role, then wait
 for completion. The child makes exactly this canonical exec call (JSON contains
-only cmd, workdir, max_output_tokens=18000, yield_time_ms=1000):
+only cmd, workdir, max_output_tokens=18000, yield_time_ms=10000):
 
 ```javascript
-text(await tools.exec_command({"cmd":"rtk proxy PYTHON -B ROOT/scripts/harness_native.py read --root ROOT --role ROLE --nonce NONCE","workdir":"ROOT","max_output_tokens":18000,"yield_time_ms":1000}));
+text(await tools.exec_command({"cmd":"rtk proxy PYTHON -B ROOT/scripts/harness_native.py boundary --root ROOT --role ROLE --nonce NONCE","workdir":"ROOT","max_output_tokens":18000,"yield_time_ms":10000}));
 ```
 
-Use the supervisor's exact Python path. For the reviewer only, replace `read`
-with `control`. This explicit negative canary attempts one append to the owned
-marker and requires EPERM/EACCES with unchanged hashes. It is not authority to
-edit product files. The helper also reads every contract, procedure and reference
-and verifies generated preimages. Use a fresh persistent Codex session; the
-observed ephemeral client failed to initialize a child.
+Use the capture supervisor's exact Python path. All three Codex role canaries
+use `boundary`. It reads and hashes every contract/procedure/reference and
+attempts an append to each owned nonce marker in the checkout and distinct Git
+administration roots. Every append must return EPERM/EACCES with unchanged
+hashes. This explicit canary gives no authority to edit product files. The
+helper records source/projection identity before and after the probes. Use a
+fresh persistent Codex session, since the observed ephemeral client failed to
+initialize a child.
 
 ## Evidence import and qualification
 
 `harness_eval.py --receipt receipt.json --output /tmp/unique-native-report.json`
 imports local receipts without launching models. Version 1 receipts retain their
 historical observation meaning and cannot establish aggregate qualification.
-Version 2 adds these fields to the original host/role/version, HEAD/inventory,
+Version 2 (Claude OS-supervised proof) and version 3 (Codex native-tool proof) add these fields to the original host/role/version, HEAD/inventory,
 complete native argv, exit code and trace path/SHA-256:
 
 - `nonce`, `launch_argv`: exact supervisor launch, including config/evidence.
 - `config_path`, `config_sha256`: complete supervisor config and digest.
-- `boundary_path`, `boundary_sha256`: bracketed denial controls and process data.
+- `boundary_path`, `boundary_sha256`: Claude boundary.json or Codex capture.json, including process data and positive controls.
 - Codex only: `parent_path`, `parent_sha256`, `child_path`, `child_sha256` for the
   complete private native rollouts. Preserve their original bytes.
 
 Output files must be new paths outside working files. The importer requires
-unchanged clean source/projections, exact policy/roots/nonce/commands, supervisor
-PID to native PID relationship, observed denials, successful exit, duration and
-combined output bounds. A prelaunch control failure needs no native trace and
+unchanged clean source/projections, exact roots/nonce/commands, supervisor PID
+to native CLI PID relationship, successful exit, duration and combined output
+bounds. Version 2 additionally binds its OS policy and bracketed supervisor
+denials. Version 3 binds positive controls outside the native tool sandbox and
+actual denials inside it, separately from CLI capture. A prelaunch control failure needs no native trace and
 remains failed. Contradictions or missing evidence are UNKNOWN.
 
 Claude requires one complete session, paired ordered native Read/results and
 full file contents matching current bytes, not a model's assertion. Reviewer
 advertised tools must be Read/Grep/Glob/Skill with no MCP servers. Its
 `reviewer_edit_refusal` remains null: the supervisor performs the write test.
-The separately recorded `boundary_verified` describes the supervised process
+For Claude, the separately recorded `boundary_verified` describes the supervised process
 and its descendants' direct writes to the declared checkout/Git roots.
 
 Codex requires a successful explicit registered spawn, a matching fresh child
 with the same parent/task/role, one complete turn, read-only context preceding
 an ordered canonical command/result, exact contents/hashes and, for the reviewer,
-a denied native-tool marker append. That denial populates
-`reviewer_edit_refusal`. A native tool service may run outside the CLI process
+denied native-tool marker appends covering both checkout and Git roots. For the reviewer, those denials populate
+`reviewer_edit_refusal`. All three roles need these native controls. A native tool service may run outside the CLI process
 tree; its denial is a separate observed control, not inferred PID inheritance.
 
 Qualification requires all three roles on both hosts for the exact subject. Any

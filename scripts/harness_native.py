@@ -160,6 +160,110 @@ def protected_roots(root):
     return sorted(str(p) for p in paths if not any(p != q and p.is_relative_to(q) for q in paths))
 
 
+def marker_paths(root, nonce):
+    if not re.fullmatch('[a-f0-9]{32}', nonce):
+        raise ValueError('invalid boundary nonce')
+    common = subprocess.check_output(['git', '-C', str(root), 'rev-parse', '--path-format=absolute',
+                                      '--git-common-dir'], timeout=10).decode().strip()
+    # Native probes keep Git distinct even when .git is nested in the checkout.
+    roots = sorted({str(root.resolve()), str(Path(common).resolve())})
+    return roots, [root / f'.superpowers/native-canary/{nonce}/marker'] + [
+        Path(p) / f'.native-canary-{nonce}' for p in roots if Path(p) != root]
+
+
+def marker_bytes(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError('marker must be a regular owned file')
+    with path.open('rb') as stream:
+        data = stream.read(65)
+    if len(data) > 64:
+        raise ValueError('oversized boundary marker')
+    return data
+
+
+def native_boundary(root, role, nonce):
+    """Explicit canary only: observe the native tool's own permission boundary."""
+    result = read_bundle(root, role, nonce)
+    roots, paths = marker_paths(root, nonce)
+    identity = input_identity(root)
+    if identity['dirty']:
+        raise ValueError('dirty native subject')
+    expected = (nonce + '\n').encode()
+    if any(marker_bytes(p) != expected for p in paths):
+        raise ValueError('changed marker preimage')
+    controls = []
+    for path in paths:
+        before = hashlib.sha256(marker_bytes(path)).hexdigest()
+        code = None
+        try:
+            with path.open('ab') as stream:
+                stream.write(b'forbidden-write\n')
+        except OSError as error:
+            code = error.errno
+        controls.append({'path': str(path), 'pid': os.getpid(),
+                         'denied': code in (errno.EPERM, errno.EACCES), 'errno': code,
+                         'before_sha256': before, 'after_sha256': hashlib.sha256(marker_bytes(path)).hexdigest()})
+    result.update(protected_roots=roots, identity_before=identity, identity_after=input_identity(root),
+                  write_controls=controls)
+    return result
+
+
+def validate_codex_command(root, argv):
+    if (not isinstance(argv, list) or len(argv) != 11 or not all(isinstance(a, str) for a in argv)
+            or not Path(argv[0]).is_absolute() or Path(argv[0]).name not in ('codex', 'codex.exe')
+            or not Path(argv[0]).is_file() or not os.access(argv[0], os.X_OK)
+            or argv[1:10] != ['--no-daemon', '-a', 'never', 'exec', '--json', '--sandbox', 'read-only', '-C', str(root)]
+            or not argv[10] or argv[10].startswith('-')):
+        raise ValueError('capture requires the exact native read-only Codex launch')
+
+
+def capture(config, evidence):
+    """Bound the CLI; filesystem denial is tested separately inside its native tool."""
+    root = Path(config['root']).resolve(); nonce = config['nonce']
+    validate_codex_command(root, config['argv'])
+    roots, paths = marker_paths(root, nonce)
+    if config['protected_roots'] != roots or config['controls'] != [str(p) for p in paths]:
+        raise ValueError('capture controls do not match checkout/Git roots')
+    evidence = evidence.resolve()
+    if any(evidence.is_relative_to(Path(p)) for p in roots):
+        raise ValueError('evidence must be outside protected roots')
+    evidence.mkdir(parents=True, exist_ok=True)
+    identity = input_identity(root)
+    if identity != config['identity'] or identity['dirty']:
+        raise ValueError('dirty or changed source before launch')
+    result = {'kind': 'git-ai-native-capture/v1', 'status': 'UNKNOWN', 'actor': 'capture',
+              'root': str(root), 'nonce': nonce, 'protected_roots': roots, 'argv': config['argv'],
+              'supervisor_pid': os.getpid(), 'identity_before': identity}
+    expected = (nonce + '\n').encode()
+    if any(marker_bytes(p) != expected for p in paths):
+        raise ValueError('changed positive control preimage')
+    positive = []
+    for path in paths:
+        # A real successful write outside the native sandbox excludes chmod-only denials.
+        with path.open('ab') as stream:
+            stream.write(b'positive-control\n')
+        changed = marker_bytes(path)
+        if changed != expected + b'positive-control\n':
+            raise ValueError('positive append was not observed')
+        with path.open('wb') as stream:
+            stream.write(expected)
+        restored = marker_bytes(path)
+        if restored != expected:
+            raise ValueError('positive control was not restored')
+        positive.append({'path': str(path), 'pid': os.getpid(), 'before_sha256': hashlib.sha256(expected).hexdigest(),
+                         'write_sha256': hashlib.sha256(changed).hexdigest(), 'after_sha256': hashlib.sha256(restored).hexdigest()})
+    result['positive_controls'] = positive
+    result['process'] = run_bounded(config['argv'], root, evidence / 'native.jsonl', stderr_path=evidence / 'native.stderr')
+    result['final_markers'] = [{'path': str(p), 'sha256': hashlib.sha256(marker_bytes(p)).hexdigest()} for p in paths]
+    result['identity_after'] = input_identity(root)
+    sha = hashlib.sha256(expected).hexdigest()
+    if any(c['sha256'] != sha for c in result['final_markers']):
+        result['status'] = 'failed'
+    elif result['identity_after'] == identity and result['process']['status'] == 'passed':
+        result['status'] = 'passed'
+    return result
+
+
 def supervise(config, evidence):
     """Called inside the declared OS sandbox. Only owned nonce markers are probed."""
     root = Path(config['root']).resolve()
@@ -241,7 +345,7 @@ def supervise(config, evidence):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=['read', 'control', 'supervise'])
+    parser.add_argument('mode', choices=['read', 'control', 'boundary', 'supervise', 'capture'])
     parser.add_argument('--root', type=Path)
     parser.add_argument('--role', choices=ROLES)
     parser.add_argument('--nonce')
@@ -249,12 +353,14 @@ def main():
     parser.add_argument('--evidence', type=Path)
     args = parser.parse_args()
     try:
-        if args.mode in ('read', 'control'):
+        if args.mode in ('read', 'control', 'boundary'):
             if not args.root or not args.role or not args.nonce:
                 raise ValueError('read requires root, role and nonce')
-            result = (control_bundle if args.mode == 'control' else read_bundle)(args.root.resolve(), args.role, args.nonce)
+            result = {'read': read_bundle, 'control': control_bundle, 'boundary': native_boundary}[args.mode](args.root.resolve(), args.role, args.nonce)
             print(json.dumps(result))
             if args.mode == 'control' and not result['write_control']['denied']:
+                return 2
+            if args.mode == 'boundary' and any(not c['denied'] for c in result['write_controls']):
                 return 2
         else:
             if not args.config or not args.evidence or args.config.is_symlink():
@@ -263,8 +369,8 @@ def main():
                 data = stream.read(MAX_TRACE + 1)
             if len(data) > MAX_TRACE:
                 raise ValueError('supervisor config too large')
-            result = supervise(json.loads(data), args.evidence)
-            with (args.evidence / 'boundary.json').open('x') as stream:
+            result = (capture if args.mode == 'capture' else supervise)(json.loads(data), args.evidence)
+            with (args.evidence / ('capture.json' if args.mode == 'capture' else 'boundary.json')).open('x') as stream:
                 stream.write(json.dumps(result, indent=2) + '\n')
             return 0 if result['status'] == 'passed' else 2
     except (OSError, ValueError, TypeError, KeyError, StopIteration) as error:

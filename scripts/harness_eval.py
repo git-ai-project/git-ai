@@ -124,7 +124,7 @@ def fixture_results(root):
 
 
 def native_evidence(root, receipt, head):
-    if isinstance(receipt, dict) and receipt.get('version') == 2:
+    if isinstance(receipt, dict) and receipt.get('version') in (2, 3):
         return module('native_qualification').verify(root, receipt, head,
             lambda legacy: native_evidence(root, legacy, head))
     if not isinstance(receipt, dict):

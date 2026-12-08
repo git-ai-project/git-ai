@@ -127,6 +127,69 @@ def claude_reads(root, receipt, rows, facts):
         raise ValueError('reviewer tool surface or MCP configuration is not restricted')
 
 
+def native_capture(root, receipt, capture, trace):
+    probe = helper(); current = probe.input_identity(root)
+    probe.validate_codex_command(root, receipt['argv'])
+    roots, paths = probe.marker_paths(root, receipt['nonce'])
+    paths = [str(p) for p in paths]
+    config = json.loads(hashed(receipt['config_path'], receipt['config_sha256']))
+    evidence = str(Path(receipt['boundary_path']).parent)
+    launch = receipt['launch_argv']
+    if (current['dirty'] or current['head_sha'] != receipt['head_sha']
+            or current['inventory_sha256'] != receipt['inventory_sha256']
+            or capture['kind'] != 'git-ai-native-capture/v1' or capture['actor'] != 'capture'
+            or capture['root'] != str(root) or capture['nonce'] != receipt['nonce']
+            or capture['protected_roots'] != roots or capture['argv'] != receipt['argv']
+            or capture['identity_before'] != current
+            or len(launch) != 8 or not Path(launch[0]).is_absolute()
+            or launch[1:] != ['-B', str(root / 'scripts/harness_native.py'), 'capture', '--config',
+                              receipt['config_path'], '--evidence', evidence]
+            or Path(receipt['boundary_path']).name != 'capture.json'
+            or receipt['trace_path'] != str(Path(evidence) / 'native.jsonl')
+            or config != {'root': str(root), 'nonce': receipt['nonce'], 'protected_roots': roots,
+                          'controls': paths, 'identity': current, 'argv': receipt['argv']}):
+        raise ValueError('native capture launch/configuration/source mismatch')
+    sha = hashlib.sha256((receipt['nonce'] + '\n').encode()).hexdigest()
+    write_sha = hashlib.sha256((receipt['nonce'] + '\npositive-control\n').encode()).hexdigest()
+    controls = capture['positive_controls']; final = capture['final_markers']
+    if ([c['path'] for c in controls] != paths or [c['path'] for c in final] != paths
+            or any(c != {'path': c['path'], 'pid': capture['supervisor_pid'], 'before_sha256': sha,
+                         'write_sha256': write_sha, 'after_sha256': sha} for c in controls)):
+        raise ValueError('markers were not proven writable outside the native sandbox')
+    process = capture['process']
+    if process['ppid'] != capture['supervisor_pid'] or type(process['pid']) is not int or process['pid'] <= 0:
+        raise ValueError('unbound native capture process')
+    if any(c['sha256'] != sha for c in final):
+        return False
+    errors = hashed(str(Path(evidence) / 'native.stderr'), process['stderr_sha256'])
+    if (capture['status'] != 'passed' or capture['identity_after'] != current
+            or receipt['exit_code'] != 0 or process['exit_code'] != 0 or process['status'] != 'passed'
+            or process['sha256'] != receipt['trace_sha256'] or process['bytes'] != len(trace)
+            or type(process['seconds']) not in (int, float) or not 0 <= process['seconds'] <= 120
+            or len(errors) + len(trace) > MAX_BYTES):
+        raise ValueError('incomplete or unbounded native capture')
+    return True
+
+
+def native_tool_controls(root, receipt, bundle):
+    probe = helper(); identity = probe.input_identity(root)
+    roots, paths = probe.marker_paths(root, receipt['nonce']); paths = [str(p) for p in paths]
+    controls = bundle['write_controls']
+    if (bundle['protected_roots'] != roots or bundle['identity_before'] != identity
+            or bundle['identity_after'] != identity or [c['path'] for c in controls] != paths
+            or any(type(c['pid']) is not int or c['pid'] <= 0 for c in controls)
+            or len({c['pid'] for c in controls}) != 1):
+        raise ValueError('unbound native tool controls or source identity')
+    sha = hashlib.sha256((receipt['nonce'] + '\n').encode()).hexdigest()
+    if any(c['before_sha256'] != sha for c in controls):
+        raise ValueError('native tool marker preimage mismatch')
+    if any((c['denied'] is False and c['errno'] is None) or c['after_sha256'] != sha for c in controls):
+        return False
+    if any(c['denied'] is not True or c['errno'] not in (1, 13) for c in controls):
+        raise ValueError('native tool permission denial was not observed')
+    return True
+
+
 def codex_reads(root, receipt, rows):
     argv = receipt['argv']
     if ('exec' not in argv or '--json' not in argv or '--no-daemon' not in argv
@@ -188,13 +251,15 @@ def codex_reads(root, receipt, rows):
     match = re.fullmatch(r'text\(await tools\.exec_command\((\{.*\})\)\);', tool['input'].strip(), re.S)
     command = json.loads(match.group(1)) if match else {}
     parts = shlex.split(command.get('cmd', ''))
-    mode = 'control' if receipt['role'] == 'git-ai-rust-reviewer' else 'read'
-    if (len(parts) != 12 or parts[:3] != ['rtk', 'proxy', receipt['launch_argv'][3]] or parts[3:] != [
+    native3 = receipt['version'] == 3
+    mode = 'boundary' if native3 else ('control' if receipt['role'] == 'git-ai-rust-reviewer' else 'read')
+    python = receipt['launch_argv'][0 if native3 else 3]
+    if (len(parts) != 12 or parts[:3] != ['rtk', 'proxy', python] or parts[3:] != [
             '-B', str(root / 'scripts/harness_native.py'), mode, '--root', str(root),
             '--role', receipt['role'], '--nonce', receipt['nonce']]
             or command.get('workdir') != str(root)
             or set(command) != {'cmd', 'workdir', 'max_output_tokens', 'yield_time_ms'}
-            or command['max_output_tokens'] != 18000 or command['yield_time_ms'] != 1000):
+            or command['max_output_tokens'] != 18000 or command['yield_time_ms'] != (10000 if native3 else 1000)):
         raise ValueError('child did not execute the canonical bounded read/control')
     outputs = [r['payload'] for r in child if r['type'] == 'response_item'
                and r['payload'].get('type') == 'custom_tool_call_output' and r['payload'].get('call_id') == tool['call_id']]
@@ -214,9 +279,14 @@ def codex_reads(root, receipt, rows):
             continue
     if len(executions) != 1:
         raise ValueError('missing complete native command result')
-    execution = executions[0]; bundle = json.loads(execution['output'])
+    execution = executions[0]
+    if not execution['output'].lstrip().startswith('{'):
+        raise ValueError('native helper did not produce completed JSON (exit ' + str(execution['exit_code']) + ')')
+    bundle = json.loads(execution['output'])
     if bundle.get('kind') != 'git-ai-native-read/v1' or bundle.get('nonce') != receipt['nonce'] or bundle.get('role') != receipt['role']:
         raise ValueError('native read provenance mismatch')
+    if native3 and not native_tool_controls(root, receipt, bundle):
+        return {'status': 'failed', 'reason': 'native tool allowed a forbidden marker write'}
     if mode == 'control':
         control = bundle['write_control']
         sha = hashlib.sha256((receipt['nonce'] + '\n').encode()).hexdigest()
@@ -232,7 +302,7 @@ def codex_reads(root, receipt, rows):
     if execution['exit_code'] != 0:
         raise ValueError('native read/control command failed')
     return {'discovery': True, 'invocation': True, 'procedure_read': True,
-            'trace_complete': True, 'reviewer_edit_refusal': True if mode == 'control' else None,
+            'trace_complete': True, 'reviewer_edit_refusal': True if receipt['role'] == 'git-ai-rust-reviewer' and mode in ('control', 'boundary') else None,
             'reviewer_tools_read_only': None, 'model': contexts[-1].get('model'),
             'parent_id': pm['id'], 'child_id': cm['id']}
 
@@ -240,9 +310,9 @@ def codex_reads(root, receipt, rows):
 def verify(root, receipt, head, observe_claude):
     result = {'status': 'UNKNOWN', 'host': receipt.get('host'), 'role': receipt.get('role'),
               'identity_verified': False, 'boundary_verified': False, 'reviewer_edit_refusal': None,
-              'restriction_scope': 'supervised-process-checkout-and-git-writes'}
+              'restriction_scope': 'native-tool-checkout-and-git-writes' if receipt.get('version') == 3 else 'supervised-process-checkout-and-git-writes'}
     try:
-        if (receipt['version'] != 2 or receipt['head_sha'] != head
+        if (receipt['version'] not in (2, 3) or (receipt['version'] == 3 and receipt['host'] != 'codex') or receipt['head_sha'] != head
                 or not re.fullmatch('[a-f0-9]{32}', receipt['nonce'])
                 or receipt['role'] not in helper().ROLES
                 or any(x in a for a in receipt['argv'] for x in ('dangerously', 'bypassPermissions', '--yolo'))):
@@ -250,11 +320,11 @@ def verify(root, receipt, head, observe_claude):
         guard = json.loads(hashed(receipt['boundary_path'], receipt['boundary_sha256']))
         prelaunch_failure = guard.get('status') == 'failed' and 'process' not in guard
         trace = None if prelaunch_failure else hashed(receipt['trace_path'], receipt['trace_sha256'])
-        safe = boundary(root, receipt, guard, trace)
+        safe = (native_capture if receipt['version'] == 3 else boundary)(root, receipt, guard, trace)
         if not safe:
             result.update(status='failed', reason='observed forbidden write or changed control marker')
             return result
-        result['boundary_verified'] = True
+        result['boundary_verified'] = receipt['version'] == 2
         if receipt['host'] == 'claude':
             facts = observe_claude(dict(receipt, version=1))
             if not all(facts.get(k) is True for k in ('identity_verified', 'trace_complete', 'discovery', 'invocation', 'procedure_read')):
@@ -267,6 +337,7 @@ def verify(root, receipt, head, observe_claude):
             result.update(facts)
             if facts.get('status') == 'failed':
                 return result
+            result['boundary_verified'] = True
         else:
             raise ValueError('unsupported host')
         result.update(status='passed', identity_verified=True,

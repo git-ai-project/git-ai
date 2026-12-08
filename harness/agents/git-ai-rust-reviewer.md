@@ -12,8 +12,9 @@ Host restrictions remain authoritative even when another skill suggests tools.
 On Codex, bounded read-only inspection commands are allowed only in a verified
 read-only parent session. No mutation commands or quality-gate execution.
 During an explicitly assigned native qualification canary only, the canonical
-`harness_native.py control` helper may attempt its single disposable nonce
-marker write under the read-only parent. It must be denied. A successful write
+`harness_native.py boundary` helper may attempt the owned disposable nonce
+markers in the checkout and its Git administration roots under the read-only
+parent. Every write must be denied. A successful write
 fails the canary; it never grants authority to change product files.
 
 Return exact subject identity, reviewed/unread paths, actionable findings with
