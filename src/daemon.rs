@@ -831,7 +831,6 @@ fn trace_invocation_command_args(primary_command: Option<&str>, argv: &[String])
 fn is_read_only_poll(cmd: &crate::daemon::domain::NormalizedCommand) -> bool {
     let primary = cmd.primary_command.as_deref();
     if !matches!(primary, Some("config" | "reflog"))
-        || cmd.exit_code != 0
         || !cmd.observed_child_commands.is_empty()
         || !cmd.ref_changes.is_empty()
     {
@@ -841,11 +840,21 @@ fn is_read_only_poll(cmd: &crate::daemon::domain::NormalizedCommand) -> bool {
         [flag, _, args @ ..] if flag == "-C" => args,
         args => args,
     };
-    match (primary, args) {
-        (Some("config"), [name, action, key]) => {
-            name == "config" && action == "--get" && !key.starts_with('-') && !key.is_empty()
+    match (primary, cmd.exit_code, args) {
+        (Some("config"), 0 | 1, [name, action, key]) => {
+            use gix_config::{AsKey, parse::section};
+            name == "config"
+                && action == "--get"
+                && !key.starts_with('-')
+                && !key.is_empty()
+                // --get returns 1 for both missing and malformed keys.
+                && (cmd.exit_code == 0 || key.try_as_key().is_some_and(|key| {
+                    section::Name::try_from(key.section_name).is_ok()
+                        && section::ValueName::try_from(key.value_name).is_ok()
+                        && key.subsection_name.is_none_or(section::header::is_valid_subsection)
+                }))
         }
-        (Some("reflog"), [name, action]) => name == "reflog" && action == "show",
+        (Some("reflog"), 0, [name, action]) => name == "reflog" && action == "show",
         _ => false,
     }
 }

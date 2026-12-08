@@ -1476,6 +1476,27 @@ fn daemon_skips_read_only_polls_while_preserving_writes_and_pending_credit() {
         repo.git(&["config", "--get", "alias.ci"]).unwrap().trim(),
         "commit"
     );
+    let missing = "branch.feature/topic.merge";
+    for _ in 0..2 {
+        assert!(
+            repo.git(&["config", "--get", missing])
+                .unwrap_err()
+                .is_empty()
+        );
+    }
+    // Malformed keys also return 1. Keep errors, options and aliases observable.
+    assert!(
+        !repo
+            .git(&["config", "--get", "core.bad_key"])
+            .unwrap_err()
+            .is_empty()
+    );
+    repo.git(&["config", "--unset", missing]).unwrap_err();
+    repo.git(&["config", "--no-includes", "--get", missing])
+        .unwrap_err();
+    repo.git(&["config", "alias.lookup", "config --get"])
+        .unwrap();
+    repo.git(&["lookup", missing]).unwrap_err();
     repo.git(&["rev-parse", "HEAD"]).unwrap();
     repo.git(&["reflog", "show"]).unwrap();
     repo.git(&["reflog", "delete", "scratch@{0}"]).unwrap();
@@ -1486,13 +1507,20 @@ fn daemon_skips_read_only_polls_while_preserving_writes_and_pending_credit() {
     let entries = repo.daemon_completion_entries();
     let commands: Vec<_> = entries[baseline..]
         .iter()
-        .filter_map(|entry| entry.primary_command.as_deref())
-        .filter(|cmd| matches!(*cmd, "config" | "rev-parse" | "reflog"))
+        .filter_map(|entry| Some((entry.primary_command.as_deref()?, entry.exit_code?)))
+        .filter(|(cmd, _)| matches!(*cmd, "config" | "rev-parse" | "reflog"))
         .collect();
     assert_eq!(
         commands,
-        ["config", "reflog"],
-        "only writes need side effects"
+        [
+            ("config", 0), // set alias.ci
+            ("config", 1), // malformed key
+            ("config", 5), // failed unset
+            ("config", 1), // --no-includes
+            ("config", 0), // set alias.lookup
+            ("config", 1), // alias invocation
+            ("reflog", 0), // delete
+        ]
     );
 }
 
