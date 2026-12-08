@@ -729,6 +729,13 @@ impl PersistedWorkingLog {
     }
 
     pub fn observed_file_snapshot(&self) -> Result<HashMap<String, String>, GitAiError> {
+        self.observed_file_snapshot_from(&self.read_all_checkpoints()?)
+    }
+
+    pub(crate) fn observed_file_snapshot_from(
+        &self,
+        checkpoints: &[Checkpoint],
+    ) -> Result<HashMap<String, String>, GitAiError> {
         let initial = self.read_initial_attributions();
         let mut snapshot = HashMap::new();
 
@@ -744,10 +751,10 @@ impl PersistedWorkingLog {
             snapshot.insert(file_path.clone(), content);
         }
 
-        for checkpoint in self.read_all_checkpoints()? {
-            for entry in checkpoint.entries {
+        for checkpoint in checkpoints {
+            for entry in &checkpoint.entries {
                 let content = self.get_file_version(&entry.blob_sha)?;
-                snapshot.insert(entry.file, content);
+                snapshot.insert(entry.file.clone(), content);
             }
         }
 
