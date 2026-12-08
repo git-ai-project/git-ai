@@ -1,6 +1,6 @@
 ---
 name: git-ai-validate
-description: "Run existing Git AI Taskfile quality checks and revalidate the contribution preflight evidence for an exact checkout. Use for fmt, lint, test reports and stale evidence, not code implementation or independent diff review. Vérifier les contrôles et les preuves de validation Git AI."
+description: "Run existing Git AI Taskfile quality checks and revalidate the contribution preflight evidence for an exact checkout. Use for fmt, lint, test reports and stale evidence, not code implementation or independent diff review. Vérifie que le rapport de validation correspond encore au commit, contrôle les preuves, lance les contrôles Git AI."
 ---
 
 # Validate the exact checkout

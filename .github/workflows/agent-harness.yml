@@ -1,0 +1,42 @@
+name: Agent harness
+
+on:
+  pull_request:
+    paths:
+      - 'harness/**'
+      - '.agents/skills/**'
+      - '.claude/agents/**'
+      - '.claude/skills/**'
+      - '.codex/**'
+      - '.harness-generated.json'
+      - 'scripts/sync-ai.py'
+      - 'scripts/harness_eval.py'
+      - 'scripts/contribution_preflight.py'
+      - 'scripts/tests/**'
+      - '.github/workflows/agent-harness.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: stable
+      - uses: go-task/setup-task@01a4adf9db2d14c1de7a560f09170b6e0df736aa
+      - name: Check projections and regression tests
+        run: |
+          python -B scripts/sync-ai.py --check
+          python -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: Run reference routing and seeded controls
+        run: python -B scripts/harness_eval.py --output "$RUNNER_TEMP/harness-eval.json"

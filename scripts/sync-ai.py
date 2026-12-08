@@ -169,7 +169,11 @@ def expected_outputs(root):
             outputs[f'{host}/agents/{name}.{extension}'] = data.encode()
     outputs['.codex/config.toml'] = (
         '# Generated project roles. Models inherit; host authority is unchanged.\n'
-        '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n').encode()
+        '[agents]\nenabled = true\nmax_concurrent_threads_per_session = 3\n'
+        + ''.join('\n[agents.' + agent['name'] + ']\n'
+                  + 'description = ' + json.dumps(agent['description']) + '\n'
+                  + 'config_file = "agents/' + agent['name'] + '.toml"\n'
+                  for agent in manifest['agents'])).encode()
     inventory = {'version': 1, 'sources': sources,
                  'files': {p: digest(data) for p, data in sorted(outputs.items())}}
     outputs[INVENTORY] = (json.dumps(inventory, indent=2, sort_keys=True) + '\n').encode()

@@ -1,6 +1,6 @@
 ---
 name: git-ai-review
-description: "Independently review a frozen Git AI Rust diff, its callers and acceptance evidence. Use for read-only review and concrete findings, not implementing fixes or executing the quality gate. Relire un diff Git AI et signaler les défauts."
+description: "Independently review a frozen Git AI Rust diff, its callers and acceptance evidence. Use for read-only review and concrete findings, not implementing fixes or executing the quality gate. Revue indépendante, relis et analyse les risques de cette PR Rust, vérifie les appelants, signale les défauts sans modifier le code ni exécuter de tests."
 ---
 
 # Independent frozen-diff review

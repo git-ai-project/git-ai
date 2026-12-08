@@ -1,6 +1,6 @@
 ---
 name: git-ai-change
-description: "Implement or reproduce a scoped Git AI Rust bug using TestRepo and a red-green regression. Use for code changes and test-only reproducers, not independent review or validation-only requests. Corriger un bug Rust ou reproduire une régression Git AI."
+description: "Implement or reproduce a scoped Git AI Rust bug using TestRepo and a red-green regression. Use for code changes and test-only reproducers, not independent review or validation-only requests. Implémenter une correction sur les fichiers attribués, corriger un bug Rust ou reproduire une régression Git AI."
 ---
 
 # Scoped Git AI change

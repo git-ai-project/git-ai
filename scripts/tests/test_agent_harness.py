@@ -52,6 +52,8 @@ class GeneratorTests(unittest.TestCase):
         role = tomllib.loads((self.root / '.codex/agents/fixture-reviewer.toml').read_text())
         self.assertEqual(role['sandbox_mode'], 'read-only')
         self.assertIn('.agents/skills/fixture-review/SKILL.md', role['developer_instructions'])
+        registry = tomllib.loads((self.root / '.codex/config.toml').read_text())
+        self.assertEqual(registry['agents']['fixture-reviewer']['config_file'], 'agents/fixture-reviewer.toml')
         before = {p: p.stat().st_mtime_ns for p in self.root.rglob('*') if p.is_file()}
         self.assertEqual(self.run_sync('--write').returncode, 0)
         self.assertEqual(before, {p: p.stat().st_mtime_ns for p in before})
