@@ -9,6 +9,7 @@ use git_ai::commands::install_hooks::{
 };
 use std::collections::HashMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::process::Command;
 
 // ==============================================================================
@@ -253,7 +254,16 @@ fn plain_install_hooks_preserves_the_invoking_user_home() {
         .env("APPDATA", invoking_home.join("AppData").join("Roaming"))
         .env("LOCALAPPDATA", invoking_home.join("AppData").join("Local"));
 
-    let output = command.output().expect("run copied git-ai binary");
+    // A concurrent fork can inherit fs::copy's writable descriptor until exec.
+    // Linux rejects the launch with ETXTBSY before install-hooks runs.
+    let output = match command.output() {
+        Err(err) if cfg!(target_os = "linux") && err.kind() == ErrorKind::ExecutableFileBusy => {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            command.output()
+        }
+        result => result,
+    }
+    .expect("run copied git-ai binary");
     assert!(
         output.status.success(),
         "plain install-hooks failed: {}",
