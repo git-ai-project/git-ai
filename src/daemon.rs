@@ -52,7 +52,7 @@ use std::os::fd::{AsFd, AsRawFd};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, IntoRawHandle};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, mpsc};
 use tokio::time::Duration;
@@ -2934,6 +2934,12 @@ const COMMIT_FILE_TIMESTAMP_SNAPSHOT_WAIT: Duration = Duration::from_millis(500)
 const SESSION_EVENT_RECOVERY_PREFLIGHT_WAIT: Duration = Duration::from_secs(2);
 const SESSION_EVENT_RECOVERY_PREFLIGHT_POLL: Duration = Duration::from_millis(100);
 
+#[derive(Default)]
+struct DrainWaiters {
+    idle: Notify,
+    error: OnceLock<String>,
+}
+
 /// RAII registration of an in-flight family side-effect pass; see
 /// [`ActorDaemonCoordinator::begin_family_effect_guarded`].
 struct FamilyEffectGuard<'a> {
@@ -3087,6 +3093,8 @@ pub struct ActorDaemonCoordinator {
     /// Families with a scheduled-or-running coalesced drain task; see
     /// [`Self::schedule_family_drain`].
     scheduled_family_drains: Mutex<HashSet<String>>,
+    /// Only overlapping callers share wakeups and errors.
+    drain_waiters: Mutex<Weak<DrainWaiters>>,
     checkpoint_side_effect_semaphore: Semaphore,
     command_side_effect_semaphore: Semaphore,
     checkpoint_ingress_quota: Arc<CheckpointIngressQuota>,
@@ -3243,6 +3251,7 @@ impl ActorDaemonCoordinator {
             side_effect_errors_by_family: Mutex::new(HashMap::new()),
             side_effect_exec_locks: Mutex::new(HashMap::new()),
             scheduled_family_drains: Mutex::new(HashSet::new()),
+            drain_waiters: Mutex::default(),
             checkpoint_side_effect_semaphore: Semaphore::new(CHECKPOINT_FAMILY_DRAIN_CONCURRENCY),
             command_side_effect_semaphore: Semaphore::new(COMMAND_SIDE_EFFECT_CONCURRENCY),
             checkpoint_ingress_quota: Arc::new(CheckpointIngressQuota::new(
@@ -3717,6 +3726,13 @@ impl ActorDaemonCoordinator {
         if let Some(entry) = map.get_mut(family) {
             if *entry <= 1 {
                 map.remove(family);
+                if map.is_empty() {
+                    drop(map);
+                    let waiters = self.drain_waiters.lock().unwrap().upgrade();
+                    if let Some(waiters) = waiters {
+                        waiters.idle.notify_waiters();
+                    }
+                }
             } else {
                 *entry -= 1;
             }
@@ -3874,22 +3890,37 @@ impl ActorDaemonCoordinator {
         &self,
         family: &str,
     ) -> Result<Option<Duration>, GitAiError> {
-        let exec_lock = self.side_effect_exec_lock(family)?;
+        let failed = |e: &GitAiError| {
+            // Detach the group before waking it. A retry gets a fresh result.
+            let mut group = self.drain_waiters.lock().unwrap();
+            if let Some(waiters) = std::mem::take(&mut *group).upgrade() {
+                let _ = waiters.error.set(format!("{family}: {e}"));
+                waiters.idle.notify_waiters();
+            }
+        };
+        let exec_lock = self.side_effect_exec_lock(family).inspect_err(failed)?;
         let _guard = exec_lock.lock().await;
+        // Fence from before the first pop through failure recording (#2252).
+        let _family_effect = self.begin_family_effect_guarded(family);
         self.drain_ready_family_sequencer_entries_locked(family)
             .await
+            .inspect_err(failed)
+    }
+
+    fn queued_families(&self) -> Result<Vec<String>, GitAiError> {
+        let map = self
+            .family_sequencers_by_family
+            .lock()
+            .map_err(|_| GitAiError::Generic("family sequencer map lock poisoned".to_string()))?;
+        Ok(map
+            .iter()
+            .filter(|(_, state)| !state.entries.is_empty())
+            .map(|(family, _)| family.clone())
+            .collect())
     }
 
     async fn drain_all_ready_family_sequencers(self: &Arc<Self>) -> Result<(), GitAiError> {
-        let families = {
-            let map = self.family_sequencers_by_family.lock().map_err(|_| {
-                GitAiError::Generic("family sequencer map lock poisoned".to_string())
-            })?;
-            map.iter()
-                .filter(|(_, state)| !state.entries.is_empty())
-                .map(|(family, _)| family.clone())
-                .collect::<Vec<_>>()
-        };
+        let families = self.queued_families()?;
         let outcomes = stream::iter(families)
             .map(|family| async move {
                 let outcome = self.drain_ready_family_sequencer_entries(&family).await;
@@ -5830,6 +5861,7 @@ impl ActorDaemonCoordinator {
         let mut families = HashSet::new();
         for (family, git_dir, worktree) in targets {
             if self.family_has_pending_untraced_scan(&family, &git_dir)? {
+                self.schedule_family_drain(family);
                 continue;
             }
             let max_offset = head_reflog_len(&git_dir);
@@ -6042,28 +6074,25 @@ impl ActorDaemonCoordinator {
         &self,
         family: &str,
     ) -> Result<Option<Duration>, GitAiError> {
-        // Register the in-flight pass BEFORE popping entries: completion
-        // fences must never observe an empty sequencer with no registered
-        // pass while popped entries are about to execute (#2252).
-        let _family_effect = self.begin_family_effect_guarded(family);
-        let mut ready: Vec<(u64, FamilySequencerEntry)> = Vec::new();
+        // Freeze the ready prefix under the family execution lock. Leave
+        // unstarted work in the queue if a fence or permit fails mid-pass.
+        let mut ready = Vec::new();
         let mut fenced = None;
         {
-            let mut map = self.family_sequencers_by_family.lock().map_err(|_| {
+            let map = self.family_sequencers_by_family.lock().map_err(|_| {
                 GitAiError::Generic("family sequencer map lock poisoned".to_string())
             })?;
             if self.unadmitted_checkpoints.load(Ordering::Acquire) > 0 {
                 return Ok(None);
             }
-            let Some(state) = map.get_mut(family) else {
+            let Some(state) = map.get(family) else {
                 return Ok(None);
             };
-            while let Some(first_entry) = state.entries.first_entry() {
-                let slot = first_entry.get();
+            for (key, slot) in &state.entries {
                 let (entry_root_sid, entry_kind) = Self::sequencer_entry_identity(&slot.entry);
                 fenced = self.family_entry_blocked_by_prior_open_trace_root(
                     family,
-                    first_entry.key().started_at_ns,
+                    key.started_at_ns,
                     entry_root_sid,
                     slot.enqueued_at.elapsed(),
                     entry_kind,
@@ -6071,8 +6100,11 @@ impl ActorDaemonCoordinator {
                 if fenced.is_some() {
                     break;
                 }
-                let (order, slot) = first_entry.remove_entry();
-                ready.push((order.ordinal, slot.entry));
+                ready.push((
+                    *key,
+                    matches!(slot.entry, FamilySequencerEntry::Checkpoint { .. }),
+                    matches!(slot.entry, FamilySequencerEntry::UntracedCommitScan { .. }),
+                ));
             }
         }
 
@@ -6080,7 +6112,28 @@ impl ActorDaemonCoordinator {
             return Ok(fenced);
         }
 
-        for (order, ready_entry) in ready {
+        for (key, checkpoint, scan) in ready {
+            let (semaphore, kind) = if checkpoint {
+                (&self.checkpoint_side_effect_semaphore, "checkpoint")
+            } else {
+                (&self.command_side_effect_semaphore, "command")
+            };
+            let permit = semaphore
+                .acquire()
+                .await
+                .map_err(|_| GitAiError::Generic(format!("{kind} side-effect semaphore closed")))?;
+            // Resolve scan rules before removing work so a tick can retry a
+            // scan whose rules were temporarily unreadable.
+            let ignored = scan && self.untraced_fixup_ignore()?.ignores(family);
+            let order = key.ordinal;
+            let ready_entry = self
+                .family_sequencers_by_family
+                .lock()
+                .map_err(|_| GitAiError::Generic("family sequencer map lock poisoned".into()))?
+                .get_mut(family)
+                .and_then(|state| state.entries.remove(&key))
+                .expect("only the family execution lock holder removes entries")
+                .entry;
             // Per-family drains must be strictly serialized; overlapping or
             // order-regressing exec windows in a wltrace capture indicate a
             // broken exec-lock (see the GC held-lock eviction regression).
@@ -6109,13 +6162,6 @@ impl ActorDaemonCoordinator {
             });
             match ready_entry {
                 FamilySequencerEntry::ReadyCommand(command) => {
-                    let _side_effect_permit = self
-                        .command_side_effect_semaphore
-                        .acquire()
-                        .await
-                        .map_err(|_| {
-                            GitAiError::Generic("command side-effect semaphore closed".to_string())
-                        })?;
                     // Wrap the entire command + side-effect pipeline in catch_unwind
                     // so that a panic (e.g. from UTF-8 boundary issues in diff parsing)
                     // does not kill the daemon process.
@@ -6195,13 +6241,6 @@ impl ActorDaemonCoordinator {
                     applied,
                     mut commit_file_timestamp_snapshots,
                 } => {
-                    let _side_effect_permit = self
-                        .command_side_effect_semaphore
-                        .acquire()
-                        .await
-                        .map_err(|_| {
-                            GitAiError::Generic("command side-effect semaphore closed".to_string())
-                        })?;
                     let side_effect_result = {
                         let future = self.maybe_apply_side_effects_for_applied_command(
                             Some(family),
@@ -6250,16 +6289,9 @@ impl ActorDaemonCoordinator {
                     seed,
                     max_offset,
                 } => {
-                    let _side_effect_permit = self
-                        .command_side_effect_semaphore
-                        .acquire()
-                        .await
-                        .map_err(|_| {
-                            GitAiError::Generic("command side-effect semaphore closed".to_string())
-                        })?;
                     // The rules may have started ignoring this family after the
                     // pass was queued (a config change, a maintenance refresh).
-                    if self.untraced_fixup_ignore()?.ignores(family) {
+                    if ignored {
                         tracing::debug!(%family, "untraced fixup pass skipped: family is ignored");
                         continue;
                     }
@@ -6420,15 +6452,6 @@ impl ActorDaemonCoordinator {
 
                     let should_log_completion = true; // Always log for test sync
                     tracing::info!(kind = %checkpoint_kind_str, repo = %repo_wd, "checkpoint start");
-                    let checkpoint_side_effect_permit = self
-                        .checkpoint_side_effect_semaphore
-                        .acquire()
-                        .await
-                        .map_err(|_| {
-                            GitAiError::Generic(
-                                "checkpoint side-effect semaphore closed".to_string(),
-                            )
-                        })?;
                     let checkpoint_start = std::time::Instant::now();
                     let checkpoint_request = {
                         let future = async {
@@ -6475,7 +6498,7 @@ impl ActorDaemonCoordinator {
                             )))
                         }
                     };
-                    drop(checkpoint_side_effect_permit);
+                    drop(permit);
                     let checkpoint_duration_ms = checkpoint_start.elapsed().as_millis();
                     if result.is_ok() {
                         tracing::info!(
@@ -8374,7 +8397,7 @@ impl ActorDaemonCoordinator {
     /// Progress is logged every few seconds. Returns an `AwaitResult` describing
     /// whether the daemon was idle before the timeout and how much telemetry
     /// (if any) is still pending.
-    async fn await_completion(self: &Arc<Self>, timeout_secs: u64) -> AwaitResult {
+    async fn await_completion(self: &Arc<Self>, timeout_secs: u64) -> Result<AwaitResult, String> {
         use tokio::time::{Duration, Instant, timeout};
 
         let start = Instant::now();
@@ -8398,6 +8421,14 @@ impl ActorDaemonCoordinator {
             }
         };
 
+        let waiters = {
+            let mut group = self.drain_waiters.lock().unwrap();
+            group.upgrade().unwrap_or_else(|| {
+                let waiters = Arc::new(DrainWaiters::default());
+                *group = Arc::downgrade(&waiters);
+                waiters
+            })
+        };
         // Phase 1: wait for the trace-ingest and family-sequencer work side.
         while !self.is_shutting_down() {
             let now = Instant::now();
@@ -8425,21 +8456,13 @@ impl ActorDaemonCoordinator {
                 result.timed_out = true;
                 break;
             }
-            let remaining = deadline - now;
-
-            if timeout(remaining, self.drain_all_ready_family_sequencers())
-                .await
-                .is_err()
-            {
-                result.timed_out = true;
+            // Admission schedules drains. A cancellable caller must never pop entries.
+            // Enroll before observing work so we cannot miss the idle broadcast.
+            let idle = waiters.idle.notified();
+            let Some(retry) = self.await_retry(log_interval, &waiters.error)? else {
                 break;
-            }
-
-            if !self.has_pending_daemon_work() {
-                break;
-            }
-
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            let _ = tokio::time::timeout_at(deadline.min(now + retry), idle).await;
         }
 
         if self.is_shutting_down() {
@@ -8519,11 +8542,11 @@ impl ActorDaemonCoordinator {
         result.done = !result.timed_out
             && result.metrics_remaining == 0
             && result.notes_remaining == 0
-            && !self.has_pending_daemon_work();
-        result
+            && self.await_retry(log_interval, &waiters.error)?.is_none();
+        Ok(result)
     }
 
-    fn has_pending_daemon_work(&self) -> bool {
+    fn has_pending_ingress(&self) -> bool {
         if self.checkpoint_ingress_quota.outstanding().0 > 0 {
             return true;
         }
@@ -8535,22 +8558,43 @@ impl ActorDaemonCoordinator {
         {
             return true;
         }
-        if self.has_open_mutating_roots_holding_fence() {
-            return true;
+        self.has_open_mutating_roots_holding_fence()
+    }
+
+    fn await_retry(
+        self: &Arc<Self>,
+        log_interval: Duration,
+        failure: &OnceLock<String>,
+    ) -> Result<Option<Duration>, String> {
+        let ingress = self.has_pending_ingress();
+        // A pass can pop work or enqueue a follow-up. Snapshot both sides of
+        // that handoff before deciding we are idle. Never schedule under a lock.
+        let (active, queued) = {
+            let effects = self
+                .inflight_effects_by_family
+                .lock()
+                .map_err(|_| "inflight effects map lock poisoned")?;
+            let queued = self.queued_families().map_err(|e| e.to_string())?;
+            (!effects.is_empty(), queued)
+        };
+        if let Some(error) = failure.get() {
+            return Err(error.clone());
         }
-        if let Ok(map) = self.inflight_effects_by_family.lock()
-            && !map.is_empty()
-        {
-            return true;
-        }
-        if let Ok(map) = self.family_sequencers_by_family.lock() {
-            for state in map.values() {
-                if !state.entries.is_empty() {
-                    return true;
-                }
+        if queued.is_empty() {
+            if active {
+                return Ok(Some(log_interval));
+            }
+            if !ingress {
+                return Ok(None);
+            }
+        } else if self.unadmitted_checkpoints.load(Ordering::Acquire) == 0 {
+            // A failed pass can leave any family without an owner. Coalesce
+            // retries independently, even while another family is busy.
+            for family in queued {
+                self.schedule_family_drain(family);
             }
         }
-        false
+        Ok(Some(Duration::from_millis(50)))
     }
 
     fn outstanding_checkpoint_state(&self) -> (usize, usize) {
@@ -8656,7 +8700,10 @@ impl ActorDaemonCoordinator {
                         .map_err(GitAiError::from)
                 }),
             ControlRequest::Await { timeout_secs } => {
-                let result = self.await_completion(timeout_secs).await;
+                let result = match self.await_completion(timeout_secs).await {
+                    Ok(result) => result,
+                    Err(error) => return ControlResponse::err(error),
+                };
                 serde_json::to_value(result)
                     .map(|v| ControlResponse::ok(None, Some(v)))
                     .map_err(GitAiError::from)
@@ -11786,6 +11833,156 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn await_timeout_preserves_queued_commands_in_order() {
+        let logs = tempfile::tempdir().unwrap();
+        let mut coord = ActorDaemonCoordinator::new();
+        coord.test_completion_log_dir = Some(logs.path().to_owned());
+        let coord = Arc::new(coord);
+        let busy = coord
+            .command_side_effect_semaphore
+            .acquire_many(COMMAND_SIDE_EFFECT_CONCURRENCY as u32)
+            .await
+            .unwrap();
+        queue_three_adds(&coord);
+        // On this current-thread runtime await runs before the scheduled
+        // drain. Neither can execute the commands until we release the slots.
+        coord.schedule_family_drain("queued".into());
+        let wait = || coord.handle_control_request(ControlRequest::Await { timeout_secs: 1 });
+        let timed = wait().await.data.unwrap();
+        assert_eq!(timed["timed_out"], true);
+        assert_eq!(timed["done"], false);
+        let mut cancelled = Box::pin(wait());
+        assert!(futures::poll!(&mut cancelled).is_pending());
+        drop(cancelled);
+        assert!(coord.has_inflight_family_effects());
+        assert_eq!(fs::read_dir(logs.path()).unwrap().count(), 0);
+
+        drop(busy);
+        assert_eq!(wait().await.data.unwrap()["done"], true);
+        assert_eq!(completed_adds(&logs), [1, 2, 3]);
+    }
+
+    fn queue_three_adds(coord: &ActorDaemonCoordinator) {
+        use crate::daemon::domain::{AnalysisResult, AppliedCommand, CommandClass, SemanticEvent};
+        for seq in 1..=3 {
+            let mut cmd = test_rebase_command(&[], Vec::new());
+            cmd.primary_command = Some("add".into());
+            coord
+                .append_family_sequencer_entry(
+                    "queued",
+                    now_unix_nanos(),
+                    FamilySequencerEntry::AppliedSideEffects {
+                        applied: Box::new(AppliedCommand {
+                            analysis: AnalysisResult {
+                                class: CommandClass::Opaque,
+                                events: vec![SemanticEvent::OpaqueCommand],
+                                confidence: crate::daemon::domain::Confidence::High,
+                            },
+                            command: cmd,
+                            seq,
+                        }),
+                        commit_file_timestamp_snapshots: HashMap::new(),
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    fn completed_adds(logs: &tempfile::TempDir) -> Vec<u64> {
+        let log = fs::read_dir(logs.path()).unwrap().next().unwrap().unwrap();
+        fs::read_to_string(log.path())
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let entry: TestCompletionLogEntry = serde_json::from_str(line).unwrap();
+                assert_eq!(entry.status, "ok");
+                entry.seq
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn await_retries_only_unstarted_work_after_a_partial_drain() {
+        let logs = tempfile::tempdir().unwrap();
+        let mut coord = ActorDaemonCoordinator::new();
+        coord.test_completion_log_dir = Some(logs.path().to_owned());
+        coord.command_side_effect_semaphore = Semaphore::new(0);
+        let mut coord = Arc::new(coord);
+        queue_three_adds(&coord);
+        let mut drain = Box::pin(coord.drain_ready_family_sequencer_entries("queued"));
+        assert!(futures::poll!(&mut drain).is_pending());
+        // Queue behind the first add, ahead of the second.
+        let mut take = Box::pin(coord.command_side_effect_semaphore.acquire());
+        assert!(futures::poll!(&mut take).is_pending());
+        coord.command_side_effect_semaphore.add_permits(1);
+        let (result, ()) = tokio::join!(drain, async {
+            let _permit = take.await.unwrap();
+            coord.command_side_effect_semaphore.close();
+        });
+        assert!(result.is_err());
+        assert_eq!(completed_adds(&logs), [1]);
+        assert_eq!(
+            coord.family_sequencers_by_family.lock().unwrap()["queued"]
+                .entries
+                .len(),
+            2
+        );
+
+        Arc::get_mut(&mut coord)
+            .unwrap()
+            .command_side_effect_semaphore = Semaphore::new(1);
+        for _ in 0..2 {
+            assert!(coord.await_completion(1).await.unwrap().done);
+            assert_eq!(completed_adds(&logs), [1, 2, 3]);
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_awaits_report_a_failed_pass_but_a_later_attempt_recovers() {
+        for queue in [false, true] {
+            let coord = Arc::new(ActorDaemonCoordinator::new());
+            // Enroll both callers before the failed pass.
+            let active = coord.begin_family_effect_guarded("other");
+            let wait = || coord.handle_control_request(ControlRequest::Await { timeout_secs: 2 });
+            let mut first = Box::pin(wait());
+            let mut second = Box::pin(wait());
+            assert!(futures::poll!(&mut first).is_pending());
+            assert!(futures::poll!(&mut second).is_pending());
+            // A poisoned queue or execution lock fails before the entry is removed.
+            append_ready_rebase(&coord, "retry");
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _queue = queue.then(|| coord.family_sequencers_by_family.lock().unwrap());
+                let _execution = (!queue).then(|| coord.side_effect_exec_locks.lock().unwrap());
+                panic!("synthetic drain failure");
+            }));
+            assert!(
+                coord
+                    .drain_ready_family_sequencer_entries("retry")
+                    .await
+                    .is_err()
+            );
+            coord.family_sequencers_by_family.clear_poison();
+            coord.side_effect_exec_locks.clear_poison();
+            // A fresh caller retries every stranded queue while the previous
+            // callers still hold their failure and another family is busy.
+            append_ready_rebase(&coord, "independent");
+            let mut retry = Box::pin(wait());
+            assert!(futures::poll!(&mut retry).is_pending());
+            {
+                let scheduled = coord.scheduled_family_drains.lock().unwrap();
+                assert!(scheduled.contains("retry") && scheduled.contains("independent"));
+            }
+            drop(active);
+            for response in [first.await, second.await] {
+                assert!(!response.ok, "{response:?}");
+                assert!(response.error.unwrap().contains("poisoned"));
+            }
+            assert_eq!(retry.await.data.unwrap()["done"], true);
+            assert!(coord.queued_families().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn gc_keeps_held_family_exec_locks_and_evicts_only_idle_ones() {
         let coord = ActorDaemonCoordinator::new();
 
@@ -13408,12 +13605,12 @@ mod tests {
         let sid = alive_root_sid("idle");
         open_unattributed_commit_root(&coord, &sid);
         assert!(
-            coord.has_pending_daemon_work(),
+            coord.has_pending_ingress(),
             "a fresh open root without a reflog to consult is pending within the grace"
         );
         tokio::time::sleep(grace * 3).await;
         assert!(
-            !coord.has_pending_daemon_work(),
+            !coord.has_pending_ingress(),
             "an open root judged still running (a human at an editor) is not daemon work"
         );
 
@@ -13427,7 +13624,7 @@ mod tests {
                 .is_err(),
             "a finishing root's frames are queued: waits hold and await keeps it pending"
         );
-        assert!(coord.has_pending_daemon_work());
+        assert!(coord.has_pending_ingress());
     }
 
     #[tokio::test]

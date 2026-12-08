@@ -8819,6 +8819,33 @@ fn await_is_marked_beta_and_returns_promptly_when_idle() {
 }
 
 #[test]
+#[cfg(not(windows))]
+fn await_timeout_keeps_the_commit_behind_a_delayed_add() {
+    let repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_DELAY_SIDE_EFFECT_MS_FOR_COMMAND",
+        "add=650,commit=1800",
+    )]);
+    fs::write(repo.path().join("edit"), "pending edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "edit"]).unwrap();
+    repo.git_without_test_sync_for_test(&["add", "edit"], &[])
+        .unwrap();
+    wait_for_test_side_effect_delay_started(&repo);
+    repo.git_without_test_sync_for_test(&["commit", "-m", "edit"], &[])
+        .unwrap();
+    // Queue await behind add so its deadline falls during the commit.
+    let error = repo
+        .git_ai_without_pre_sync_for_test(&["await", "--timeout", "1"])
+        .unwrap_err();
+    assert!(error.contains("timed out"), "{error}");
+    repo.git_ai_without_pre_sync_for_test(&["await", "--timeout", "10"])
+        .unwrap();
+    // Observe the note before the assertion helper can synchronize the daemon.
+    repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).unwrap();
+    repo.filename("edit")
+        .assert_committed_lines(lines!["pending edit".ai()]);
+}
+
+#[test]
 fn await_rejects_zero_timeout() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::Dedicated);
 
