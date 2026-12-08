@@ -11,6 +11,8 @@ on:
       - '.harness-generated.json'
       - 'scripts/sync-ai.py'
       - 'scripts/harness_eval.py'
+      - 'scripts/harness_native.py'
+      - 'scripts/native_qualification.py'
       - 'scripts/contribution_preflight.py'
       - 'scripts/tests/**'
       - '.github/workflows/agent-harness.yml'

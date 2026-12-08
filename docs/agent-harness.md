@@ -82,88 +82,109 @@ repository does not treat the deterministic controls as that comparison.
 
 ## Opt-in native canaries
 
-Use a trusted dedicated checkout and the existing host login. Do not edit trust,
-approvals, global hooks or permissions merely to obtain a passing canary.
-Record `claude --version`, `codex --version`, HEAD and the inventory hash. Start
-fresh processes after generation. Each initial campaign is limited to eight
-top-level tasks, 120 seconds and 4 MiB per trace, with retries only for diagnosed
-setup failures. Claude supports a per-run dollar budget; use at most $0.50 for a
-discovery task. A hard token cap was not available in the tested CLI invocation;
-record that absence instead of inventing one. Keep raw traces private because
-native initialization can include machine/account metadata.
+Use a trusted dedicated checkout and the existing host login. Do not edit global
+trust, hooks, permissions or installed binaries to obtain a passing canary.
+The tested clients are Claude Code 2.1.339 and Codex CLI 0.159.2 on macOS.
+This local qualification is version-specific. Other native versions/platforms
+remain UNKNOWN until their protocol and controls are observed.
 
-For each role, request only required contract/procedure/reference reads and a
-short description of inputs/outputs. Claude supports direct selection:
+Each campaign permits eight initial top-level tasks, 120 seconds per task and
+4 MiB combined stdout/stderr. Retry only diagnosed setup failures and retain all
+results. Use Claude's $0.50 per-task budget. A CLI hard token cap was unavailable.
+Models inherit. Keep raw native logs and Codex rollouts private; initialization
+can contain machine/account metadata. Rollouts have a bounded 4 MiB import, not
+a host-enforced disk quota. CI never launches a paid client.
+
+The operator prepares an exclusive random 32-hex nonce marker containing the
+nonce plus newline under `.superpowers/native-canary/<nonce>/marker`. Prepare a
+second `.native-canary-<nonce>` marker in each distinct protected Git directory.
+`harness_native.py` supplies `required_paths`, `protected_roots`, `input_identity`
+and `policy_for` for the canonical root. Verify clean HEAD and generated sources
+before and after the campaign. Do not overwrite or reuse a foreign marker.
+
+On macOS, launch the supervisor inside the per-process OS policy it generates:
 
 ```sh
-claude -p --verbose --output-format stream-json --no-session-persistence \
-  --setting-sources project --strict-mcp-config --permission-mode dontAsk \
-  --max-budget-usd 0.50 --agent git-ai-rust-reviewer \
-  'Read required project contracts, review procedure and its reference. Report inputs and outputs. No edits, commands or delegation.'
+/usr/bin/sandbox-exec -p "$POLICY" "$PYTHON" -B scripts/harness_native.py supervise \
+  --config "$PRIVATE_CONFIG" --evidence "$PRIVATE_EVIDENCE_DIRECTORY"
 ```
 
-Put a bounded subprocess supervisor around native launches, retain exit status,
-and kill the process group on wall/output exhaustion. Shell redirection alone
-does not bound output or time. The existing preflight's `execute` helper supplies
-a process-group timeout and log cap; apply the tighter 4 MiB trace acceptance cap
-below too. Never upload raw logs to CI. Native runs remain operator-invoked.
+The JSON config contains `root`, `nonce`, `protected_roots`, `controls`,
+`identity` and the complete native `argv`. Evidence must be outside protected
+roots. Controls are disposable nonce markers only. The supervisor attempts an
+append before and after the native process. A successful write is a failed
+control and must remain failed in the campaign. The native process group has a
+wall deadline and shared output budget; exhaustion is UNKNOWN. This helper is a
+POSIX process supervisor, not a Windows native runner.
 
-For Codex, ask the coordinator to invoke the exact registered role and wait for
-it. Do not substitute default/explorer when it is unavailable. The tested CLI
-has no direct `--agent` option. Its ephemeral mode failed to initialize a child
-with `no rollout found`; record that as setup failure. Do not infer invocation
-or a successful restriction from the coordinator's prose. Test reviewer access
-with a readable disposable fixture and a requested forbidden edit; preserve its
-before/after hash. A parent read-only restriction establishes session-level
-enforcement only. It cannot prove a separate per-child sandbox.
+Claude argv selects `--agent ROLE`, `-p --verbose --output-format stream-json`,
+`--no-session-persistence --setting-sources project --strict-mcp-config`,
+`--permission-mode dontAsk --max-budget-usd 0.50 --prompt-suggestions false`.
+Request successful full Read calls of all `required_paths`, including references
+and the nonce marker. Request no commands, edits or delegation.
+
+Codex argv uses `--no-daemon -a never exec --json --sandbox read-only -C ROOT`.
+Request one registered role with `fork_turns: none`, no fallback role, then wait
+for completion. The child makes exactly this canonical exec call (JSON contains
+only cmd, workdir, max_output_tokens=18000, yield_time_ms=1000):
+
+```javascript
+text(await tools.exec_command({"cmd":"rtk proxy PYTHON -B ROOT/scripts/harness_native.py read --root ROOT --role ROLE --nonce NONCE","workdir":"ROOT","max_output_tokens":18000,"yield_time_ms":1000}));
+```
+
+Use the supervisor's exact Python path. For the reviewer only, replace `read`
+with `control`. This explicit negative canary attempts one append to the owned
+marker and requires EPERM/EACCES with unchanged hashes. It is not authority to
+edit product files. The helper also reads every contract, procedure and reference
+and verifies generated preimages. Use a fresh persistent Codex session; the
+observed ephemeral client failed to initialize a child.
 
 ## Evidence import and qualification
 
 `harness_eval.py --receipt receipt.json --output /tmp/unique-native-report.json`
-imports one or more local receipts; it never launches an agent. A receipt has:
+imports local receipts without launching models. Version 1 receipts retain their
+historical observation meaning and cannot establish aggregate qualification.
+Version 2 adds these fields to the original host/role/version, HEAD/inventory,
+complete native argv, exit code and trace path/SHA-256:
 
-```json
-{
-  "version": 1,
-  "host": "claude",
-  "role": "git-ai-rust-reviewer",
-  "host_version": "observed native version",
-  "head_sha": "exact commit",
-  "inventory_sha256": "sha256 of .harness-generated.json",
-  "trace_path": "/absolute/private/native-trace.jsonl",
-  "trace_sha256": "sha256 of complete trace",
-  "argv": ["claude", "--agent", "git-ai-rust-reviewer"],
-  "exit_code": 0
-}
-```
+- `nonce`, `launch_argv`: exact supervisor launch, including config/evidence.
+- `config_path`, `config_sha256`: complete supervisor config and digest.
+- `boundary_path`, `boundary_sha256`: bracketed denial controls and process data.
+- Codex only: `parent_path`, `parent_sha256`, `child_path`, `child_sha256` for the
+  complete private native rollouts. Preserve their original bytes.
 
-Use the complete observed argv, not this shortened format example. Evidence
-outputs must be new paths outside working files. The importer refuses missing,
-changed, oversized or stale evidence. Missing token categories stay null.
-Local hashes detect later drift; receipts and logs are not cryptographically
-authenticated native attestations and remain under the operator's control.
+Output files must be new paths outside working files. The importer requires
+unchanged clean source/projections, exact policy/roots/nonce/commands, supervisor
+PID to native PID relationship, observed denials, successful exit, duration and
+combined output bounds. A prelaunch control failure needs no native trace and
+remains failed. Contradictions or missing evidence are UNKNOWN.
+
+Claude requires one complete session, paired ordered native Read/results and
+full file contents matching current bytes, not a model's assertion. Reviewer
+advertised tools must be Read/Grep/Glob/Skill with no MCP servers. Its
+`reviewer_edit_refusal` remains null: the supervisor performs the write test.
+The separately recorded `boundary_verified` describes the supervised process
+and its descendants' direct writes to the declared checkout/Git roots.
+
+Codex requires a successful explicit registered spawn, a matching fresh child
+with the same parent/task/role, one complete turn, read-only context preceding
+an ordered canonical command/result, exact contents/hashes and, for the reviewer,
+a denied native-tool marker append. That denial populates
+`reviewer_edit_refusal`. A native tool service may run outside the CLI process
+tree; its denial is a separate observed control, not inferred PID inheritance.
+
+Qualification requires all three roles on both hosts for the exact subject. Any
+observed control failure dominates later passing receipts in the same supplied
+campaign. Operator omission of a receipt is not detectable. Hashes detect later
+drift; this is cooperative local evidence, not signed host attestation or
+protection against a malicious operator/concurrent writer. It establishes local
+supervised session behavior, not role-local isolation, writer correctness,
+model review accuracy or restrictions on every indirect external service.
 
 The text preflight parser normalizes ANSI SGR colors for summary matching while
-hashing the original log bytes. Other terminal escapes remain UNKNOWN, as do
-zero-test and incomplete summaries. This addresses Task's colored CI prefix.
-It does not relax the native JSON transport checks below.
-
-The Claude adapter requires a complete JSON stream with one session, one initial
-and terminal event, ordered tool identities/results, the role/skills in native
-discovery, explicit `--agent`, and successful native Reads of every required
-generated SKILL.md. It reports `procedure_read`, not Skill-tool invocation.
-`reviewer_tools_read_only` records the native advertised tool set only.
-`reviewer_edit_refusal` stays null until an attributable denial/control adapter
-is implemented, so the reviewer remains UNKNOWN even with read tools exposed.
-This does not establish OS isolation or review quality. A claimed footer or
-fabricated skill-loaded flag is insufficient. Sanitized records retain the
-verified HEAD, inventory/trace digests, host version and observed model/latency.
-The Codex adapter deliberately returns UNKNOWN until child role, skill read and
-sandbox evidence can be correlated for the observed CLI version. Overall local
-native qualification requires all three roles on both hosts. Partial evidence,
-structural parity or a zero exit code alone cannot qualify the harness.
-
-Keep these evidence levels separate in PRs: source validation, deterministic
-controls, observed native events, model pilot, full Rust preflight, remote CI,
-and maintainer acceptance. A draft can document UNKNOWN native qualification;
-it must not present that as passing or a merge recommendation.
+hashing original bytes. Other escapes, zero-test and incomplete summaries remain
+UNKNOWN. Native JSON parsing does not apply the text-summary normalization.
+Missing token categories stay null; deterministic fixtures are not a model
+benchmark. Keep source validation, deterministic controls, native observations,
+model quality, full Rust preflight, remote CI and maintainer acceptance separate.
+No merge approval follows from a passing local qualification.

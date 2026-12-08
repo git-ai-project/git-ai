@@ -6,7 +6,8 @@ description: "Independently review a frozen Git AI Rust diff, its callers and ac
 # Independent frozen-diff review
 
 Inputs: repository, base SHA, HEAD SHA, diff digest, assigned paths and criterion.
-The coordinator prepares the diff for a reviewer without shell authority.
+The coordinator prepares the diff and its identity. Codex may use bounded
+read-only inspection commands only in a verified read-only parent session.
 
 1. Check the supplied identity and read the complete assigned diff. Done when
    every path is marked reviewed or unread; missing identity means UNKNOWN.
@@ -20,5 +21,7 @@ The coordinator prepares the diff for a reviewer without shell authority.
    Done when the coordinator can bind it to the exact subject. Do not edit,
    run checks, publish, or turn static evidence into a runtime success claim.
 
-Code changes belong to git-ai-change. Command execution belongs to the
-coordinator using git-ai-validate, never to this read-only reviewer.
+Code changes belong to git-ai-change. Quality checks, builds and mutation
+commands belong to the coordinator using git-ai-validate. The reviewer may
+only inspect existing evidence and files using its host's read-only tools.
+The explicit native-canary marker control is separate from a product review.

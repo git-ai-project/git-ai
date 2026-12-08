@@ -124,6 +124,9 @@ def fixture_results(root):
 
 
 def native_evidence(root, receipt, head):
+    if isinstance(receipt, dict) and receipt.get('version') == 2:
+        return module('native_qualification').verify(root, receipt, head,
+            lambda legacy: native_evidence(root, legacy, head))
     if not isinstance(receipt, dict):
         return {'status': 'UNKNOWN', 'reason': 'native receipt must be an object'}
     result = {'status': 'UNKNOWN', 'host': receipt.get('host'), 'role': receipt.get('role'),
@@ -131,6 +134,7 @@ def native_evidence(root, receipt, head):
               'reviewer_tools_read_only': None, 'reviewer_edit_refusal': None,
               'identity': {k: receipt.get(k) for k in ('head_sha', 'inventory_sha256', 'trace_sha256', 'host_version')},
               'identity_verified': False,
+              'trace_complete': False,
               'model': None, 'duration_ms': None,
               'usage': {k: None for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_write_input_tokens')}}
     try:
@@ -212,6 +216,7 @@ def native_evidence(root, receipt, head):
                                 ('cache_write_input_tokens', 'cache_creation_input_tokens')]:
                 value = usage.get(source)
                 result['usage'][key] = value if type(value) is int and value >= 0 else None
+            result['trace_complete'] = True
         elif receipt['host'] == 'codex':
             # Do not infer native role invocation from an agent_message string.
             result['reason'] = 'Codex child-role trace adapter not yet qualified for this CLI version'
@@ -235,10 +240,12 @@ def native_evidence(root, receipt, head):
 
 def qualification(evidence):
     required = {(host, role) for host in ('claude', 'codex') for role in ROLES}
-    passed = {(e.get('host'), e.get('role')) for e in evidence if e.get('status') == 'passed'}
+    passed = {(e.get('host'), e.get('role')) for e in evidence if e.get('status') == 'passed'
+              and e.get('identity_verified') is True and e.get('boundary_verified') is True}
     missing = sorted(required - passed)
-    return {'status': 'passed' if not missing else 'UNKNOWN', 'missing': missing,
-            'scope': 'local native evidence, not cryptographic attestation or merge approval'}
+    failed = any(e.get('status') == 'failed' for e in evidence)
+    return {'status': 'failed' if failed else ('passed' if not missing else 'UNKNOWN'), 'missing': missing,
+            'scope': 'local supervised native sessions; not role-local isolation, model quality, attestation or merge approval'}
 
 
 def main():
