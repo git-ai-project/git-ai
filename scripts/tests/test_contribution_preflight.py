@@ -64,10 +64,20 @@ if mode == 'oversized' and step == 'lint':
         sys.stdout.flush()
 if step == 'test':
     count = 0 if mode in ('zero', 'ansi-zero') else 2
+    if mode == 'ansi':
+        print('contrôle validé')
     if mode.startswith('ansi'):
         print('\\x1b[0m', end='')
     if mode == 'cursor':
         print('\\x1b[2J')
+    if mode == 'c1-cursor':
+        print('\\u009b2J')
+    if mode == 'raw-c1-cursor':
+        sys.stdout.buffer.write(b'\\x9b2J\\n')
+    if mode == 'invalid-byte':
+        sys.stdout.buffer.write(b'\\xff\\n')
+    if mode == 'backspace':
+        print('\\b')
     if '--skip' in sys.argv:
         count = 1
     if mode in ('partial', 'ansi-partial'):
@@ -121,7 +131,7 @@ if step == 'test':
         self.assertEqual(self.run_preflight('--verify', str(path)).returncode, 0)
 
     def test_terminal_controls_cannot_hide_incomplete_runs(self):
-        for mode in ('ansi-partial', 'ansi-zero', 'cursor'):
+        for mode in ('ansi-partial', 'ansi-zero', 'cursor', 'c1-cursor', 'raw-c1-cursor', 'invalid-byte', 'backspace'):
             with self.subTest(mode=mode):
                 result = self.run_preflight(mode=mode)
                 self.assertNotEqual(result.returncode, 0)

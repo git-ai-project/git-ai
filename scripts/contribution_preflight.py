@@ -125,9 +125,15 @@ def log_evidence(log, is_test):
     result = {'status': 'passed', 'sha256': digest(data)}
     # Task can emit an SGR reset immediately before a captured test summary.
     # Parse its displayed text while retaining the complete raw-byte digest.
-    output = ANSI_SGR.sub('', data.decode(errors='replace'))
-    if '\x1b' in output:
-        result.update(status='unknown', reason='unsupported terminal escape in output')
+    try:
+        output = ANSI_SGR.sub('', data.decode('utf-8'))
+    except UnicodeDecodeError:
+        result.update(status='unknown', reason='output is not valid UTF-8')
+        if is_test:
+            result['tests_passed'] = 0
+        return result
+    if any((ord(c) < 32 and c not in '\t\r\n') or 127 <= ord(c) <= 159 for c in output):
+        result.update(status='unknown', reason='unsupported terminal control in output')
     if re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
         result.update(status='unknown', reason='output reports truncation')
     if is_test:
