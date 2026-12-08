@@ -3350,9 +3350,17 @@ impl ActorDaemonCoordinator {
         >,
         unknown_by_file: &crate::authorship::attribution_recovery::UnknownLinesByFile,
     ) {
-        if unknown_by_file.is_empty() {
+        // Timestamp lookup only prepares a sweep. Stored events and commit
+        // metadata are checked separately even when no sweep can run.
+        if unknown_by_file.is_empty()
+            || self.stream_worker.is_none()
+            || !config::Config::get().get_feature_flags().transcript_sweep
+        {
             return;
         }
+        let Some(target_repo_url) = crate::repo_url::resolve_repo_url_from_repo(repo) else {
+            return;
+        };
         let unknown_files = unknown_by_file
             .keys()
             .map(String::as_str)
@@ -3400,10 +3408,6 @@ impl ActorDaemonCoordinator {
         }
         timestamps.sort_unstable();
         timestamps.dedup();
-
-        let Some(target_repo_url) = crate::repo_url::resolve_repo_url_from_repo(repo) else {
-            return;
-        };
 
         let candidate_check = || {
             crate::authorship::attribution_recovery::matching_session_event_candidate_exists(
