@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import shutil
 import signal
 import stat
@@ -17,6 +18,7 @@ import tempfile
 import time
 
 VERSION = 1
+MAX_LOG_BYTES = 64 * 1024 * 1024
 HARNESS_ROOT = Path(__file__).resolve().parent.parent
 HARNESS_FILES = ('scripts/contribution_preflight.py',
                  'scripts/tests/test_contribution_preflight.py',
@@ -111,37 +113,78 @@ def plan(task, filters):
     return commands
 
 
+def log_evidence(log, is_test):
+    info = log.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_LOG_BYTES:
+        raise ValueError('log is not a regular file within the output limit')
+    with log.open('rb') as stream:
+        data = stream.read(MAX_LOG_BYTES + 1)
+    if len(data) > MAX_LOG_BYTES:
+        raise ValueError('log exceeds output limit')
+    result = {'status': 'passed', 'sha256': digest(data)}
+    output = data.decode(errors='replace')
+    if re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
+        result.update(status='unknown', reason='output reports truncation')
+    if is_test:
+        summaries = [SUMMARY.fullmatch(line) for line in output.splitlines(keepends=True)
+                     if line.startswith('test result:')]
+        result['tests_passed'] = sum(int(match[1]) for match in summaries if match)
+        if not result['tests_passed'] or not all(summaries):
+            result.update(status='unknown', reason='no complete nonzero passing Rust test summary')
+    return result
+
+
 def execute(command, repo, directory, number, timeout):
     log = directory / ('%02d.log' % number)
     result = {'command': command, 'status': 'unknown', 'log': log.name}
     start = time.monotonic()
     with log.open('xb') as stream:
         try:
-            process = subprocess.Popen(command, cwd=repo, stdout=stream, stderr=subprocess.STDOUT,
+            process = subprocess.Popen(command, cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                        start_new_session=True)
             try:
-                result['exit_code'] = process.wait(timeout=timeout)
+                written = 0
+                while True:
+                    remaining = timeout - (time.monotonic() - start)
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    if not select.select([process.stdout], [], [], remaining)[0]:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        remaining = timeout - (time.monotonic() - start)
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(command, timeout)
+                        result['exit_code'] = process.wait(timeout=remaining)
+                        break
+                    room = MAX_LOG_BYTES - written
+                    stream.write(chunk[:room])
+                    written += min(len(chunk), room)
+                    if len(chunk) > room:
+                        result['reason'] = 'output limit exceeded, process group killed'
+                        break
             except (subprocess.TimeoutExpired, KeyboardInterrupt):
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
                 result['reason'] = 'timed out or interrupted, process group killed'
+            finally:
+                if 'exit_code' not in result:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait()
+                process.stdout.close()
         except OSError:
             result['reason'] = 'could not start command'
     result['seconds'] = round(time.monotonic() - start, 3)
-    result['sha256'] = file_digest(log)
+    evidence = log_evidence(log, command[1] == 'test')
+    result['sha256'] = evidence['sha256']
     if 'exit_code' in result:
         result['status'] = 'passed' if result['exit_code'] == 0 else 'failed'
     # Parse complete on-disk output, never a terminal excerpt or a Task exit alone.
-    output = log.read_text(errors='replace')
-    if result['status'] == 'passed' and re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
-        result.update(status='unknown', reason='output reports truncation')
+    if result['status'] == 'passed':
+        result.update(evidence)
     if command[1] == 'test':
-        summaries = [SUMMARY.fullmatch(line) for line in output.splitlines(keepends=True)
-                     if line.startswith('test result:')]
-        result['tests_passed'] = sum(int(match[1]) for match in summaries if match)
-        if result['status'] == 'passed' and (not result['tests_passed'] or
-                                            not all(summaries)):
-            result.update(status='unknown', reason='no complete nonzero passing Rust test summary')
+        result['tests_passed'] = evidence['tests_passed']
     return result
 
 
@@ -162,10 +205,13 @@ def verify(report_path, repo):
         if step['status'] != 'passed' or step['exit_code'] != 0:
             raise ValueError('step did not pass')
         log = report_path.parent / step['log']
-        if log.parent != report_path.parent or file_digest(log) != step['sha256']:
+        if log.parent != report_path.parent:
             raise ValueError('log missing or changed')
-        if step['command'][1] == 'test' and not step['tests_passed']:
-            raise ValueError('zero tests')
+        evidence = log_evidence(log, step['command'][1] == 'test')
+        if evidence['sha256'] != step['sha256'] or evidence['status'] != 'passed':
+            raise ValueError('log missing, changed or inconsistent with a passing check')
+        if step['command'][1] == 'test' and evidence['tests_passed'] != step['tests_passed']:
+            raise ValueError('test count does not match log')
     # A second snapshot detects changes during revalidation too.
     if snapshot(repo) != report['after']:
         raise ValueError('Git inputs changed during revalidation')

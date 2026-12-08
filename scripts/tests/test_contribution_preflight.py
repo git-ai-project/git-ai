@@ -1,4 +1,6 @@
 """Behavior tests use real Git and Task, with tiny deterministic task bodies."""
+import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -6,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'contribution_preflight.py'
@@ -55,6 +58,10 @@ if mode == 'fail' and step == 'lint':
     sys.exit(7)
 if mode == 'timeout' and step == 'lint':
     time.sleep(20)
+if mode == 'oversized' and step == 'lint':
+    for _ in range(1025):
+        sys.stdout.write('x' * 65536)
+        sys.stdout.flush()
 if step == 'test':
     count = 0 if mode == 'zero' else 2
     if '--skip' in sys.argv:
@@ -222,6 +229,63 @@ if step == 'test':
         self.assertNotEqual(result.returncode, 0)
         _, report = self.report(result)
         self.assertEqual(report['status'], 'unknown')
+
+    def test_output_limit_stops_command_without_passing_evidence(self):
+        result = self.run_preflight(mode='oversized')
+        self.assertNotEqual(result.returncode, 0)
+        path, report = self.report(result)
+        step = report['steps'][1]
+        self.assertEqual(step['status'], 'unknown')
+        self.assertIn('output limit', step['reason'])
+        self.assertLessEqual((path.parent / step['log']).stat().st_size, 64 * 1024 * 1024)
+        self.assertEqual(report['steps'][-1]['reason'], 'not run')
+
+    def test_verify_recomputes_summary_and_truncation_from_logs(self):
+        for content in (
+            'Warning: output truncated\n',
+            'test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n',
+            'test result: ok. 99 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n',
+        ):
+            with self.subTest(content=content):
+                path, report = self.report(self.run_preflight())
+                step = report['steps'][-1]
+                log = path.parent / step['log']
+                log.write_text(content)
+                step['sha256'] = hashlib.sha256(log.read_bytes()).hexdigest()
+                path.write_text(json.dumps(report))
+                self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_verify_rejects_symlink_logs(self):
+        path, report = self.report(self.run_preflight())
+        log = path.parent / report['steps'][-1]['log']
+        outside = self.root / 'external.log'
+        outside.write_bytes(log.read_bytes())
+        log.unlink()
+        log.symlink_to(outside)
+        self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_verify_rejects_oversized_logs(self):
+        path, report = self.report(self.run_preflight())
+        step = report['steps'][-1]
+        log = path.parent / step['log']
+        with log.open('wb') as stream:
+            stream.truncate(64 * 1024 * 1024 + 1)
+        step['sha256'] = hashlib.sha256(log.read_bytes()).hexdigest()
+        path.write_text(json.dumps(report))
+        self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_closed_output_does_not_restart_the_command_deadline(self):
+        spec = importlib.util.spec_from_file_location('preflight', SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        started = time.monotonic()
+        result = module.execute(
+            [sys.executable, '-c',
+             'import os,time;time.sleep(1.5);os.close(1);os.close(2);time.sleep(20)'],
+            self.repo, self.root, 1, 2)
+        self.assertEqual(result['status'], 'unknown')
+        self.assertIn('timed out', result['reason'])
+        self.assertLess(time.monotonic() - started, 3)
 
     def test_prerequisite_versions_use_target_checkout(self):
         tools = self.root / 'tools'
