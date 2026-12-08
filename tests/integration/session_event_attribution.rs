@@ -1077,3 +1077,53 @@ fn test_commit_metadata_recovery_ignores_ambiguous_identity_markers() {
         );
     }
 }
+
+#[rstest::rstest]
+#[case::no_remote(None)]
+#[case::no_worker(Some("GIT_AI_TRANSCRIPT_STREAMING"))]
+#[case::no_sweep(Some("GIT_AI_TRANSCRIPT_SWEEP"))]
+fn unavailable_sweep_skips_timestamp_lookup(#[case] disabled: Option<&str>) {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("spawns");
+    let mut env = vec![("GIT_AI_SPAWN_LOG", log.to_str().unwrap())];
+    if let Some(flag) = disabled {
+        env.push((flag, "false"));
+    }
+    let repo = TestRepo::new_with_daemon_env(&env);
+    if disabled.is_some() {
+        repo.git(&[
+            "remote",
+            "add",
+            "origin",
+            "https://example.invalid/test/project",
+        ])
+        .unwrap();
+    }
+    let mut file = repo.filename("Program.cs");
+    let path = repo.path().join("Program.cs");
+    fs::write(&path, "base\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "Program.cs"])
+        .unwrap();
+    repo.stage_all_and_commit("Initial").unwrap();
+    file.assert_committed_lines(lines!["base".human()]);
+
+    fs::write(&path, "base\nadded\n").unwrap();
+    fs::write(&log, "").unwrap();
+    let note = repo
+        .stage_all_and_commit("Edit\n\nClaude-Session: example")
+        .unwrap()
+        .authorship_log;
+    let calls = fs::read_to_string(log).unwrap();
+    file.assert_committed_lines(lines!["base".human(), "added".ai()]);
+    assert!(
+        note.metadata
+            .sessions
+            .values()
+            .any(|s| s.agent_id.tool == "claude")
+    );
+    // Rename detection may use diff-tree. No second file listing for a sweep.
+    assert!(
+        calls.lines().filter(|s| *s == "diff-tree").count() <= 1,
+        "{calls}"
+    );
+}
