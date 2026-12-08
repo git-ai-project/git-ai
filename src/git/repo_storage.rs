@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 
 pub const MAX_CHECKPOINTS_JSONL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -57,18 +57,13 @@ impl RepoStorage {
     }
 
     fn for_ai_dir(ai_dir: &Path, repo_workdir: &Path) -> Result<RepoStorage, GitAiError> {
-        let working_logs_dir = ai_dir.join("working_logs");
-        let logs_dir = ai_dir.join("logs");
-
-        let config = RepoStorage {
+        // Discovery only needs paths. Writers create their own parent directories.
+        Ok(Self {
             ai_dir: ai_dir.to_path_buf(),
             repo_workdir: repo_workdir.to_path_buf(),
-            working_logs: working_logs_dir,
-            logs: logs_dir,
-        };
-
-        config.ensure_config_directory()?;
-        Ok(config)
+            working_logs: ai_dir.join("working_logs"),
+            logs: ai_dir.join("logs"),
+        })
     }
 
     #[doc(hidden)]
@@ -90,12 +85,12 @@ impl RepoStorage {
         self.working_logs.join(sha).exists()
     }
 
+    /// Opening a missing working log must not create an empty log to archive.
     pub fn working_log_for_base_commit(
         &self,
         sha: &str,
     ) -> Result<PersistedWorkingLog, GitAiError> {
         let working_log_dir = self.working_logs.join(sha);
-        fs::create_dir_all(&working_log_dir)?;
         let canonical_workdir = self
             .repo_workdir
             .canonicalize()
@@ -137,6 +132,12 @@ impl RepoStorage {
             if !cfg!(debug_assertions) {
                 self.prune_expired_old_working_logs();
             }
+        } else if !cfg!(debug_assertions)
+            && let Ok(root) = fs::metadata(&self.working_logs)
+            && root.is_dir()
+        {
+            // A commit without a parent log can still have older archives to expire.
+            self.prune_old_working_logs(root.modified().ok());
         }
         Ok(())
     }
@@ -149,11 +150,30 @@ impl RepoStorage {
     /// Errors are intentionally swallowed so pruning never breaks the commit flow.
     #[doc(hidden)]
     pub fn prune_expired_old_working_logs(&self) {
+        self.prune_old_working_logs(None);
+    }
+
+    fn prune_old_working_logs(&self, dir_modified: Option<SystemTime>) {
+        // Only reuse scans for commits without a log. A new directory entry
+        // or the earliest archive expiry invalidates the result.
+        type ScanTimes = HashMap<PathBuf, (SystemTime, u64)>;
+        static SCANS: LazyLock<Mutex<ScanTimes>> = LazyLock::new(Mutex::default);
+
         let now_secs = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
+        if let Some(modified) = dir_modified
+            && let Ok(scans) = SCANS.lock()
+            && let Some(&(previous, due)) = scans.get(&self.working_logs)
+            && modified == previous
+            && now_secs < due
+        {
+            return;
+        }
+        // Also retry within an hour for marker edits or coarse directory mtimes.
+        let mut next_scan = now_secs + 3600;
         let entries = match fs::read_dir(&self.working_logs) {
             Ok(e) => e,
             Err(_) => return,
@@ -182,7 +202,19 @@ impl RepoStorage {
             if now_secs.saturating_sub(archived_at) >= Self::OLD_WORKING_LOG_RETENTION_SECS {
                 tracing::debug!("Pruning expired old working log: {}", name_str);
                 let _ = fs::remove_dir_all(&dir_path);
+            } else {
+                next_scan =
+                    next_scan.min(archived_at.saturating_add(Self::OLD_WORKING_LOG_RETENTION_SECS));
             }
+        }
+
+        if let Some(modified) = dir_modified
+            && let Ok(mut scans) = SCANS.lock()
+        {
+            if scans.len() >= 64 {
+                scans.clear();
+            }
+            scans.insert(self.working_logs.clone(), (modified, next_scan));
         }
     }
 
@@ -347,8 +379,7 @@ impl PersistedWorkingLog {
         }
 
         // Clear checkpoints by truncating the JSONL file
-        let checkpoints_file = self.checkpoints_file();
-        fs::write(&checkpoints_file, "")?;
+        self.write_all_checkpoints(&[])?;
 
         // Clear INITIAL attributions file so stale attributions from a
         // previous working state do not persist across resets
@@ -691,6 +722,19 @@ impl PersistedWorkingLog {
             format!("count={}", checkpoints.len())
         });
         let checkpoints_file = self.checkpoints_file();
+        if checkpoints.is_empty() {
+            // Clear an existing file without creating one for an absent log.
+            return match fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&checkpoints_file)
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            };
+        }
+        fs::create_dir_all(&self.dir)?;
         let mut output = BufWriter::new(fs::File::create(&checkpoints_file)?);
 
         for checkpoint in checkpoints {
@@ -838,6 +882,7 @@ impl PersistedWorkingLog {
         };
 
         let json = serde_json::to_string_pretty(&initial_data)?;
+        fs::create_dir_all(&self.dir)?;
         fs::write(&self.initial_file, json)?;
 
         Ok(())

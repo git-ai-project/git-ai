@@ -67,7 +67,30 @@ fn expected_worktree_storage_prefix(main_repo_root: &Path) -> PathBuf {
 }
 
 fn canonicalize_for_assert(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    match path.canonicalize() {
+        Ok(resolved) => resolved,
+        // Storage is created lazily. Resolve aliases in the existing directory
+        // (including Windows short names) and preserve the missing suffix.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            canonicalize_for_assert(path.parent().expect("storage parent"))
+                .join(path.file_name().expect("storage component"))
+        }
+        Err(e) => panic!("cannot canonicalize {}: {e}", path.display()),
+    }
+}
+
+#[test]
+fn worktree_storage_paths_match_before_creation() {
+    let repo = crate::repos::test_repo::TestRepo::new();
+    let git_dir = repo.path().join(".git");
+    // Two spellings of the same directory, without requiring Windows short names.
+    let alias = git_dir.join("..").join(".git");
+    let prefix = alias.join("ai").join("worktrees");
+    assert!(!prefix.exists());
+    assert_eq!(
+        canonicalize_for_assert(&prefix),
+        git_dir.canonicalize().unwrap().join("ai").join("worktrees")
+    );
 }
 
 fn normalize_blame_output(blame_output: &str) -> String {
@@ -343,9 +366,12 @@ crate::worktree_test_wrappers! {
 
         let wl_one = repo_one.storage.working_log_for_base_commit("initial").unwrap();
         let wl_two = repo_two.storage.working_log_for_base_commit("initial").unwrap();
-        fs::write(wl_one.dir.join("sentinel"), "one").expect("write sentinel one");
+        assert!(!wl_one.dir.exists());
+        assert!(!wl_two.dir.exists());
+        let blob = wl_one.persist_file_version("one").unwrap();
+        assert_eq!(wl_one.get_file_version(&blob).unwrap(), "one");
         assert!(
-            !wl_two.dir.join("sentinel").exists(),
+            !wl_two.dir.exists(),
             "worktree-local storage should remain isolated"
         );
     }
@@ -838,4 +864,22 @@ fn human_checkpoint_routes_to_nested_linked_worktree_when_cwd_is_main_repo() {
         &main_repo_root,
         &["worktree", "remove", "--force", linked_wt.to_str().unwrap()],
     );
+}
+
+crate::worktree_test_wrappers! {
+    fn first_checkpoint_needs_only_its_working_log() {
+        let repo = TestRepo::new();
+        let repository = GitAiRepository::find_repository_in_path(repo.path().to_str().unwrap())
+            .unwrap();
+        let storage = &repository.storage;
+        assert!(!storage.ai_dir.exists());
+        fs::create_dir_all(&storage.ai_dir).unwrap();
+        fs::write(&storage.logs, "keep").unwrap();
+
+        fs::write(repo.path().join("edit.txt"), "tracked\n").unwrap();
+        repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+        repo.stage_all_and_commit("first checkpoint").unwrap();
+        repo.filename("edit.txt").assert_committed_lines(crate::lines!["tracked".ai()]);
+        assert_eq!(fs::read_to_string(&storage.logs).unwrap(), "keep");
+    }
 }
