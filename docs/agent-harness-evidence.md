@@ -53,6 +53,12 @@ retained evidence provenance, and an always-refuse validator. The evidence
 oracle now also requires a complete nonzero passing summary. Earlier false
 positive qualification paths are not retained as accepted evidence.
 
+The first Ubuntu harness job exposed ANSI color resets prefixed by Task before
+the Rust summary in a synthetic preflight. The strict text parser safely returned
+UNKNOWN. A regression now requires parsing SGR-colored complete summaries and
+revalidating their original byte hashes. Zero/partial summaries and unsupported
+cursor controls remain UNKNOWN. The CI retains a synthetic failure diagnostic.
+
 No blind baseline/harness model comparison was run. Model defect recall,
 false-positive rate, latency or token improvements therefore remain unmeasured.
 The deterministic controls and prompt calibration must not be relabeled as

@@ -25,6 +25,7 @@ HARNESS_FILES = ('scripts/contribution_preflight.py',
                  'docs/contribution-preflight.md', '.github/PULL_REQUEST_TEMPLATE.md')
 SUMMARY = re.compile(r'test result: ok\. (\d+) passed; 0 failed; \d+ ignored; '
                      r'\d+ measured; \d+ filtered out; finished in \d+(?:\.\d+)?s\r?\n')
+ANSI_SGR = re.compile(r'\x1b\[[0-9;]*m')
 
 
 def digest(data):
@@ -122,7 +123,11 @@ def log_evidence(log, is_test):
     if len(data) > MAX_LOG_BYTES:
         raise ValueError('log exceeds output limit')
     result = {'status': 'passed', 'sha256': digest(data)}
-    output = data.decode(errors='replace')
+    # Task can emit an SGR reset immediately before a captured test summary.
+    # Parse its displayed text while retaining the complete raw-byte digest.
+    output = ANSI_SGR.sub('', data.decode(errors='replace'))
+    if '\x1b' in output:
+        result.update(status='unknown', reason='unsupported terminal escape in output')
     if re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
         result.update(status='unknown', reason='output reports truncation')
     if is_test:

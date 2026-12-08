@@ -63,10 +63,14 @@ if mode == 'oversized' and step == 'lint':
         sys.stdout.write('x' * 65536)
         sys.stdout.flush()
 if step == 'test':
-    count = 0 if mode == 'zero' else 2
+    count = 0 if mode in ('zero', 'ansi-zero') else 2
+    if mode.startswith('ansi'):
+        print('\\x1b[0m', end='')
+    if mode == 'cursor':
+        print('\\x1b[2J')
     if '--skip' in sys.argv:
         count = 1
-    if mode == 'partial':
+    if mode in ('partial', 'ansi-partial'):
         print('test result: ok. 2 passed; 0 failed; ', end='')
         sys.exit(0)
     print(f'test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')
@@ -104,6 +108,24 @@ if step == 'test':
         self.assertTrue(path.is_relative_to(Path(self.git('rev-parse', '--absolute-git-dir').decode().strip())))
         verified = self.run_preflight('--verify', str(path))
         self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_colored_summaries_revalidate_with_raw_log_hash(self):
+        result = self.run_preflight(mode='ansi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, report = self.report(result)
+        step = report['steps'][-1]
+        data = (path.parent / step['log']).read_bytes()
+        self.assertIn(b'\x1b[0mtest result:', data)
+        self.assertEqual(step['sha256'], hashlib.sha256(data).hexdigest())
+        self.assertEqual(step['tests_passed'], 2)
+        self.assertEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_terminal_controls_cannot_hide_incomplete_runs(self):
+        for mode in ('ansi-partial', 'ansi-zero', 'cursor'):
+            with self.subTest(mode=mode):
+                result = self.run_preflight(mode=mode)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.report(result)[1]['status'], 'unknown')
 
     def test_changed_code_rules_index_and_head_invalidate_report(self):
         for change in ('code', 'rules', 'index', 'head', 'untracked', 'mode'):

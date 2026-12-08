@@ -143,6 +143,11 @@ changed, oversized or stale evidence. Missing token categories stay null.
 Local hashes detect later drift; receipts and logs are not cryptographically
 authenticated native attestations and remain under the operator's control.
 
+The text preflight parser normalizes ANSI SGR colors for summary matching while
+hashing the original log bytes. Other terminal escapes remain UNKNOWN, as do
+zero-test and incomplete summaries. This addresses Task's colored CI prefix.
+It does not relax the native JSON transport checks below.
+
 The Claude adapter requires a complete JSON stream with one session, one initial
 and terminal event, ordered tool identities/results, the role/skills in native
 discovery, explicit `--agent`, and successful native Reads of every required
