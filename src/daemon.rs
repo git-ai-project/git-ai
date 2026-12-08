@@ -2802,7 +2802,7 @@ struct FamilySequencerOrder {
 /// timestamps in the order key.
 #[derive(Debug)]
 struct FamilySequencerSlot {
-    enqueued_at: Instant,
+    enqueued_at: QueueInstant,
     entry: FamilySequencerEntry,
 }
 
@@ -3861,7 +3861,7 @@ impl ActorDaemonCoordinator {
         state.entries.insert(
             order,
             FamilySequencerSlot {
-                enqueued_at: Instant::now(),
+                enqueued_at: QueueInstant::now(),
                 entry,
             },
         );
@@ -5051,7 +5051,7 @@ impl ActorDaemonCoordinator {
             state.entries.insert(
                 order,
                 FamilySequencerSlot {
-                    enqueued_at: Instant::now(),
+                    enqueued_at: QueueInstant::now(),
                     entry: FamilySequencerEntry::Checkpoint {
                         request: Box::new(prepared.request),
                         receipt_seq: prepared.receipt_seq,
@@ -5444,13 +5444,13 @@ impl ActorDaemonCoordinator {
             // ingress lock around it so one slow filesystem cannot stall every
             // trace reader thread at once.
             drop(ingress);
-            #[cfg(feature = "test-support")]
-            if let Ok(raw_delay_ms) = std::env::var("GIT_AI_TEST_REFLOG_CAPTURE_DELAY_MS")
-                && let Ok(delay_ms) = raw_delay_ms.parse::<u64>()
-                && delay_ms > 0
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
+            #[cfg(test)]
+            let _ = tests::CAPTURE_HANDOFF.try_with(|(started, done)| {
+                // Let the other reader finish atexit while ingress is unlocked.
+                started.send(()).unwrap();
+                done.recv_timeout(tests::HANDOFF_TIMEOUT)
+                    .expect("atexit did not finish");
+            });
             let offsets =
                 crate::daemon::ref_cursor::capture_reflog_start_offsets_for_worktree(&worktree);
             ingress = match self.trace_ingress_state.lock() {
@@ -11517,6 +11517,11 @@ pub fn send_control_request_fire_and_forget(
 #[cfg(test)]
 mod stream_worker_tests;
 
+#[cfg(not(test))]
+use std::time::Instant as QueueInstant;
+#[cfg(test)]
+use tests::QueueInstant;
+
 #[cfg(test)]
 mod tests {
     impl ActorDaemonCoordinator {
@@ -11551,6 +11556,7 @@ mod tests {
     use serial_test::serial;
     use std::ffi::OsString;
     use std::io::Write;
+    use std::sync::mpsc::{Receiver, SyncSender};
 
     #[test]
     fn secondary_def_repo_does_not_hint_worktree() {
@@ -13129,10 +13135,14 @@ mod tests {
     /// Appends a completed rebase keyed at the current clock, so it follows
     /// every root opened earlier in the test.
     fn append_ready_rebase(coord: &ActorDaemonCoordinator, family: &str) {
+        append_ready_rebase_at(coord, family, now_unix_nanos());
+    }
+
+    fn append_ready_rebase_at(coord: &ActorDaemonCoordinator, family: &str, started_at_ns: u128) {
         coord
             .append_family_sequencer_entry(
                 family,
-                now_unix_nanos(),
+                started_at_ns,
                 FamilySequencerEntry::ReadyCommand(Box::new(test_rebase_command(&[], Vec::new()))),
             )
             .unwrap();
@@ -13265,6 +13275,26 @@ mod tests {
         );
     }
 
+    pub(super) const HANDOFF_TIMEOUT: Duration = Duration::from_secs(10);
+    tokio::task_local! {
+        pub(super) static CAPTURE_HANDOFF: (SyncSender<()>, Receiver<()>);
+        static QUEUE_TIME: Instant;
+    }
+
+    #[derive(Debug)]
+    pub(super) struct QueueInstant(Instant);
+
+    impl QueueInstant {
+        pub(super) fn now() -> Self {
+            let now = QUEUE_TIME.try_with(|t| *t);
+            Self(now.unwrap_or_else(|_| Instant::now()))
+        }
+
+        pub(super) fn elapsed(&self) -> Duration {
+            Self::now().0.saturating_duration_since(self.0)
+        }
+    }
+
     #[tokio::test]
     async fn root_with_a_reflog_fences_only_once_it_has_written() {
         let grace = Duration::from_millis(20);
@@ -13273,34 +13303,51 @@ mod tests {
         let (repo, family) = init_test_family(&coord, &temp);
         commit_untraced(&repo); // so the worktree HEAD reflog exists
         let sid = alive_root_sid("attributed");
-        open_attributed_commit_root(&coord, &sid, &repo);
+        // Keep the initial reflog unchanged relative to the synthetic root.
+        let head = repo.join(".git/logs/HEAD").metadata().unwrap();
+        let modified = head.modified().unwrap();
+        let root_time = modified.duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let argv = ["git", "commit", "-m", "running"];
+        open_attributed_root_started_at(&coord, &sid, &repo, &argv, root_time);
 
-        append_ready_rebase(&coord, &family);
+        // Anchor the queue clock before either enqueue. Distinct timestamps
+        // make the remaining hold identify which entry supplied the age.
+        let start = Instant::now();
+        let append = |at, key| {
+            QUEUE_TIME.sync_scope(at, || append_ready_rebase_at(&coord, &family, key));
+        };
+        let front =
+            |at| QUEUE_TIME.sync_scope(at, || coord.family_front_entry_disposition(&family));
+        let held = |retry_in| FamilyFrontDisposition::Fenced { retry_in };
+        append(start, root_time + 1);
         assert_eq!(
-            coord.family_front_entry_disposition(&family),
+            front(start),
             FamilyFrontDisposition::Ready,
             "an open root whose worktree HEAD reflog has not grown has changed nothing: no wait at all"
         );
 
         // The root writes refs (say, then runs a post-commit hook).
         commit_untraced(&repo);
-        append_ready_rebase(&coord, &family);
-        assert!(
-            is_fenced(coord.family_front_entry_disposition(&family)),
+        append(start + grace / 2, root_time + 2);
+        let written_cap = grace * FAMILY_WRITTEN_ROOT_FENCE_CAP_MULTIPLIER;
+        assert_eq!(
+            front(start + grace / 2),
+            held(written_cap - grace / 2),
             "once its worktree HEAD reflog has grown, the root holds the fence"
         );
-        tokio::time::sleep(grace * 3).await;
-        assert!(
-            is_fenced(coord.family_front_entry_disposition(&family)),
+        let now = start + grace * 3;
+        assert_eq!(
+            front(now),
+            held(written_cap - grace * 3),
             "...for as long as it runs, even though its process is alive"
         );
         read_root_atexit(&coord, &sid);
-        assert!(is_fenced(coord.family_front_entry_disposition(&family)));
-        coord.clear_trace_root_tracking(&sid).unwrap();
         assert_eq!(
-            coord.family_front_entry_disposition(&family),
-            FamilyFrontDisposition::Ready
+            front(now),
+            held(grace * (FAMILY_CAUSAL_FENCE_HARD_CAP_MULTIPLIER - 3))
         );
+        coord.clear_trace_root_tracking(&sid).unwrap();
+        assert_eq!(front(now), FamilyFrontDisposition::Ready);
         assert_eq!(coord.causal_grace_expirations.load(Ordering::Relaxed), 0);
         assert_eq!(
             coord.causal_fence_hard_cap_releases.load(Ordering::Relaxed),
@@ -13571,7 +13618,7 @@ mod tests {
             let mut sequencers = coord.family_sequencers_by_family.lock().unwrap();
             let state = sequencers.get_mut(&family).unwrap();
             for slot in state.entries.values_mut() {
-                slot.enqueued_at = Instant::now() - Duration::from_secs(20);
+                slot.enqueued_at.0 = Instant::now() - Duration::from_secs(20);
             }
         }
         let snapshot = DaemonHealthSnapshot::capture(&coord);
@@ -13675,7 +13722,7 @@ mod tests {
                 .get_mut("family-a")
                 .and_then(|state| state.entries.values_mut().next())
                 .unwrap();
-            slot.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            slot.enqueued_at.0 = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
         }
         assert!(
             DaemonHealthSnapshot::capture(&coord).sequencer_stalled,
@@ -14079,12 +14126,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial]
     async fn late_reflog_capture_after_terminal_event_does_not_leak_root_state() {
         // The reflog start-offset capture runs with the ingress lock released.
         // If the root's terminal event is processed during that window, the
         // late capture must not re-insert offsets for the closed root.
-        let _delay_guard = EnvVarGuard::set("GIT_AI_TEST_REFLOG_CAPTURE_DELAY_MS", "200");
         let coord = Arc::new(ActorDaemonCoordinator::new());
         let sid = "20260411T120000.000000-Plateoffsets";
         coord.trace_root_connection_opened(sid).unwrap();
@@ -14093,24 +14138,33 @@ mod tests {
         start["sid"] = serde_json::json!(sid);
         assert!(coord.prepare_trace_payload_for_ingest(&mut start));
 
+        // The channels order the two readers. Timeouts only bound a broken handoff.
+        let (started, capture) = std::sync::mpsc::sync_channel(1);
+        let (resume, done) = std::sync::mpsc::sync_channel(1);
         let capture_coord = coord.clone();
-        let capture_sid = sid.to_string();
         let capture_thread = std::thread::spawn(move || {
             let mut def_repo = serde_json::json!({
                 "event": "def_repo",
-                "sid": capture_sid,
+                "sid": sid,
                 "worktree": std::env::temp_dir().join("late-offsets-worktree"),
             });
-            capture_coord.prepare_trace_payload_for_ingest(&mut def_repo);
+            CAPTURE_HANDOFF.sync_scope((started, done), || {
+                assert!(capture_coord.prepare_trace_payload_for_ingest(&mut def_repo));
+            });
         });
-        // Let the capture thread enter the unlocked capture window, then
-        // process the root's terminal event.
-        std::thread::sleep(Duration::from_millis(50));
-        let mut atexit = make_atexit_payload(sid);
-        assert!(coord.prepare_trace_payload_for_ingest(&mut atexit));
+        capture
+            .recv_timeout(HANDOFF_TIMEOUT)
+            .expect("capture did not start");
+        let ingress = coord.trace_ingress_state.try_lock().unwrap();
+        assert!(ingress.root_worktrees.contains_key(sid));
+        assert!(!ingress.root_reflog_start_offsets.contains_key(sid));
+        drop(ingress);
+        read_root_atexit(&coord, sid);
+        resume.send(()).unwrap();
         capture_thread.join().unwrap();
 
         let ingress = coord.trace_ingress_state.lock().unwrap();
+        assert!(ingress.root_finishing.contains(sid));
         assert!(
             !ingress.root_reflog_start_offsets.contains_key(sid),
             "late reflog capture must not leak offsets for a closed root"
