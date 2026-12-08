@@ -573,7 +573,10 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        self.prune_old_metrics_if_due()?;
+        // The batch is durable. Returning a maintenance error here would replay it.
+        if let Err(e) = self.prune_old_metrics_if_due() {
+            tracing::warn!(%e, "metrics: post-insert cleanup deferred");
+        }
         Ok(ids)
     }
 
@@ -1726,6 +1729,22 @@ mod tests {
                 }}
             }}"#
         )
+    }
+
+    #[test]
+    fn post_commit_prune_error_does_not_invalidate_inserted_ids() {
+        let (mut db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        db.conn
+            .execute_batch(
+                "CREATE TRIGGER reject_prune BEFORE INSERT ON schema_metadata
+             WHEN NEW.key='metrics_last_prune_ts'
+             BEGIN SELECT RAISE(ABORT, 'cleanup unavailable'); END;",
+            )
+            .unwrap();
+        let ids = db.insert_events(&[event_json(days_ago(1))]).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(db.count().unwrap(), 1);
+        assert!(db.prune_old_metrics_if_due().is_err());
     }
 
     #[test]

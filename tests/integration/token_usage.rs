@@ -1212,3 +1212,44 @@ fn startup_token_usage_sweep_logs_discovered_transcripts() {
         "{logs}"
     );
 }
+
+#[test]
+fn cleanup_failure_keeps_committed_token_usage_and_allows_next_bucket() {
+    let (_dir, path) = isolated_metrics_db_path();
+    drop(MetricsDatabase::open_at_path(Path::new(&path)).unwrap());
+    let db = git_ai::sqlite::open_with_memory_limits(Path::new(&path)).unwrap();
+    // Force SQLITE_FULL in cleanup only, after the token bucket commits.
+    db.execute_batch(
+        "CREATE TABLE aux(id INTEGER PRIMARY KEY AUTOINCREMENT);
+         INSERT INTO aux VALUES(9223372036854775807);
+         CREATE TRIGGER due AFTER INSERT ON metrics WHEN NEW.event_kind=9
+         BEGIN DELETE FROM schema_metadata WHERE key='metrics_last_prune_ts'; END;
+         CREATE TRIGGER full BEFORE INSERT ON schema_metadata
+         WHEN NEW.key='metrics_last_prune_ts' AND EXISTS(SELECT 1 FROM metrics WHERE event_kind=9)
+         BEGIN INSERT INTO aux VALUES(NULL); END;",
+    )
+    .unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", path.as_str())]);
+    let file = repo.canonical_path().join("example.ts");
+    let transcript = repo.canonical_path().join("session.jsonl");
+    fs::write(&file, "const x = 1;\n").unwrap();
+    let first = claude_usage_line("m1", "r1", &recent_ts(1, 0), 50, None);
+    fs::write(&transcript, format!("{first}\n")).unwrap();
+    let checkpoint = |text: &str| {
+        checkpoint_with_transcript(&repo, "claude", "sess-prune", &transcript, &file, text);
+        sync_token_usage_pipeline(&repo);
+    };
+    checkpoint("const x = 2;\n");
+    assert_eq!(token_usage_events(&path).len(), 1);
+    db.execute_batch("DROP TRIGGER full; DROP TRIGGER due;")
+        .unwrap();
+    let next = claude_usage_line("m2", "r2", &recent_ts(6, 0), 70, None);
+    fs::write(&transcript, format!("{first}\n{next}\n")).unwrap();
+    checkpoint("const x = 3;\n");
+    let mut outputs = token_usage_events(&path)
+        .iter()
+        .map(|e| value_u64(e, token_usage_pos::OUTPUT_TOKENS).unwrap())
+        .collect::<Vec<_>>();
+    outputs.sort();
+    assert_eq!(outputs, [50, 70]);
+}
