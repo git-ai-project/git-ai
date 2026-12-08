@@ -4,7 +4,7 @@ use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::mdm::utils::gemini_config_dir;
 use crate::streams::agent::{Agent, PathResolverKind, StreamDescriptor};
 use crate::streams::sweep::{DiscoveredSession, StreamFormat, SweepStrategy};
-use crate::streams::types::{StreamBatch, StreamError};
+use crate::streams::types::{JSONL_BATCH_BYTES, StreamBatch, StreamError};
 use crate::streams::watermark::{ByteOffsetWatermark, WatermarkStrategy};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -197,7 +197,7 @@ impl Agent for GeminiAgent {
             };
 
             events.push(entry);
-            if events.len() >= batch_limit {
+            if events.len() >= batch_limit || current_offset - start_offset >= JSONL_BATCH_BYTES {
                 break;
             }
         }
