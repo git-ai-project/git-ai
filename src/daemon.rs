@@ -827,6 +827,29 @@ fn trace_invocation_command_args(primary_command: Option<&str>, argv: &[String])
         .unwrap_or_default()
 }
 
+// Check the completed root so aliases and nested Git retain their normal handling.
+fn is_read_only_poll(cmd: &crate::daemon::domain::NormalizedCommand) -> bool {
+    let primary = cmd.primary_command.as_deref();
+    if !matches!(primary, Some("config" | "reflog"))
+        || cmd.exit_code != 0
+        || !cmd.observed_child_commands.is_empty()
+        || !cmd.ref_changes.is_empty()
+    {
+        return false;
+    }
+    let args = match trace_invocation_args(&cmd.raw_argv) {
+        [flag, _, args @ ..] if flag == "-C" => args,
+        args => args,
+    };
+    match (primary, args) {
+        (Some("config"), [name, action, key]) => {
+            name == "config" && action == "--get" && !key.starts_with('-') && !key.is_empty()
+        }
+        (Some("reflog"), [name, action]) => name == "reflog" && action == "show",
+        _ => false,
+    }
+}
+
 fn matches_any_pathspec(file: &str, pathspecs: &[String]) -> bool {
     pathspecs.iter().any(|pathspec| {
         file == pathspec
@@ -8164,9 +8187,14 @@ impl ActorDaemonCoordinator {
                 .unwrap_or_default(),
             payload_root_sid.as_deref().unwrap_or_default(),
         );
-        let emitted = {
+        let (emitted, standalone) = {
             let mut normalizer = self.normalizer.lock().await;
-            normalizer.ingest_payload(&payload)
+            let standalone = terminal
+                && payload_root_sid
+                    .as_ref()
+                    .and_then(|sid| normalizer.state().pending.get(sid))
+                    .is_some_and(|root| !root.saw_nested_trace);
+            (normalizer.ingest_payload(&payload), standalone)
         };
         let command = match emitted {
             Ok(Some(command)) => command,
@@ -8184,7 +8212,7 @@ impl ActorDaemonCoordinator {
         };
         let root_sid = command.root_sid.clone();
 
-        let sequenced = self.sequence_emitted_command(command).await;
+        let sequenced = self.sequence_emitted_command(command, standalone).await;
         let fenced = self.clear_trace_root_tracking(&root_sid)?;
         self.schedule_ready_family_drains_after_root_cleared(fenced);
         // The family that gained the entry (coalesced: a drain already
@@ -8201,6 +8229,7 @@ impl ActorDaemonCoordinator {
     async fn sequence_emitted_command(
         self: &Arc<Self>,
         command: crate::daemon::domain::NormalizedCommand,
+        standalone: bool,
     ) -> Result<Option<String>, GitAiError> {
         if let Some(family) = command.family_key.as_ref().map(|family| family.0.clone())
             && Self::trace_invocation_participates_in_family_sequencer(
@@ -8219,6 +8248,11 @@ impl ActorDaemonCoordinator {
         }
 
         let applied = self.coordinator.route_command(command).await?;
+        // Routing registers the family for untraced commit recovery. Keep its
+        // first completion, but don't queue more idle passes behind a write.
+        if standalone && applied.seq > 1 && is_read_only_poll(&applied.command) {
+            return Ok(None);
+        }
         let Some(family) = applied.command.family_key.as_ref().map(|key| key.0.clone()) else {
             return Ok(None);
         };

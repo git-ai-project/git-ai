@@ -1419,6 +1419,84 @@ fn daemon_symlink_repo_path_trace_and_status_use_same_family() {
 }
 
 #[test]
+fn daemon_polls_discover_history_before_the_first_edit() {
+    // TestRepo's readiness probe registers its own project. Use a separate
+    // daemon that has never seen the seeded repository.
+    for traced in [true, false] {
+        let repo = TestRepo::new();
+        let mut file = repo.filename("edit.txt");
+        fs::write(repo.path().join("edit.txt"), "base\n").unwrap();
+        repo.git_og(&["add", "."]).unwrap();
+        repo.git_og(&["commit", "-m", "before discovery"]).unwrap();
+        file.assert_committed_lines(lines!["base".unattributed_human()]);
+        let seed = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+
+        let observer =
+            TestRepo::new_with_daemon_env(&[("GIT_AI_DAEMON_UNTRACED_FIXUP_MIN_AGE_MS", "0")]);
+        let git = WorkdirRaceHarness::new(&observer, observer.daemon_trace_socket_path());
+        git.run_traced_git(repo.path(), &["config", "--get", "core.bare"]);
+        git.run_traced_git(repo.path(), &["reflog", "show"]);
+        // A targeted sync or scan here would itself discover the project.
+        observer.sync_daemon_force();
+        observer.request_untraced_fixup_scan_all();
+
+        fs::write(repo.path().join("edit.txt"), "base\nagent\n").unwrap();
+        git.run_delegated_checkpoint(repo.path(), "edit.txt");
+        observer.sync_daemon_force();
+        if traced {
+            git.run_traced_git(repo.path(), &["add", "."]);
+            git.run_traced_git(repo.path(), &["commit", "-m", "first edit"]);
+            observer.sync_daemon_force();
+        } else {
+            repo.git_og(&["add", "."]).unwrap();
+            repo.git_og(&["commit", "-m", "first edit"]).unwrap();
+        }
+        observer.request_untraced_fixup_scan_all();
+        file.assert_committed_lines(lines!["base".unattributed_human(), "agent".ai()]);
+        assert!(repo.read_authorship_note(seed.trim()).is_none());
+    }
+}
+
+#[test]
+fn daemon_skips_read_only_polls_while_preserving_writes_and_pending_credit() {
+    let repo = TestRepo::new_dedicated_daemon();
+    let mut file = repo.filename("edit.txt");
+    fs::write(repo.path().join("edit.txt"), "base\n").unwrap();
+    repo.stage_all_and_commit("base").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.git(&["branch", "scratch"]).unwrap();
+
+    fs::write(repo.path().join("edit.txt"), "base\nagent\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+    repo.sync_daemon_force();
+    let baseline = repo.daemon_completion_entries().len();
+
+    repo.git(&["config", "alias.ci", "commit"]).unwrap();
+    assert_eq!(
+        repo.git(&["config", "--get", "alias.ci"]).unwrap().trim(),
+        "commit"
+    );
+    repo.git(&["rev-parse", "HEAD"]).unwrap();
+    repo.git(&["reflog", "show"]).unwrap();
+    repo.git(&["reflog", "delete", "scratch@{0}"]).unwrap();
+    repo.git(&["add", "edit.txt"]).unwrap();
+    repo.git(&["ci", "-m", "keep pending edit"]).unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human(), "agent".ai()]);
+
+    let entries = repo.daemon_completion_entries();
+    let commands: Vec<_> = entries[baseline..]
+        .iter()
+        .filter_map(|entry| entry.primary_command.as_deref())
+        .filter(|cmd| matches!(*cmd, "config" | "rev-parse" | "reflog"))
+        .collect();
+    assert_eq!(
+        commands,
+        ["config", "reflog"],
+        "only writes need side effects"
+    );
+}
+
+#[test]
 #[serial]
 fn daemon_pure_trace_socket_commit_after_ai_checkpoint_preserves_ai_replacement_attribution() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
