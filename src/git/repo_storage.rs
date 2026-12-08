@@ -57,18 +57,13 @@ impl RepoStorage {
     }
 
     fn for_ai_dir(ai_dir: &Path, repo_workdir: &Path) -> Result<RepoStorage, GitAiError> {
-        let working_logs_dir = ai_dir.join("working_logs");
-        let logs_dir = ai_dir.join("logs");
-
-        let config = RepoStorage {
+        // Discovery only needs paths. Writers create their own parent directories.
+        Ok(Self {
             ai_dir: ai_dir.to_path_buf(),
             repo_workdir: repo_workdir.to_path_buf(),
-            working_logs: working_logs_dir,
-            logs: logs_dir,
-        };
-
-        config.ensure_config_directory()?;
-        Ok(config)
+            working_logs: ai_dir.join("working_logs"),
+            logs: ai_dir.join("logs"),
+        })
     }
 
     #[doc(hidden)]
@@ -90,12 +85,12 @@ impl RepoStorage {
         self.working_logs.join(sha).exists()
     }
 
+    /// Opening a missing working log must not create an empty log to archive.
     pub fn working_log_for_base_commit(
         &self,
         sha: &str,
     ) -> Result<PersistedWorkingLog, GitAiError> {
         let working_log_dir = self.working_logs.join(sha);
-        fs::create_dir_all(&working_log_dir)?;
         let canonical_workdir = self
             .repo_workdir
             .canonicalize()
@@ -347,8 +342,7 @@ impl PersistedWorkingLog {
         }
 
         // Clear checkpoints by truncating the JSONL file
-        let checkpoints_file = self.checkpoints_file();
-        fs::write(&checkpoints_file, "")?;
+        self.write_all_checkpoints(&[])?;
 
         // Clear INITIAL attributions file so stale attributions from a
         // previous working state do not persist across resets
@@ -691,6 +685,19 @@ impl PersistedWorkingLog {
             format!("count={}", checkpoints.len())
         });
         let checkpoints_file = self.checkpoints_file();
+        if checkpoints.is_empty() {
+            // Clear an existing file without creating one for an absent log.
+            return match fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&checkpoints_file)
+            {
+                Ok(_) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e.into()),
+            };
+        }
+        fs::create_dir_all(&self.dir)?;
         let mut output = BufWriter::new(fs::File::create(&checkpoints_file)?);
 
         for checkpoint in checkpoints {
@@ -838,6 +845,7 @@ impl PersistedWorkingLog {
         };
 
         let json = serde_json::to_string_pretty(&initial_data)?;
+        fs::create_dir_all(&self.dir)?;
         fs::write(&self.initial_file, json)?;
 
         Ok(())

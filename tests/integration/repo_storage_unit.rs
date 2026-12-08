@@ -22,7 +22,7 @@ fn storage_for(repo: &TestRepo) -> RepoStorage {
 #[test]
 fn test_ensure_config_directory_creates_structure() {
     let repo = TestRepo::new();
-    let _repo_storage = storage_for(&repo);
+    storage_for(&repo).ensure_config_directory().unwrap();
 
     let ai_dir = repo.path().join(".git").join("ai");
     assert!(ai_dir.exists(), ".git/ai directory should exist");
@@ -52,6 +52,7 @@ fn test_ensure_config_directory_handles_existing_dirs() {
     let repo = TestRepo::new();
     let repo_storage = storage_for(&repo);
 
+    repo_storage.ensure_config_directory().unwrap();
     // Call ensure_config_directory again - should be idempotent
     repo_storage
         .ensure_config_directory()
@@ -194,6 +195,7 @@ fn test_read_all_checkpoints_filters_incompatible_versions() {
 
     let checkpoints_file = working_log.dir.join("checkpoints.jsonl");
     let combined = [missing_version_json, wrong_version_json, correct_json].join("\n");
+    fs::create_dir_all(&working_log.dir).unwrap();
     fs::write(&checkpoints_file, combined).expect("Failed to write checkpoints.jsonl");
 
     let checkpoints = working_log
@@ -218,6 +220,7 @@ fn test_oversized_checkpoints_file_is_truncated_before_read() {
         .unwrap();
     let checkpoints_file = working_log.dir.join("checkpoints.jsonl");
 
+    fs::create_dir_all(&working_log.dir).unwrap();
     fs::write(&checkpoints_file, "this is intentionally not valid json\n")
         .expect("write oversized checkpoints fixture");
 
@@ -302,11 +305,11 @@ fn test_persisted_working_log_reset() {
 }
 
 // ---------------------------------------------------------------------------
-// 7. test_working_log_for_base_commit_creates_directory
+// 7. test_missing_working_log_stays_absent_until_written
 // ---------------------------------------------------------------------------
 
 #[test]
-fn test_working_log_for_base_commit_creates_directory() {
+fn test_missing_working_log_stays_absent_until_written() {
     let repo = TestRepo::new();
     let repo_storage = storage_for(&repo);
 
@@ -315,14 +318,16 @@ fn test_working_log_for_base_commit_creates_directory() {
         .working_log_for_base_commit(commit_sha)
         .unwrap();
 
-    assert!(
-        working_log.dir.exists(),
-        "Working log directory should exist"
-    );
-    assert!(
-        working_log.dir.is_dir(),
-        "Working log should be a directory"
-    );
+    assert!(working_log.read_all_checkpoints().unwrap().is_empty());
+    working_log.write_initial(Default::default()).unwrap();
+    working_log.reset_working_log().unwrap();
+    assert!(!repo_storage.has_working_log(commit_sha));
+    assert!(!repo_storage.ai_dir.exists());
+
+    let checkpoint = Checkpoint::new(CheckpointKind::Human, String::new(), "me".into(), vec![]);
+    working_log.append_checkpoint(&checkpoint).unwrap();
+    assert!(repo_storage.has_working_log(commit_sha));
+    assert_eq!(working_log.read_all_checkpoints().unwrap().len(), 1);
 
     let expected_path = repo
         .path()
@@ -441,14 +446,13 @@ fn test_write_initial_empty_removes_existing_file() {
             overrode: None,
         }],
     );
+    // A blob write must not be required to create the parent of INITIAL.
+    assert!(!working_log.dir.exists());
     working_log
-        .write_initial_attributions_with_contents(
-            attributions,
-            HashMap::new(),
-            std::collections::BTreeMap::new(),
-            HashMap::from([("src/test.rs".to_string(), "fn main() {}\n".to_string())]),
-            std::collections::BTreeMap::new(),
-        )
+        .write_initial(InitialAttributions {
+            files: attributions,
+            ..Default::default()
+        })
         .expect("write INITIAL");
     assert!(working_log.initial_file.exists(), "INITIAL should exist");
 
@@ -665,4 +669,51 @@ fn test_prune_does_not_touch_active_working_logs() {
         active_dir.exists(),
         "Active working logs should not be pruned"
     );
+}
+
+#[test]
+fn excluded_project_does_not_initialize_storage_on_commit_or_discovery() {
+    use crate::repos::test_file::ExpectedLineExt;
+
+    let repo = TestRepo::new_dedicated_daemon();
+    repo.git_ai(&[
+        "config",
+        "set",
+        "allow_repositories",
+        "https://allowed.invalid/*",
+    ])
+    .unwrap();
+    let ai_dir = repo.path().join(".git/ai");
+
+    repo.git(&["commit", "--allow-empty", "-m", "local"])
+        .unwrap();
+    repo.sync_daemon_force();
+    assert!(!ai_dir.exists());
+    repo.git_ai(&["status", "--json"]).unwrap();
+    assert!(!ai_dir.exists());
+
+    repo.git(&["remote", "add", "origin", "https://other.invalid/project"])
+        .unwrap();
+    let path = repo.path().join("edit.txt");
+    fs::write(&path, "local\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+    assert!(!ai_dir.exists());
+    repo.stage_all_and_commit("excluded").unwrap();
+    let mut file = repo.filename("edit.txt");
+    file.assert_committed_lines(crate::lines!["local".unattributed_human()]);
+    assert!(!ai_dir.exists());
+
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        "https://allowed.invalid/project",
+    ])
+    .unwrap();
+    fs::write(&path, "local\ntracked\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+    repo.stage_all_and_commit("allowed").unwrap();
+    file.assert_committed_lines(crate::lines!["local".unattributed_human(), "tracked".ai()]);
+    assert!(ai_dir.join("working_logs").is_dir());
+    assert!(!ai_dir.join("logs").exists());
 }

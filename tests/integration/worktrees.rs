@@ -343,9 +343,12 @@ crate::worktree_test_wrappers! {
 
         let wl_one = repo_one.storage.working_log_for_base_commit("initial").unwrap();
         let wl_two = repo_two.storage.working_log_for_base_commit("initial").unwrap();
-        fs::write(wl_one.dir.join("sentinel"), "one").expect("write sentinel one");
+        assert!(!wl_one.dir.exists());
+        assert!(!wl_two.dir.exists());
+        let blob = wl_one.persist_file_version("one").unwrap();
+        assert_eq!(wl_one.get_file_version(&blob).unwrap(), "one");
         assert!(
-            !wl_two.dir.join("sentinel").exists(),
+            !wl_two.dir.exists(),
             "worktree-local storage should remain isolated"
         );
     }
@@ -838,4 +841,22 @@ fn human_checkpoint_routes_to_nested_linked_worktree_when_cwd_is_main_repo() {
         &main_repo_root,
         &["worktree", "remove", "--force", linked_wt.to_str().unwrap()],
     );
+}
+
+crate::worktree_test_wrappers! {
+    fn first_checkpoint_needs_only_its_working_log() {
+        let repo = TestRepo::new();
+        let repository = GitAiRepository::find_repository_in_path(repo.path().to_str().unwrap())
+            .unwrap();
+        let storage = &repository.storage;
+        assert!(!storage.ai_dir.exists());
+        fs::create_dir_all(&storage.ai_dir).unwrap();
+        fs::write(&storage.logs, "keep").unwrap();
+
+        fs::write(repo.path().join("edit.txt"), "tracked\n").unwrap();
+        repo.git_ai(&["checkpoint", "mock_ai", "edit.txt"]).unwrap();
+        repo.stage_all_and_commit("first checkpoint").unwrap();
+        repo.filename("edit.txt").assert_committed_lines(crate::lines!["tracked".ai()]);
+        assert_eq!(fs::read_to_string(&storage.logs).unwrap(), "keep");
+    }
 }
