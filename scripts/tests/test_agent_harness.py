@@ -50,7 +50,9 @@ class GeneratorTests(unittest.TestCase):
             self.assertEqual((self.root / '.claude/skills/fixture-review' / resource).read_bytes(),
                              (self.root / '.agents/skills/fixture-review' / resource).read_bytes())
         role = tomllib.loads((self.root / '.codex/agents/fixture-reviewer.toml').read_text())
-        self.assertEqual(role['sandbox_mode'], 'read-only')
+        self.assertNotIn('sandbox_mode', role)
+        self.assertIn('read-only parent session', role['developer_instructions'])
+        self.assertIn('return UNKNOWN', role['developer_instructions'])
         self.assertIn('.agents/skills/fixture-review/SKILL.md', role['developer_instructions'])
         registry = tomllib.loads((self.root / '.codex/config.toml').read_text())
         self.assertEqual(registry['agents']['fixture-reviewer']['config_file'], 'agents/fixture-reviewer.toml')

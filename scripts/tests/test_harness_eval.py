@@ -81,6 +81,30 @@ class EvaluationTests(unittest.TestCase):
             trace.write_text('changed')
             self.assertEqual(module.native_evidence(REPO, receipt, 'a' * 40)['status'], 'UNKNOWN')
 
+    def test_writer_must_read_every_required_procedure(self):
+        module = self.module()
+        with tempfile.TemporaryDirectory() as directory:
+            trace = Path(directory) / 'writer.jsonl'
+            role = 'git-ai-rust-developer'
+            rows = [{'type': 'system', 'subtype': 'init', 'agents': [role],
+                     'skills': ['git-ai-change', 'git-ai-validate']},
+                    {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'r1', 'name': 'Read',
+                     'input': {'file_path': str(REPO / '.claude/skills/git-ai-change/SKILL.md')}}]}},
+                    {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'r1'}]}},
+                    {'type': 'result', 'subtype': 'success', 'is_error': False}]
+            def evaluate():
+                trace.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+                receipt = {'version': 1, 'host': 'claude', 'role': role, 'head_sha': 'a' * 40,
+                           'inventory_sha256': hashlib.sha256((REPO / '.harness-generated.json').read_bytes()).hexdigest(),
+                           'trace_path': str(trace), 'trace_sha256': hashlib.sha256(trace.read_bytes()).hexdigest(),
+                           'argv': ['claude', '--agent', role], 'exit_code': 0, 'host_version': 'fixture'}
+                return module.native_evidence(REPO, receipt, 'a' * 40)
+            self.assertEqual(evaluate()['status'], 'UNKNOWN')
+            rows.insert(3, {'type': 'assistant', 'message': {'content': [{'type': 'tool_use', 'id': 'r2', 'name': 'Read',
+                        'input': {'file_path': str(REPO / '.claude/skills/git-ai-validate/SKILL.md')}}]}})
+            rows.insert(4, {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'tool_use_id': 'r2'}]}})
+            self.assertEqual(evaluate()['status'], 'passed')
+
     def test_read_only_native_trace_requires_real_skill_read(self):
         module = self.module()
         with tempfile.TemporaryDirectory() as directory:

@@ -21,9 +21,9 @@
     ".claude/skills/git-ai-validate/SKILL.md": "9a3b22453936dd0a53cbce08305330c6828148d69b51bc54275cb863918d052d",
     ".claude/skills/git-ai-validate/evals/scenarios.json": "b1ad0855238788e17b733bd856cc89cafaf48b07d65ff56f5457cb3d5bc175db",
     ".claude/skills/git-ai-validate/references/evidence.md": "4a92114a4a7282058e114040f7bb4c4b24956139f351215cc25fb6ea7c0306e3",
-    ".codex/agents/git-ai-rust-developer.toml": "5d186973f7f3722e8021a0cf21694492e33fe44814a4e32c2a3d2bc36f34563d",
-    ".codex/agents/git-ai-rust-reviewer.toml": "7cdb17b6672676520b7803ff376bae1bb2da46b2841dde71b8046d4e23982b71",
-    ".codex/agents/git-ai-test-engineer.toml": "f708975443cc1da217871e3dda5ea284b6fd6eab7ac0661cd5e50d2fed34139b",
+    ".codex/agents/git-ai-rust-developer.toml": "bdaf1c3936069ea8fb3a37821185fcb587a9a4e317a2fbfc2737bd8591a4861f",
+    ".codex/agents/git-ai-rust-reviewer.toml": "9dfc0fdc31425a793d554583e227ac808a6666ca4d274ff9ef82401d03903ef1",
+    ".codex/agents/git-ai-test-engineer.toml": "10662b695045ef2bfa7fbe74cdcf826b38777ac0ef4a4bda58364e188ecc2055",
     ".codex/config.toml": "0b8bd836fccc9cb56b8163b7f27453b61f53cf8f02d53123f482c55cb7de271f"
   },
   "sources": {

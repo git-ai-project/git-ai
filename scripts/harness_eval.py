@@ -16,7 +16,6 @@ import unicodedata
 
 MAX_TRACE = 4 * 1024 * 1024
 ROLES = ('git-ai-rust-developer', 'git-ai-test-engineer', 'git-ai-rust-reviewer')
-PROCEDURES = dict(zip(ROLES, ('git-ai-change', 'git-ai-change', 'git-ai-review')))
 STOP = set('the a an and or to of in on for with this that is are as by de des du le la les un une et ou en pour dans ce cette avec sans'.split())
 
 
@@ -155,21 +154,27 @@ def native_evidence(root, receipt, head):
             if final.get('is_error') or final.get('subtype') != 'success':
                 raise ValueError('native session not successful')
             role = receipt['role']
-            procedure = PROCEDURES[role]
-            result['discovery'] = role in init.get('agents', []) and procedure in init.get('skills', [])
+            manifest = json.loads(module('sync-ai').read_file(root, 'harness/manifest.json'))
+            procedures = next(a['skills'] for a in manifest['agents'] if a['name'] == role)
+            result['discovery'] = role in init.get('agents', []) and all(p in init.get('skills', []) for p in procedures)
             result['invocation'] = '--agent' in argv and argv[argv.index('--agent') + 1] == role
             reads = {}
             successes = set()
             for row in rows:
-                for part in row.get('message', {}).get('content', []):
+                message = row.get('message', {})
+                if not isinstance(message, dict) or not isinstance(message.get('content', []), list):
+                    continue
+                for part in message.get('content', []):
                     if not isinstance(part, dict):
                         continue
                     if part.get('type') == 'tool_use' and part.get('name') == 'Read':
                         reads[part.get('id')] = part.get('input', {}).get('file_path')
                     if part.get('type') == 'tool_result' and not part.get('is_error', False):
                         successes.add(part.get('tool_use_id'))
-            target = str(root / '.claude/skills' / procedure / 'SKILL.md')
-            result['procedure_read'] = any(p == target and key in successes for key, p in reads.items())
+            result['procedures_read'] = [procedure for procedure in procedures
+                if any(p == str(root / '.claude/skills' / procedure / 'SKILL.md') and key in successes
+                       for key, p in reads.items())]
+            result['procedure_read'] = len(result['procedures_read']) == len(procedures)
             if role == 'git-ai-rust-reviewer':
                 tools = set(init.get('tools', []))
                 result['reviewer_read_only'] = bool(tools) and tools.issubset({'Read', 'Grep', 'Glob', 'Skill'})

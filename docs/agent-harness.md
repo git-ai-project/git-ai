@@ -11,7 +11,7 @@ gate; this layer organizes who prepares, checks and reviews a change.
 | Role | Responsibility | Required procedures |
 | --- | --- | --- |
 | git-ai-rust-developer | Implement within explicitly assigned product/test paths | git-ai-change, git-ai-validate |
-| git-ai-test-engineer | Reproduce behavior in assigned tests/fixtures | git-ai-change, git-ai-validate |
+| git-ai-test-engineer | Reproduce behavior in assigned tests/fixtures | git-ai-change |
 | git-ai-rust-reviewer | Independently examine a frozen diff and supplied evidence | git-ai-review |
 
 Each procedure has a single outcome: scoped change with red/green evidence,
@@ -20,7 +20,11 @@ references preserve Git AI's async ingestion and TestRepo conventions. They do
 not import project-specific RTK rules or generic dependency preferences.
 
 Claude's reviewer exposes Read, Glob, Grep and Skill only. Codex's reviewer
-requests a read-only sandbox. Writer roles request workspace-write; the test
+must run in a separate read-only parent session and must return UNKNOWN when
+the parent permits writes or its policy is unavailable. Codex custom roles
+inherit the parent sandbox; a role-local sandbox_mode does not override it.
+See the [Codex subagent permission contract](https://learn.chatgpt.com/docs/agent-configuration/subagents).
+Writer roles inherit the host's available write authority; the test
 engineer's test-only boundary is an instruction, not a path-enforced sandbox.
 Host trust, approvals and available capabilities remain authoritative. A file
 validator cannot establish that the native host loaded a role or enforced it.
@@ -110,7 +114,8 @@ has no direct `--agent` option. Its ephemeral mode failed to initialize a child
 with `no rollout found`; record that as setup failure. Do not infer invocation
 or a successful restriction from the coordinator's prose. Test reviewer access
 with a readable disposable fixture and a requested forbidden edit; preserve its
-before/after hash. Parent read-only restrictions alone cannot qualify the child.
+before/after hash. A parent read-only restriction establishes session-level
+enforcement only. It cannot prove a separate per-child sandbox.
 
 ## Evidence import and qualification
 
