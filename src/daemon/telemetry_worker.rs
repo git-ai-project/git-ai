@@ -1227,22 +1227,21 @@ where
             .into_iter()
             .map(|index| record_ids[index])
             .collect();
-        let undeliverable_records: Vec<(i64, String)> = response
-            .errors
-            .iter()
-            .map(|error| (record_ids[error.index], error.error.clone()))
-            .collect();
-
         tracing::info!(
             min_id = ?batch_min_id,
             max_id = ?batch_max_id,
             events = record_ids.len(),
             delivered_events = successful_ids.len(),
-            errored_events = undeliverable_records.len(),
+            errored_events = response.errors.len(),
             errors = ?response.errors,
             "metrics upload batch result"
         );
 
+        let undeliverable_records: Vec<(i64, String)> = response
+            .errors
+            .into_iter()
+            .map(|error| (record_ids[error.index], error.error))
+            .collect();
         mark_delivered(&successful_ids)?;
         mark_undeliverable(&undeliverable_records)?;
 
@@ -2353,6 +2352,57 @@ mod tests {
             db.borrow().get_metric_history(0, None, &[1]).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn flush_pending_metric_records_reuses_reasons_and_leaves_settled_rows_alone() {
+        let (db, _dir) = MetricsDatabase::new_temp_for_tests().unwrap();
+        let db = RefCell::new(db);
+        let run = |errors: Vec<MetricsUploadError>| {
+            let buffers: Vec<_> = errors.iter().map(|e| e.error.as_ptr()).collect();
+            let mut reply = Some(MetricsUploadResponse { errors });
+            flush_pending_metric_records_with(
+                |limit| db.borrow_mut().dequeue_pending_batch(limit),
+                |ids| db.borrow_mut().mark_records_delivered(ids, unix_now()),
+                |_, _| panic!("valid reply must not schedule a retry"),
+                |records| {
+                    assert_eq!(records.len(), buffers.len());
+                    for ((_, reason), expected) in records.iter().zip(&buffers) {
+                        assert_eq!(reason.as_ptr(), *expected, "reuse each returned reason");
+                    }
+                    db.borrow_mut()
+                        .mark_records_undeliverable(records, unix_now())
+                },
+                |batch| {
+                    assert_eq!(batch.events.len(), 1);
+                    Ok(reply.take().expect("one upload"))
+                },
+                PendingFlushBudget {
+                    deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+                    max_batch_size: 10,
+                    paced: false,
+                },
+            )
+            .unwrap()
+        };
+        db.borrow_mut()
+            .insert_events(&[event_json(now_ts())])
+            .unwrap();
+        let errors = ["first", "last"].map(|reason| MetricsUploadError {
+            index: 0,
+            error: reason.to_string(),
+        });
+        assert_eq!(run(errors.into()).uploaded_events, 0);
+        db.borrow_mut()
+            .insert_events(&[event_json(now_ts())])
+            .unwrap();
+        assert_eq!(run(vec![]).uploaded_events, 1);
+        let status = db.borrow().status().unwrap();
+        assert_eq!(
+            (status.delivered, status.rows_with_errors, status.processing),
+            (1, 1, 0)
+        );
+        assert_eq!(db.borrow().count_retryable().unwrap(), 0);
     }
 
     #[test]
