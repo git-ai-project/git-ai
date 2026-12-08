@@ -15,6 +15,7 @@ INVENTORY = '.harness-generated.json'
 MAX_FILE = 1024 * 1024
 MAX_RESOURCES = 128
 NAME = re.compile(r'[a-z][a-z0-9-]{0,63}')
+RESERVED = {'CON', 'PRN', 'AUX', 'NUL'} | {f'{prefix}{i}' for prefix in ('COM', 'LPT') for i in range(1, 10)}
 
 
 def digest(data):
@@ -25,13 +26,18 @@ def safe_path(root, relative):
     if (not isinstance(relative, str) or not relative or '\\' in relative
             or any(ord(c) < 32 for c in relative)
             or PurePosixPath(relative).is_absolute()
-            or any(p in ('', '.', '..') for p in relative.split('/'))):
+            or any(p in ('', '.', '..') or p.endswith(('.', ' '))
+                   or any(c in p for c in ':*?"<>|') or p.split('.')[0].upper() in RESERVED
+                   for p in relative.split('/'))):
         raise ValueError('unsafe relative path')
     path = root
-    for part in relative.split('/'):
+    parts = relative.split('/')
+    for index, part in enumerate(parts):
         path /= part
         if path.is_symlink():
             raise ValueError('symlink refused')
+        if index < len(parts) - 1 and path.exists() and not path.is_dir():
+            raise ValueError('parent is not a directory')
     if path.exists() and not path.is_file():
         raise ValueError('expected regular file')
     return path
@@ -148,6 +154,8 @@ def expected_outputs(root):
                 or not all(isinstance(s, str) and s in skill_names for s in skills)
                 or len(skills) != len(set(skills))):
             raise ValueError('invalid agent fields or skill reference')
+        if name == 'git-ai-rust-reviewer' and writable:
+            raise ValueError('pilot reviewer must remain read-only')
         body = source(f'harness/agents/{name}.md').decode()
         for host, extension in (('.claude', 'md'), ('.codex', 'toml')):
             skill_host = '.claude' if host == '.claude' else '.agents'

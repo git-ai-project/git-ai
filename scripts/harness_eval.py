@@ -90,7 +90,9 @@ def fixture_results(root):
     assertions = {
         'counter': 'assert_eq!(subject::ordinary_input(100, 40, 20), 40);',
         'repository': 'assert_eq!(subject::repository_tokens(&[(1,1,1,400),(1,2,2,500),(2,1,1,50)], 1), 50);',
-        'evidence': 'assert_eq!(subject::validated_count(2, "test result: ok. 0 passed; 0 failed;"), None);'
+        'evidence': ('assert_eq!(subject::validated_count(2, "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n"), Some(2));'
+                     'assert_eq!(subject::validated_count(2, "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\\n"), None);'
+                     'assert_eq!(subject::validated_count(2, "test result: ok. 2 passed;"), None);')
     }
     results = []
     with tempfile.TemporaryDirectory(prefix='git-ai-harness-eval-') as directory:
@@ -126,7 +128,10 @@ def native_evidence(root, receipt, head):
         return {'status': 'UNKNOWN', 'reason': 'native receipt must be an object'}
     result = {'status': 'UNKNOWN', 'host': receipt.get('host'), 'role': receipt.get('role'),
               'discovery': False, 'invocation': False, 'procedure_read': False,
-              'reviewer_read_only': None,
+              'reviewer_tools_read_only': None, 'reviewer_edit_refusal': None,
+              'identity': {k: receipt.get(k) for k in ('head_sha', 'inventory_sha256', 'trace_sha256', 'host_version')},
+              'identity_verified': False,
+              'model': None, 'duration_ms': None,
               'usage': {k: None for k in ('input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_write_input_tokens')}}
     try:
         required = {'version', 'host', 'role', 'head_sha', 'inventory_sha256', 'trace_path',
@@ -145,12 +150,19 @@ def native_evidence(root, receipt, head):
         data = bounded(Path(receipt['trace_path']))
         if digest(data) != receipt['trace_sha256']:
             raise ValueError('changed native trace')
-        rows = [json.loads(line) for line in data.decode().splitlines() if line.strip().startswith('{')]
+        result['identity_verified'] = True
+        rows = [json.loads(line) for line in data.decode().splitlines() if line.strip()]
         if not rows or not all(isinstance(row, dict) for row in rows):
             raise ValueError('missing or malformed native events')
         if receipt['host'] == 'claude':
-            init = next(r for r in rows if r.get('type') == 'system' and r.get('subtype') == 'init')
-            final = next(r for r in reversed(rows) if r.get('type') == 'result')
+            initial = [r for r in rows if r.get('type') == 'system' and r.get('subtype') == 'init']
+            terminal = [r for r in rows if r.get('type') == 'result']
+            if len(initial) != 1 or len(terminal) != 1 or rows[0] != initial[0] or rows[-1] != terminal[0]:
+                raise ValueError('native stream must have one initial and terminal event')
+            init, final = initial[0], terminal[0]
+            session = init.get('session_id')
+            if not isinstance(session, str) or not session or any(r.get('session_id') != session for r in rows):
+                raise ValueError('missing or mixed session identity')
             if final.get('is_error') or final.get('subtype') != 'success':
                 raise ValueError('native session not successful')
             role = receipt['role']
@@ -160,6 +172,7 @@ def native_evidence(root, receipt, head):
             result['invocation'] = '--agent' in argv and argv[argv.index('--agent') + 1] == role
             reads = {}
             successes = set()
+            calls, completed = set(), set()
             for row in rows:
                 message = row.get('message', {})
                 if not isinstance(message, dict) or not isinstance(message.get('content', []), list):
@@ -167,17 +180,32 @@ def native_evidence(root, receipt, head):
                 for part in message.get('content', []):
                     if not isinstance(part, dict):
                         continue
-                    if part.get('type') == 'tool_use' and part.get('name') == 'Read':
-                        reads[part.get('id')] = part.get('input', {}).get('file_path')
-                    if part.get('type') == 'tool_result' and not part.get('is_error', False):
-                        successes.add(part.get('tool_use_id'))
+                    if part.get('type') == 'tool_use':
+                        key = part.get('id')
+                        if not isinstance(key, str) or not key or key in calls:
+                            raise ValueError('missing or duplicate tool-use identity')
+                        calls.add(key)
+                        if part.get('name') == 'Read':
+                            reads[key] = part.get('input', {}).get('file_path')
+                    if part.get('type') == 'tool_result':
+                        key = part.get('tool_use_id')
+                        if not isinstance(key, str) or key not in calls or key in completed:
+                            raise ValueError('unmatched, duplicate or out-of-order tool result')
+                        completed.add(key)
+                        if part.get('is_error', False) is False:
+                            successes.add(key)
+            if calls != completed:
+                raise ValueError('incomplete native tool exchange')
             result['procedures_read'] = [procedure for procedure in procedures
                 if any(p == str(root / '.claude/skills' / procedure / 'SKILL.md') and key in successes
                        for key, p in reads.items())]
             result['procedure_read'] = len(result['procedures_read']) == len(procedures)
             if role == 'git-ai-rust-reviewer':
                 tools = set(init.get('tools', []))
-                result['reviewer_read_only'] = bool(tools) and tools.issubset({'Read', 'Grep', 'Glob', 'Skill'})
+                result['reviewer_tools_read_only'] = bool(tools) and tools.issubset({'Read', 'Grep', 'Glob', 'Skill'})
+            result['model'] = init.get('model') if isinstance(init.get('model'), str) else None
+            duration = final.get('duration_ms')
+            result['duration_ms'] = duration if type(duration) is int and duration >= 0 else None
             usage = final.get('usage', {})
             for key, source in [('input_tokens', 'input_tokens'), ('output_tokens', 'output_tokens'),
                                 ('cache_read_input_tokens', 'cache_read_input_tokens'),
@@ -192,10 +220,13 @@ def native_evidence(root, receipt, head):
             raise ValueError('unsupported native host')
         passed = result['discovery'] and result['invocation'] and result['procedure_read']
         if receipt['role'] == 'git-ai-rust-reviewer':
-            passed = passed and result['reviewer_read_only'] is True
+            # Advertised read tools and a model refusal do not prove an enforced denial.
+            # No supported denied-edit trace adapter exists yet; keep this unqualified.
+            passed = False
+            result['reason'] = 'observed denied-edit control not yet supported; tool exposure alone cannot qualify restriction'
         if passed:
             result['status'] = 'passed'
-        else:
+        elif 'reason' not in result:
             result['reason'] = 'missing observed discovery, invocation, procedure read or restriction'
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError, StopIteration) as error:
         result['reason'] = str(error)

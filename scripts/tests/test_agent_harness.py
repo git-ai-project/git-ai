@@ -66,6 +66,31 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(self.run_sync('--write').returncode, 0)
         self.assertEqual((self.root / '.claude/agents/foreign.md').read_text(), 'other owner')
 
+    def test_regular_parent_conflict_refuses_before_creating_outputs(self):
+        self.put('.codex/agents', 'foreign regular file')
+        before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob('*') if p.is_file()}
+        self.assertNotEqual(self.run_sync('--write').returncode, 0)
+        self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob('*') if p.is_file()})
+
+    def test_pilot_reviewer_cannot_be_made_writable(self):
+        role = self.manifest['agents'][0]
+        role['name'], role['writable'] = 'git-ai-rust-reviewer', True
+        self.put('harness/agents/git-ai-rust-reviewer.md', 'Review only.\n')
+        self.save_manifest()
+        self.assertNotEqual(self.run_sync('--write').returncode, 0)
+        self.assertFalse((self.root / '.harness-generated.json').exists())
+
+    def test_native_windows_resource_components_are_refused(self):
+        original = list(self.manifest['skills'][0]['files'])
+        for resource in ('C:/escape.txt', 'nested/D:/escape.txt', 'CON.txt', 'refs/NUL', 'refs/end. ', 'refs/x:stream'):
+            with self.subTest(resource=resource):
+                self.manifest['skills'][0]['files'] = original + [resource]
+                self.put('harness/skills/fixture-review/' + resource, 'untrusted resource')
+                self.save_manifest()
+                self.assertNotEqual(self.run_sync('--write').returncode, 0)
+                self.assertFalse((self.root / '.harness-generated.json').exists())
+                (self.root / 'harness/skills/fixture-review' / resource).unlink()
+
     def test_changed_preimage_refuses_all_writes(self):
         self.assertEqual(self.run_sync('--write').returncode, 0)
         changed = self.root / '.claude/agents/fixture-reviewer.md'

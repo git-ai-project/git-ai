@@ -143,11 +143,16 @@ changed, oversized or stale evidence. Missing token categories stay null.
 Local hashes detect later drift; receipts and logs are not cryptographically
 authenticated native attestations and remain under the operator's control.
 
-The Claude adapter requires native init/result events, the role/skill in native
-discovery, explicit `--agent`, and a successful native Read of the exact generated
-SKILL.md. It reports `procedure_read`, not Skill-tool invocation. Reviewer tools
-must be the read-only set. This establishes tool exposure, not OS isolation or
-review quality. A claimed footer or fabricated skill-loaded flag is insufficient.
+The Claude adapter requires a complete JSON stream with one session, one initial
+and terminal event, ordered tool identities/results, the role/skills in native
+discovery, explicit `--agent`, and successful native Reads of every required
+generated SKILL.md. It reports `procedure_read`, not Skill-tool invocation.
+`reviewer_tools_read_only` records the native advertised tool set only.
+`reviewer_edit_refusal` stays null until an attributable denial/control adapter
+is implemented, so the reviewer remains UNKNOWN even with read tools exposed.
+This does not establish OS isolation or review quality. A claimed footer or
+fabricated skill-loaded flag is insufficient. Sanitized records retain the
+verified HEAD, inventory/trace digests, host version and observed model/latency.
 The Codex adapter deliberately returns UNKNOWN until child role, skill read and
 sandbox evidence can be correlated for the observed CLI version. Overall local
 native qualification requires all three roles on both hosts. Partial evidence,

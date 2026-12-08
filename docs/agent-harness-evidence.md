@@ -45,6 +45,14 @@ content or compatible read tools; the pilot does not establish that workflow.
 Historical Claude traces are observations of their captured source snapshot,
 not fresh receipts for the final commit. The importer refuses stale identities.
 
+The independent whole-branch review identified seven defects. Regression
+coverage was added for parent-directory conflicts before any projection write,
+Windows path components, an attempted writable reviewer declaration, complete
+single-session native streams and tool IDs/order, tool exposure without denial,
+retained evidence provenance, and an always-refuse validator. The evidence
+oracle now also requires a complete nonzero passing summary. Earlier false
+positive qualification paths are not retained as accepted evidence.
+
 No blind baseline/harness model comparison was run. Model defect recall,
 false-positive rate, latency or token improvements therefore remain unmeasured.
 The deterministic controls and prompt calibration must not be relabeled as
