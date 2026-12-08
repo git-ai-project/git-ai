@@ -4,7 +4,7 @@ use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::mdm::utils::codex_home_dir;
 use crate::streams::agent::{Agent, PathResolverKind, StreamDescriptor};
 use crate::streams::sweep::{DiscoveredSession, StreamFormat, SweepStrategy};
-use crate::streams::types::{StreamBatch, StreamError};
+use crate::streams::types::{JSONL_BATCH_BYTES, StreamBatch, StreamError};
 use crate::streams::watermark::{ByteOffsetWatermark, WatermarkStrategy};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Seek, SeekFrom};
@@ -287,7 +287,7 @@ impl Agent for CodexAgent {
             };
 
             events.push(entry);
-            if events.len() >= batch_limit {
+            if events.len() >= batch_limit || current_offset - start_offset >= JSONL_BATCH_BYTES {
                 break;
             }
         }

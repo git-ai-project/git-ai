@@ -35,6 +35,55 @@ fn test_cursor_raw_event_fidelity() {
 }
 
 #[test]
+fn cursor_large_edits_resume_at_whole_lines() {
+    use std::io::Write;
+
+    let agent = CursorAgent::new();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    let text = "x".repeat(256 * 1024);
+    for id in 0..40 {
+        writeln!(file, r#"{{"id":{id},"edit":"{text}"}}"#).unwrap();
+    }
+    let offset = file.as_file().metadata().unwrap().len();
+    write!(file, r#"{{"edit":""#).unwrap();
+
+    let mut watermark: Box<dyn git_ai::streams::WatermarkStrategy> =
+        Box::new(ByteOffsetWatermark::new(0));
+    let mut seen = 0;
+    loop {
+        let batch = agent
+            .read_incremental(file.path(), watermark, "test")
+            .unwrap();
+        watermark = batch.new_watermark;
+        if batch.events.is_empty() {
+            break;
+        }
+        // Far below the count cap of 1,000, but multiple 4 MiB batches.
+        assert!(batch.events.len() <= 16);
+        for event in batch.events {
+            assert_eq!(event["id"], seen);
+            assert!(event["edit"] == text);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 40);
+    assert_eq!(watermark.serialize(), offset.to_string());
+
+    // A single edit larger than the target must still survive intact.
+    let long_edit = text.repeat(17);
+    writeln!(file, r#"{long_edit}"}}"#).unwrap();
+    let batch = agent
+        .read_incremental(file.path(), watermark, "test")
+        .unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert!(batch.events[0]["edit"] == long_edit);
+    assert_eq!(
+        batch.new_watermark.serialize(),
+        file.as_file().metadata().unwrap().len().to_string()
+    );
+}
+
+#[test]
 fn test_cursor_jsonl_empty_file() {
     use tempfile::NamedTempFile;
 
