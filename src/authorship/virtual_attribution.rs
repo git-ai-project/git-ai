@@ -785,8 +785,18 @@ impl VirtualAttributions {
         human_author: Option<String>,
     ) -> Result<Self, GitAiError> {
         let working_log = repo.storage.working_log_for_base_commit(&base_commit)?;
-        let initial_attributions = working_log.read_initial_attributions();
         let checkpoints = working_log.read_all_checkpoints().unwrap_or_default();
+        Self::from_saved_checkpoints(repo, &working_log, &checkpoints, human_author)
+    }
+
+    pub(crate) fn from_saved_checkpoints(
+        repo: Repository,
+        working_log: &crate::git::repo_storage::PersistedWorkingLog,
+        checkpoints: &[crate::authorship::working_log::Checkpoint],
+        human_author: Option<String>,
+    ) -> Result<Self, GitAiError> {
+        let base_commit = working_log.base_commit.clone();
+        let initial_attributions = working_log.read_initial_attributions();
 
         let mut attributions: HashMap<String, (Vec<Attribution>, Vec<LineAttribution>)> =
             HashMap::new();
@@ -835,7 +845,7 @@ impl VirtualAttributions {
             attributions.insert(file_path.clone(), (char_attrs, line_attrs.clone()));
         }
 
-        for checkpoint in &checkpoints {
+        for checkpoint in checkpoints {
             if let Some(agent_id) = &checkpoint.agent_id {
                 let is_session_format = checkpoint.trace_id.is_some();
 
@@ -1352,49 +1362,19 @@ fn collect_unstaged_hunks(
 
 #[allow(clippy::type_complexity)]
 fn collect_unstaged_hunks_from_snapshot(
-    repo: &Repository,
-    commit_sha: &str,
-    pathspecs: Option<&HashSet<String>>,
+    committed_contents: HashMap<String, String>,
     final_state_snapshot: &HashMap<String, String>,
-) -> Result<
-    (
-        HashMap<String, Vec<LineRange>>,
-        HashMap<String, Vec<LineRange>>,
-    ),
-    GitAiError,
-> {
+) -> (
+    HashMap<String, Vec<LineRange>>,
+    HashMap<String, Vec<LineRange>>,
+) {
     let mut unstaged_hunks: HashMap<String, Vec<LineRange>> = HashMap::new();
     let mut pure_insertion_hunks: HashMap<String, Vec<LineRange>> = HashMap::new();
 
-    let file_paths: HashSet<String> = match pathspecs {
-        Some(paths) => paths.iter().cloned().collect(),
-        None => final_state_snapshot.keys().cloned().collect(),
-    };
-
-    // Batch-read committed content for every file in two git spawns instead of
-    // one (fast-reader-miss) spawn per file.
-    let requests: Vec<(String, String)> = file_paths
-        .iter()
-        .map(|file_path| (commit_sha.to_string(), file_path.clone()))
-        .collect();
-    let committed_contents = batch_file_contents(repo, &requests)?;
-
-    for file_path in file_paths {
-        let committed_content = committed_contents
-            .get(&(commit_sha.to_string(), file_path.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let final_content = final_state_snapshot
-            .get(&file_path)
-            .cloned()
-            .unwrap_or_else(|| committed_content.clone());
-
-        if content_eq_ignoring_line_endings(&committed_content, &final_content) {
-            continue;
-        }
-
+    for (file_path, committed_content) in committed_contents {
+        let final_content = &final_state_snapshot[&file_path];
         let normalized_committed = normalize_line_endings(&committed_content);
-        let normalized_final = normalize_line_endings(&final_content);
+        let normalized_final = normalize_line_endings(final_content);
         let committed_lines = split_lines_preserving_terminators(&normalized_committed);
         let final_lines = split_lines_preserving_terminators(&normalized_final);
         let diff_ops = crate::authorship::imara_diff_utils::capture_diff_slices(
@@ -1443,7 +1423,7 @@ fn collect_unstaged_hunks_from_snapshot(
         }
     }
 
-    Ok((unstaged_hunks, pure_insertion_hunks))
+    (unstaged_hunks, pure_insertion_hunks)
 }
 
 fn split_lines_preserving_terminators(s: &str) -> Vec<&str> {
@@ -2031,6 +2011,7 @@ fn build_carryover_snapshot(
     commit_sha: &str,
     pathspecs: Option<&HashSet<String>>,
     observed_snapshot: &HashMap<String, String>,
+    differing: &mut HashMap<String, String>,
 ) -> Result<HashMap<String, String>, GitAiError> {
     let file_paths: HashSet<String> = match pathspecs {
         Some(paths) => paths.iter().cloned().collect(),
@@ -2047,24 +2028,33 @@ fn build_carryover_snapshot(
             requests.push((parent_sha.to_string(), file_path.clone()));
         }
     }
-    let contents = batch_file_contents(repo, &requests)?;
+    let mut contents = batch_file_contents(repo, &requests)?;
 
     let mut carryover_snapshot = HashMap::new();
     for file_path in file_paths {
         let committed_content = contents
-            .get(&(commit_sha.to_string(), file_path.clone()))
-            .cloned()
+            .remove(&(commit_sha.to_string(), file_path.clone()))
             .unwrap_or_default();
         let content = if let Some(observed_content) = observed_snapshot.get(&file_path) {
             let parent_content = if parent_sha == "initial" {
                 String::new()
+            } else if parent_sha == commit_sha {
+                committed_content.clone()
             } else {
                 contents
-                    .get(&(parent_sha.to_string(), file_path.clone()))
-                    .cloned()
+                    .remove(&(parent_sha.to_string(), file_path.clone()))
                     .unwrap_or_default()
             };
-            merged_carryover_content_pure(&parent_content, &committed_content, observed_content)
+            let content = merged_carryover_content_pure(
+                &parent_content,
+                &committed_content,
+                observed_content,
+            );
+            // Reuse this batch for exact line matching without rereading the commit.
+            if !content_eq_ignoring_line_endings(&content, &committed_content) {
+                differing.insert(file_path.clone(), committed_content);
+            }
+            content
         } else {
             committed_content
         };
@@ -2200,6 +2190,7 @@ impl VirtualAttributions {
         } else {
             collect_committed_hunks(repo, fallback_diff_base, commit_sha, effective_pathspecs)?
         };
+        let mut differing = HashMap::new();
         let carryover_snapshot = if let Some(snapshot) = final_state_snapshot {
             Some(build_carryover_snapshot(
                 repo,
@@ -2207,13 +2198,14 @@ impl VirtualAttributions {
                 commit_sha,
                 effective_pathspecs,
                 snapshot,
+                &mut differing,
             )?)
         } else {
             None
         };
         let (mut unstaged_hunks, pure_insertion_hunks) = if let Some(snapshot) = &carryover_snapshot
         {
-            collect_unstaged_hunks_from_snapshot(repo, commit_sha, effective_pathspecs, snapshot)?
+            collect_unstaged_hunks_from_snapshot(differing, snapshot)
         } else {
             collect_unstaged_hunks(repo, commit_sha, effective_pathspecs)?
         };
