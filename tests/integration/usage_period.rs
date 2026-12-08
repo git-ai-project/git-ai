@@ -64,6 +64,59 @@ fn assert_window(value: &Value, expected_label: &str, expected_days: i64) {
 }
 
 #[test]
+fn usage_counts_indexed_and_legacy_session_messages_without_changing_totals() {
+    use crate::repos::test_repo::DaemonTestScope;
+    use git_ai::metrics::{
+        CommittedValues, EventAttributes, MetricEvent, PosEncoded, SessionEventValues,
+        db::MetricsDatabase,
+    };
+    use serde_json::json;
+
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let (_dir, metrics_db_path) = isolated_metrics_db_path();
+    let path = std::path::Path::new(&metrics_db_path);
+    let mut db = MetricsDatabase::open_at_path(path).unwrap();
+    let url = "github.com/acme/project";
+    let attrs = EventAttributes::with_version("test")
+        .repo_url(url)
+        .tool("claude")
+        .session_id("session")
+        .to_sparse();
+    let commit = MetricEvent::new(&CommittedValues::new().ai_additions(vec![3]), attrs.clone());
+    let message = SessionEventValues::new(json!({"text": "transcript"}));
+    let last = MetricEvent::with_timestamp(commit.timestamp - 1, &message, attrs);
+    let mut first = last.clone();
+    first.timestamp -= 60;
+    db.insert_events(&[last, commit].map(|e| serde_json::to_string(&e).unwrap()))
+        .unwrap();
+    // No cached timestamp or kind. A malformed session value must still be
+    // rejected even though usage does not need the message body.
+    let mut malformed = serde_json::to_value(&first).unwrap();
+    malformed["v"] = Value::Null;
+    malformed["t"] = (first.timestamp - 1).into();
+    git_ai::sqlite::open_with_memory_limits(path)
+        .unwrap()
+        .execute(
+            "INSERT INTO metrics(event_json) VALUES (?1), (?2)",
+            [
+                serde_json::to_string(&first).unwrap(),
+                malformed.to_string(),
+            ],
+        )
+        .unwrap();
+
+    let stats = usage_json(&repo, &metrics_db_path, &[]);
+    assert_eq!(stats["sessions"]["total"], 1);
+    assert_eq!(stats["sessions"]["by_tool"], json!([["claude", 1]]));
+    assert_eq!(stats["sessions"]["yield_stats"]["shipped"], 1);
+    assert_eq!(stats["summary"]["longest_session_secs"], 60);
+    assert_eq!(stats["commits"]["ai_lines"], 3);
+    assert_eq!(stats["repos"][0]["repo_url"], url);
+    assert_eq!(stats["repos"][0]["sessions"], 1);
+    assert_eq!(stats["repos"][0]["ai_lines"], 3);
+}
+
+#[test]
 fn usage_period_valid_tokens_report_their_label_and_window() {
     let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
     let repo =
