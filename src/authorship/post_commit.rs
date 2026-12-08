@@ -10,7 +10,7 @@ use crate::authorship::rewrite::DiffTreeResult;
 use crate::authorship::stats::{stats_for_commit_stats_from_hunks, write_stats_to_terminal};
 use crate::authorship::virtual_attribution::{AuthorshipLogDiffContext, VirtualAttributions};
 use crate::authorship::working_log::{Checkpoint, CheckpointKind, WorkingLogEntry};
-use crate::config::Config;
+use crate::config::{Config, NotesBackendKind};
 use crate::error::GitAiError;
 use crate::git::notes_api::write_note;
 use crate::git::repository::{Repository, batch_read_paths_at_treeishes, exec_git};
@@ -431,7 +431,7 @@ where
     // Always use Config::fresh() to support runtime config updates
     // (especially important for daemon mode, but also good for consistency)
     let config = Config::fresh();
-    let custom_attrs = config.custom_attributes().clone();
+    let custom_attrs = config.custom_attributes();
 
     // Inject custom attributes into all PromptRecords and SessionRecords.
     if !custom_attrs.is_empty() {
@@ -447,7 +447,7 @@ where
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
 
-    write_note(repo, &commit_sha, &authorship_note_str)?;
+    write_commit_note(repo, &commit_sha, &authorship_note_str, &config)?;
 
     // Compute stats once (needed for both metrics and terminal output), unless preflight
     // estimate predicts this would be too expensive for the commit hook path.
@@ -840,7 +840,8 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     }
 
     // Inject custom attributes
-    let custom_attrs = Config::fresh().custom_attributes().clone();
+    let config = Config::fresh();
+    let custom_attrs = config.custom_attributes();
     if !custom_attrs.is_empty() {
         for pr in authorship_log.metadata.prompts.values_mut() {
             pr.custom_attributes = Some(custom_attrs.clone());
@@ -853,7 +854,7 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
     let authorship_note_str = authorship_log
         .serialize_to_string()
         .map_err(|_| GitAiError::Generic("Failed to serialize authorship log".to_string()))?;
-    write_note(repo, amended_commit, &authorship_note_str)?;
+    write_commit_note(repo, amended_commit, &authorship_note_str, &config)?;
 
     // Write INITIAL file for uncommitted attributions
     if !initial_attributions.files.is_empty() {
@@ -876,6 +877,23 @@ pub(crate) fn post_commit_amend_with_recovery_timestamps_detailed(
         authorship_note: authorship_note_str,
         parent_sha,
     })
+}
+
+// Use the same fresh config as the note attributes. Backend selection must
+// agree with write_note even if the config file changed during daemon operation.
+fn write_commit_note(
+    repo: &Repository,
+    commit: &str,
+    content: &str,
+    config: &Config,
+) -> Result<(), GitAiError> {
+    if config.has_repository_filters()
+        && Config::get().notes_backend_kind() == NotesBackendKind::GitNotes
+        && !config.is_allowed_repository_with_remotes(repo.remotes_with_urls().ok().as_ref())
+    {
+        return Ok(());
+    }
+    write_note(repo, commit, content)
 }
 
 #[derive(Debug, Clone)]
