@@ -76,7 +76,8 @@ def snapshot(repo):
                 if (not target.is_relative_to(repo) or not target.is_file() or
                         os.fsencode(target.relative_to(repo)) not in visible):
                     raise ValueError('symlink target is outside visible regular working files')
-                value = ['symlink', digest(os.fsencode(os.readlink(path)))]
+                value = ['symlink', digest(os.fsencode(os.readlink(path))),
+                         os.fsencode(target.relative_to(repo)).hex()]
             elif stat.S_ISREG(info.st_mode):
                 value = ['file', stat.S_IMODE(info.st_mode), file_digest(path)]
             else:
@@ -107,6 +108,13 @@ def prerequisites(task, repo):
                                           timeout=30, cwd=repo).decode().strip()
         result[name] = {'path': str(Path(path).absolute()), 'version': version,
                         'sha256': file_digest(Path(path))}
+    # Cargo dispatches these separately; the rustup proxy alone does not identify
+    # the selected toolchain's formatter/linter or prove they remain installed.
+    for component in ('fmt', 'clippy'):
+        command = [result['cargo']['path'], component, '--version']
+        version = subprocess.check_output(command, stderr=subprocess.STDOUT,
+                                          timeout=30, cwd=repo).decode().strip()
+        result[component] = {'command': command, 'version': version}
     return result
 
 
@@ -139,7 +147,9 @@ def log_evidence(log, is_test):
         return result
     if any((ord(c) < 32 and c not in '\t\r\n') or 127 <= ord(c) <= 159 for c in output):
         result.update(status='unknown', reason='unsupported terminal control in output')
-    if re.search(r'(?i)\btruncat(?:ed|ion)\b', output):
+    # Match diagnostic lines, not filter names in Task echoes or Rust test names.
+    if re.search(r'(?im)^(?:warning:\s*)?(?:output\s+(?:(?:was|is|has been)\s+)?'
+                 r'truncated\b|truncated\s+output\b|output\s+truncation\b)', output):
         result.update(status='unknown', reason='output reports truncation')
     if is_test:
         summaries = [SUMMARY.fullmatch(line) for line in output.splitlines(keepends=True)

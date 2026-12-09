@@ -333,6 +333,103 @@ if step == 'test':
         self.assertEqual(report['prerequisites']['rustc']['version'], 'fixture rustc at repo')
         self.assertEqual(report['prerequisites']['cargo']['version'], 'fixture cargo at repo')
 
+
+    def test_truncation_words_in_focused_commands_are_not_diagnostics(self):
+        for word in ('truncated', 'truncation'):
+            with self.subTest(word=word):
+                result = self.run_preflight('--test-filter', word)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path, report = self.report(result)
+                self.assertEqual(report['steps'][-1]['tests_passed'], 2)
+                self.assertEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_ignored_intermediate_symlink_retargeting_invalidates_report(self):
+        rules = self.repo / 'AGENTS.md'
+        rules.unlink()
+        rules.symlink_to('local-rules')
+        intermediate = self.repo / 'local-rules'
+        intermediate.symlink_to('code.txt')
+        (self.repo / '.gitignore').write_text('local-rules\n')
+        self.git('add', 'AGENTS.md', '.gitignore')
+        self.git('commit', '-qm', 'symlink fixture')
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, _ = self.report(result)
+        self.assertEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+        intermediate.unlink()
+        intermediate.symlink_to('CONTRIBUTING.md')
+        self.assertEqual(self.git('status', '--porcelain'), b'')
+        self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
+    def test_missing_cargo_components_invalidate_report(self):
+        tools = self.root / 'tools'
+        tools.mkdir()
+        unavailable = self.root / 'unavailable-component'
+        cargo = tools / 'cargo'
+        cargo.write_text('#!' + sys.executable + '\nimport pathlib,sys\n'
+                         + f'flag = pathlib.Path({str(unavailable)!r})\n'
+                         + 'if flag.exists() and sys.argv[1] == flag.read_text(): sys.exit(1)\n'
+                         + 'print("fixture cargo component version")\n')
+        cargo.chmod(0o755)
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        result = self.run_preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path, _ = self.report(result)
+        self.assertEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+        for component in ('fmt', 'clippy'):
+            with self.subTest(component=component):
+                unavailable.write_text(component)
+                self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+                missing = self.run_preflight()
+                self.assertNotEqual(missing.returncode, 0)
+                _, report = self.report(missing)
+                self.assertEqual(report['status'], 'unknown')
+                unavailable.unlink()
+
+    def test_real_taskfile_preserves_literal_filter_argument(self):
+        # Exercise the shipped Taskfile, replacing only Cargo at its process boundary.
+        shutil.copyfile(SCRIPT.parents[1] / 'Taskfile.yml', self.repo / 'Taskfile.yml')
+        tools = self.root / 'tools'
+        tools.mkdir()
+        recorded = self.root / 'cargo-argv.json'
+        marker = self.root / 'shell-interpolation'
+        cargo = tools / 'cargo'
+        cargo.write_text('#!' + sys.executable + '\nimport json,pathlib,sys\n'
+                         + 'if sys.argv[1] == "test":\n'
+                         + f'    pathlib.Path({str(recorded)!r}).write_text(json.dumps(sys.argv[1:]))\n'
+                         + '    print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")\n'
+                         + 'else: print("fixture cargo version")\n')
+        cargo.chmod(0o755)
+        self.env['PATH'] = str(tools) + os.pathsep + os.environ['PATH']
+        for value in ('', 'src/uuid.rs - uuid::generate_v4',
+                      "literal 'quote' \"double\" ; $(touch " + str(marker) + ')'):
+            with self.subTest(value=value):
+                result = self.run_preflight('--test-filter', value)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                argv = json.loads(recorded.read_text())
+                expected = ['test', value, '--'] if value else ['test', '--']
+                self.assertEqual(argv[:len(expected)], expected)
+                self.assertFalse(marker.exists())
+
+
+    def test_colored_truncation_warning_is_rejected_during_run_and_verify(self):
+        fixture = self.repo / 'fixture.py'
+        fixture.write_text(fixture.read_text() + "\nif step == 'fmt' and mode == 'colored-truncation':\n    print('\\x1b[33mWarning: output truncated\\x1b[0m')\n")
+        result = self.run_preflight(mode='colored-truncation')
+        with self.subTest(phase='run'):
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(self.report(result)[1]['status'], 'unknown')
+        healthy = self.run_preflight()
+        self.assertEqual(healthy.returncode, 0, healthy.stderr)
+        path, report = self.report(healthy)
+        step = report['steps'][0]
+        log = path.parent / step['log']
+        log.write_bytes(log.read_bytes() + b'\x1b[33mWarning: output truncated\x1b[0m\n')
+        step['sha256'] = hashlib.sha256(log.read_bytes()).hexdigest()
+        path.write_text(json.dumps(report))
+        with self.subTest(phase='verify'):
+            self.assertNotEqual(self.run_preflight('--verify', str(path)).returncode, 0)
+
     def test_linked_worktree_uses_its_own_git_directory(self):
         linked = self.root / 'linked'
         self.git('worktree', 'add', '-qb', 'linked', str(linked))
