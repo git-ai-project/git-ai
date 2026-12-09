@@ -3,7 +3,7 @@ use crate::error::GitAiError;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::CstRootNode;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -513,6 +513,27 @@ pub fn ensure_parent_dir(path: &Path) -> Result<(), GitAiError> {
         })?;
     }
     Ok(())
+}
+
+/// Whether a line of `content` equals `marker`, ignoring surrounding whitespace.
+/// Installers use it to tell the files they wrote from files of other tools.
+pub fn has_marker_line(content: &str, marker: &str) -> bool {
+    content.lines().any(|line| line.trim() == marker.trim())
+}
+
+/// Read a text file, or `None` when it does not exist. Any other error names
+/// `label`, the thing the file belongs to, so the user can tell what failed.
+pub fn read_file_if_exists(path: &Path, label: &str) -> Result<Option<String>, GitAiError> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(GitAiError::Generic(format!(
+            "Unable to access {} at {}: {}",
+            label,
+            path.display(),
+            error
+        ))),
+    }
 }
 
 /// Check if a command is a git-ai checkpoint command
