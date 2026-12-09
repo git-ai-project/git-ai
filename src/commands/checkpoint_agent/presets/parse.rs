@@ -28,6 +28,16 @@ pub fn str_or_default_multi<'a>(data: &'a Value, keys: &[&str], default: &'a str
         .unwrap_or(default)
 }
 
+/// Drop a leading `provider/` segment from a model name
+/// (`anthropic/claude-x` -> `claude-x`). A name with nothing after the last
+/// `/` stays as given.
+pub fn strip_provider_prefix(model: &str) -> String {
+    match model.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name.to_string(),
+        _ => model.to_string(),
+    }
+}
+
 pub fn required_file_stem(data: &Value, path_key: &str) -> Result<String, GitAiError> {
     let path_str = required_str(data, path_key)?;
     Path::new(path_str)
