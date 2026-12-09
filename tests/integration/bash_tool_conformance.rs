@@ -652,6 +652,26 @@ fn test_classify_tool_opencode() {
 }
 
 #[test]
+fn test_classify_tool_hermes() {
+    assert_eq!(
+        classify_tool(Agent::Hermes, "write_file"),
+        ToolClass::FileEdit
+    );
+    assert_eq!(classify_tool(Agent::Hermes, "patch"), ToolClass::FileEdit);
+    assert_eq!(classify_tool(Agent::Hermes, "terminal"), ToolClass::Bash);
+    assert_eq!(
+        classify_tool(Agent::Hermes, "execute_code"),
+        ToolClass::Bash
+    );
+    assert_eq!(classify_tool(Agent::Hermes, "read_file"), ToolClass::Skip);
+    assert_eq!(
+        classify_tool(Agent::Hermes, "skill_manage"),
+        ToolClass::Skip
+    );
+    assert_eq!(classify_tool(Agent::Hermes, ""), ToolClass::Skip);
+}
+
+#[test]
 fn test_classify_tool_codex() {
     assert_eq!(classify_tool(Agent::Codex, "Bash"), ToolClass::Bash);
     assert_eq!(
