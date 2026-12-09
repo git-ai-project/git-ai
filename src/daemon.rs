@@ -8374,7 +8374,10 @@ impl ActorDaemonCoordinator {
     /// Progress is logged every few seconds. Returns an `AwaitResult` describing
     /// whether the daemon was idle before the timeout and how much telemetry
     /// (if any) is still pending.
-    async fn await_completion(self: &Arc<Self>, timeout_secs: u64) -> AwaitResult {
+    async fn await_completion(
+        self: &Arc<Self>,
+        timeout_secs: u64,
+    ) -> Result<AwaitResult, GitAiError> {
         use tokio::time::{Duration, Instant, timeout};
 
         let start = Instant::now();
@@ -8506,6 +8509,7 @@ impl ActorDaemonCoordinator {
                     }
                     Ok(Err(e)) => {
                         tracing::warn!(error = %e, "await: telemetry flush failed");
+                        return Err(e);
                     }
                     Err(_) => {
                         result.timed_out = true;
@@ -8520,7 +8524,7 @@ impl ActorDaemonCoordinator {
             && result.metrics_remaining == 0
             && result.notes_remaining == 0
             && !self.has_pending_daemon_work();
-        result
+        Ok(result)
     }
 
     fn has_pending_daemon_work(&self) -> bool {
@@ -8655,12 +8659,14 @@ impl ActorDaemonCoordinator {
                         .map(|v| ControlResponse::ok(None, Some(v)))
                         .map_err(GitAiError::from)
                 }),
-            ControlRequest::Await { timeout_secs } => {
-                let result = self.await_completion(timeout_secs).await;
-                serde_json::to_value(result)
-                    .map(|v| ControlResponse::ok(None, Some(v)))
-                    .map_err(GitAiError::from)
-            }
+            ControlRequest::Await { timeout_secs } => self
+                .await_completion(timeout_secs)
+                .await
+                .and_then(|result| {
+                    serde_json::to_value(result)
+                        .map(|v| ControlResponse::ok(None, Some(v)))
+                        .map_err(GitAiError::from)
+                }),
             ControlRequest::BashSessionStart {
                 repo_work_dir,
                 original_cwd,
