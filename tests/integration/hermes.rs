@@ -1,14 +1,31 @@
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
+use git_ai::authorship::authorship_log_serialization::generate_session_id;
+use git_ai::metrics::{
+    PosEncoded, SessionEventValues, attrs::attr_pos, db::MetricsDatabase, types::MetricEventId,
+};
+use git_ai::streams::{StreamRecord, StreamsDatabase};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const SESSION_ID: &str = "hermes-session-1";
 const MODEL: &str = "claude-opus-4-5";
 
 /// Runs `git-ai checkpoint hermes` the way the Hermes plugin does for one hook.
-fn checkpoint(repo: &TestRepo, event: &str, tool: &str, call_id: &str, args: Value) {
-    let hook_input = json!({
+/// `extra` holds payload fields beyond the common set, such as
+/// `session_store_path`, and is merged over them.
+fn checkpoint_with(
+    repo: &TestRepo,
+    event: &str,
+    tool: &str,
+    call_id: &str,
+    args: Value,
+    extra: &Value,
+) {
+    let mut hook_input = json!({
         "hook_event_name": event,
         "session_id": SESSION_ID,
         "tool_name": tool,
@@ -16,17 +33,36 @@ fn checkpoint(repo: &TestRepo, event: &str, tool: &str, call_id: &str, args: Val
         "tool_args": args,
         "cwd": repo.canonical_path().to_string_lossy(),
         "model": format!("anthropic/{MODEL}"),
-    })
-    .to_string();
-    repo.git_ai(&["checkpoint", "hermes", "--hook-input", &hook_input])
-        .unwrap_or_else(|e| panic!("{tool} {event} checkpoint should succeed: {e}"));
+    });
+    hook_input
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    repo.git_ai(&[
+        "checkpoint",
+        "hermes",
+        "--hook-input",
+        &hook_input.to_string(),
+    ])
+    .unwrap_or_else(|e| panic!("{tool} {event} checkpoint should succeed: {e}"));
 }
 
 /// Pre hook, then the edit, then post hook, as Hermes runs one tool call.
-fn tool_call(repo: &TestRepo, tool: &str, call_id: &str, args: Value, edit: impl FnOnce()) {
-    checkpoint(repo, "pre_tool_call", tool, call_id, args.clone());
+fn tool_call_with(
+    repo: &TestRepo,
+    tool: &str,
+    call_id: &str,
+    args: Value,
+    extra: &Value,
+    edit: impl FnOnce(),
+) {
+    checkpoint_with(repo, "pre_tool_call", tool, call_id, args.clone(), extra);
     edit();
-    checkpoint(repo, "post_tool_call", tool, call_id, args);
+    checkpoint_with(repo, "post_tool_call", tool, call_id, args, extra);
+}
+
+fn tool_call(repo: &TestRepo, tool: &str, call_id: &str, args: Value, edit: impl FnOnce()) {
+    tool_call_with(repo, tool, call_id, args, &json!({}), edit);
 }
 
 /// A tool-use id that only `repo` sends. The daemon keys a bash call by session
@@ -159,6 +195,303 @@ fn test_hermes_execute_code_edit_is_ai() {
     let commit = repo.stage_all_and_commit("Hermes execute_code").unwrap();
     file.assert_committed_lines(lines!["base".unattributed_human(), "from code".ai(),]);
     assert_note_names_hermes_session(&commit);
+}
+
+/// A Hermes `state.db` in `dir`, built from the v0.23.2 schema, with the given
+/// `schema_version` row.
+fn create_store(dir: &Path, version: i64) -> (PathBuf, rusqlite::Connection) {
+    let path = dir.join("state.db");
+    let conn = git_ai::sqlite::open_with_memory_limits(&path).unwrap();
+    conn.execute_batch(&crate::test_utils::load_fixture("hermes-state/schema.sql"))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO schema_version (version) VALUES (?1)",
+        [version],
+    )
+    .unwrap();
+    (path, conn)
+}
+
+/// One `messages` row of `session`, as Hermes writes it.
+fn add_message(
+    conn: &rusqlite::Connection,
+    session: &str,
+    role: &str,
+    uid: &str,
+    tool_calls: Option<Value>,
+    tool_call_id: Option<&str>,
+) {
+    conn.execute(
+        "INSERT INTO sessions (id, source, started_at) VALUES (?1, 'cli', 0) \
+         ON CONFLICT(id) DO NOTHING",
+        [session],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO messages \
+         (session_id, role, content, tool_calls, tool_call_id, tool_name, timestamp, message_uid) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1700000000.5, ?7)",
+        rusqlite::params![
+            session,
+            role,
+            format!("{role} text"),
+            tool_calls.map(|calls| calls.to_string()),
+            tool_call_id,
+            tool_call_id.map(|_| "write_file"),
+            uid,
+        ],
+    )
+    .unwrap();
+}
+
+/// The rows of one write_file turn: user, assistant with a tool call, tool
+/// result. Returns their event ids, which are their `message_uid` values.
+fn add_write_file_turn(conn: &rusqlite::Connection, session: &str) -> BTreeSet<String> {
+    add_message(conn, session, "user", "uid-user", None, None);
+    add_message(
+        conn,
+        session,
+        "assistant",
+        "uid-assistant",
+        Some(json!([{
+            "id": "call-1",
+            "type": "function",
+            "function": { "name": "write_file", "arguments": "{}" }
+        }])),
+        None,
+    );
+    add_message(conn, session, "tool", "uid-tool", None, Some("call-1"));
+    ["uid-user", "uid-assistant", "uid-tool"]
+        .map(String::from)
+        .into()
+}
+
+/// A repo whose daemon writes metrics to `<dir>/metrics.db`, with prompts kept.
+fn repo_with_metrics(dir: &Path) -> (TestRepo, PathBuf) {
+    let metrics_path = dir.join("metrics.db");
+    let mut repo = TestRepo::new_with_daemon_env(&[(
+        "GIT_AI_TEST_METRICS_DB_PATH",
+        metrics_path.to_str().unwrap(),
+    )]);
+    repo.patch_git_ai_config(|patch| patch.exclude_prompts_in_repositories = Some(vec![]));
+    (repo, metrics_path)
+}
+
+/// The session events that the daemon recorded for the Hermes session `external_id`.
+fn session_events(
+    metrics_path: &Path,
+    external_id: &str,
+) -> Vec<git_ai::metrics::db::MetricHistoryRecord> {
+    let Ok(metrics) = MetricsDatabase::open_at_path(metrics_path) else {
+        return Vec::new();
+    };
+    metrics
+        .get_metric_history(0, None, &[MetricEventId::SessionEvent as u16])
+        .unwrap()
+        .into_iter()
+        .filter(|record| {
+            record
+                .event
+                .attrs
+                .get(&attr_pos::EXTERNAL_SESSION_ID.to_string())
+                .and_then(|value| value.as_str())
+                == Some(external_id)
+        })
+        .collect()
+}
+
+/// Waits for `want` session events of the Hermes session `external_id`.
+fn wait_for_session_events(
+    metrics_path: &Path,
+    external_id: &str,
+    want: usize,
+) -> Vec<git_ai::metrics::db::MetricHistoryRecord> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let records = session_events(metrics_path, external_id);
+        if records.len() >= want {
+            return records;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Transcript events missing: {} of {want}",
+            records.len()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn external_event_id(record: &git_ai::metrics::db::MetricHistoryRecord) -> String {
+    SessionEventValues::from_sparse(&record.event.values)
+        .external_event_id
+        .unwrap()
+}
+
+fn attr_str(record: &git_ai::metrics::db::MetricHistoryRecord, pos: usize) -> Option<&str> {
+    record
+        .event
+        .attrs
+        .get(&pos.to_string())
+        .and_then(|value| value.as_str())
+}
+
+/// The stream row of the Hermes session `external_id`, once the daemon has
+/// updated it and `ready` accepts it.
+fn wait_for_stream(
+    repo: &TestRepo,
+    store: &Path,
+    external_id: &str,
+    ready: impl Fn(&StreamRecord) -> bool,
+) -> StreamRecord {
+    let tracking_path = git_ai::daemon::DaemonConfig::from_home(&repo.daemon_home_path())
+        .internal_dir
+        .join("transcripts-db");
+    let canonical_store = store.canonicalize().unwrap().display().to_string();
+    let session_key = generate_session_id(external_id, "hermes");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Ok(tracking) = StreamsDatabase::open(&tracking_path)
+            && let Some(stream) = tracking
+                .get_stream(&session_key, "transcript", &canonical_store)
+                .unwrap()
+            && ready(&stream)
+        {
+            return stream;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "The stream of {external_id} did not reach the expected state"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn test_hermes_transcript_shares_session_key_with_note() {
+    let storage = tempfile::tempdir().unwrap();
+    let (store, conn) = create_store(storage.path(), 33);
+    let expected_ids = add_write_file_turn(&conn, SESSION_ID);
+    // A row of another session in the same store must stay out of this stream.
+    add_message(&conn, "other-session", "user", "uid-other", None, None);
+    drop(conn);
+
+    let (repo, metrics_path) = repo_with_metrics(storage.path());
+    let path = repo.canonical_path().join("notes.txt");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut file = repo.filename("notes.txt");
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+
+    let args = json!({ "path": path.to_string_lossy() });
+    let extra = json!({ "session_store_path": store.to_string_lossy(), "parent_session_id": "" });
+    tool_call_with(&repo, "write_file", "call-1", args, &extra, || {
+        fs::write(&path, "base\nai line\n").unwrap();
+    });
+    let commit = repo.stage_all_and_commit("Hermes edit").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human(), "ai line".ai()]);
+    assert_note_names_hermes_session(&commit);
+
+    // The note and the transcript stream name the session by the same key.
+    let session_key = generate_session_id(SESSION_ID, "hermes");
+    assert_eq!(
+        commit.authorship_log.metadata.sessions.keys().next(),
+        Some(&session_key)
+    );
+    let records = wait_for_session_events(&metrics_path, SESSION_ID, expected_ids.len());
+    assert_eq!(
+        records
+            .iter()
+            .map(external_event_id)
+            .collect::<BTreeSet<_>>(),
+        expected_ids,
+        "one event per row of this session, none of the other session"
+    );
+    for record in &records {
+        assert_eq!(
+            attr_str(record, attr_pos::SESSION_ID),
+            Some(session_key.as_str())
+        );
+        assert_eq!(record.event.timestamp, 1_700_000_000);
+    }
+    let stream = wait_for_stream(&repo, &store, SESSION_ID, |s| s.last_processed_at > 0);
+    assert_eq!(stream.stream_format, "HermesSqlite");
+    assert_eq!(stream.processing_errors, 0, "{:?}", stream.last_error);
+}
+
+#[test]
+fn test_hermes_unsupported_store_keeps_checkpoint_and_skips_transcript() {
+    let storage = tempfile::tempdir().unwrap();
+    let (store, conn) = create_store(storage.path(), 31);
+    add_write_file_turn(&conn, SESSION_ID);
+    drop(conn);
+
+    let (repo, metrics_path) = repo_with_metrics(storage.path());
+    let path = repo.canonical_path().join("notes.txt");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut file = repo.filename("notes.txt");
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+
+    let args = json!({ "path": path.to_string_lossy() });
+    let extra = json!({ "session_store_path": store.to_string_lossy() });
+    tool_call_with(&repo, "write_file", "call-1", args, &extra, || {
+        fs::write(&path, "base\nai line\n").unwrap();
+    });
+    let commit = repo.stage_all_and_commit("Hermes edit").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human(), "ai line".ai()]);
+    assert_note_names_hermes_session(&commit);
+
+    let stream = wait_for_stream(&repo, &store, SESSION_ID, |s| s.processing_errors > 0);
+    let error = stream.last_error.unwrap_or_default();
+    assert!(
+        error.contains("schema version 31"),
+        "the error names the version: {error}"
+    );
+    repo.sync_daemon();
+    assert!(
+        session_events(&metrics_path, SESSION_ID).is_empty(),
+        "an unsupported store gives no transcript events"
+    );
+}
+
+#[test]
+fn test_hermes_subagent_session_links_parent() {
+    const PARENT_ID: &str = "hermes-parent-session";
+    let storage = tempfile::tempdir().unwrap();
+    let (store, conn) = create_store(storage.path(), 33);
+    let expected_ids = add_write_file_turn(&conn, SESSION_ID);
+    drop(conn);
+
+    let (repo, metrics_path) = repo_with_metrics(storage.path());
+    let path = repo.canonical_path().join("notes.txt");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut file = repo.filename("notes.txt");
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+
+    // The child session of a `delegate_task` call: the plugin sends its parent.
+    let args = json!({ "path": path.to_string_lossy() });
+    let extra =
+        json!({ "session_store_path": store.to_string_lossy(), "parent_session_id": PARENT_ID });
+    tool_call_with(&repo, "write_file", "call-1", args, &extra, || {
+        fs::write(&path, "base\nai line\n").unwrap();
+    });
+    let commit = repo.stage_all_and_commit("Hermes subagent edit").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human(), "ai line".ai()]);
+    assert_note_names_hermes_session(&commit);
+
+    let stream = wait_for_stream(&repo, &store, SESSION_ID, |s| s.last_processed_at > 0);
+    assert_eq!(stream.external_session_id, SESSION_ID);
+    assert_eq!(
+        stream.external_parent_session_id.as_deref(),
+        Some(PARENT_ID)
+    );
+    for record in wait_for_session_events(&metrics_path, SESSION_ID, expected_ids.len()) {
+        assert_eq!(
+            attr_str(&record, attr_pos::EXTERNAL_PARENT_SESSION_ID),
+            Some(PARENT_ID)
+        );
+    }
 }
 
 /// Runs the plugin template under `python3`, as the OpenCode tests run theirs

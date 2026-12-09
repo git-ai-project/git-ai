@@ -1,7 +1,8 @@
 use super::{
     AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, parse,
+    PresetContext, StreamFormat, StreamSource, parse,
 };
+use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
 use crate::commands::checkpoint_agent::bash_tool::{self, Agent, ToolClass};
 use crate::error::GitAiError;
@@ -25,6 +26,12 @@ struct HermesHookInput {
     cwd: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    /// The session that spawned this one with `delegate_task`; empty for a root session.
+    #[serde(default)]
+    parent_session_id: Option<String>,
+    /// The Hermes `state.db` that holds the session transcript.
+    #[serde(default)]
+    session_store_path: Option<String>,
 }
 
 /// What a Hermes tool call touches: the files it names, or a directory that a
@@ -148,6 +155,17 @@ impl AgentPreset for HermesPreset {
             input.cwd.as_deref().unwrap_or_default(),
         )?;
 
+        let stream_source = input
+            .session_store_path
+            .filter(|path| !path.trim().is_empty())
+            .map(|path| StreamSource {
+                path: PathBuf::from(path),
+                format: StreamFormat::HermesSqlite,
+                session_id: generate_session_id(&input.session_id, "hermes"),
+                external_session_id: input.session_id.clone(),
+                external_parent_session_id: input.parent_session_id.filter(|id| !id.is_empty()),
+            });
+
         let model = parse::strip_provider_prefix(input.model.as_deref().unwrap_or_default().trim());
         let context_cwd = match &target {
             Target::Files { cwd, .. } | Target::Shell { cwd, .. } => cwd.clone(),
@@ -180,7 +198,7 @@ impl AgentPreset for HermesPreset {
                 context,
                 file_paths: paths,
                 dirty_files: None,
-                stream_source: None,
+                stream_source,
                 tool_use_id,
             }),
             (Target::Shell { command, .. }, true) => ParsedHookEvent::PreBashCall(PreBashCall {
@@ -192,7 +210,7 @@ impl AgentPreset for HermesPreset {
                 context,
                 tool_use_id: tool_use_id.unwrap_or_else(|| "bash".to_string()),
                 command,
-                stream_source: None,
+                stream_source,
             }),
         };
         Ok(vec![event])
@@ -470,6 +488,98 @@ mod tests {
                     assert_eq!(e.context.agent_id.model, expected, "model {model:?}")
                 }
                 other => panic!("expected PreFileEdit, got {other:?}"),
+            }
+        }
+    }
+
+    /// The `stream_source` of a post event; `None` for a pre event.
+    fn stream_source_of(event: &ParsedHookEvent) -> Option<StreamSource> {
+        match event {
+            ParsedHookEvent::PostFileEdit(e) => e.stream_source.clone(),
+            ParsedHookEvent::PostBashCall(e) => e.stream_source.clone(),
+            ParsedHookEvent::PreFileEdit(_) | ParsedHookEvent::PreBashCall(_) => None,
+            other => panic!("unexpected event {other:?}"),
+        }
+    }
+
+    /// The payload for `tool`, with `fields` added at the top level.
+    fn payload_with(event: &str, tool: &str, args: &Value, fields: Value) -> String {
+        let mut input: Value =
+            serde_json::from_str(&payload(event, tool, args.clone(), &project_str())).unwrap();
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+        input.to_string()
+    }
+
+    #[test]
+    fn test_hermes_post_events_carry_state_db_stream_source() {
+        let store = project().join("state.db");
+        let tools = [
+            ("write_file", json!({"path": project().join("a.txt")})),
+            ("terminal", json!({"command": "echo hi >> a.txt"})),
+        ];
+        // (extra payload fields, expected parent id; `None` expects a stream source
+        // with no parent) and the payloads that give no stream source at all.
+        let with_source = [
+            (
+                json!({"parent_session_id": "parent-1", "session_store_path": store}),
+                Some("parent-1"),
+            ),
+            (
+                json!({"parent_session_id": "", "session_store_path": store}),
+                None,
+            ),
+            (json!({"session_store_path": store}), None),
+        ];
+        let without_source = [
+            json!({"parent_session_id": "parent-1", "session_store_path": ""}),
+            json!({"parent_session_id": "parent-1"}),
+        ];
+
+        for (tool, args) in &tools {
+            for (fields, parent) in &with_source {
+                let post = HermesPreset
+                    .parse(
+                        &payload_with("post_tool_call", tool, args, fields.clone()),
+                        "t",
+                    )
+                    .unwrap()
+                    .remove(0);
+                let source = stream_source_of(&post)
+                    .unwrap_or_else(|| panic!("{tool} {fields}: no stream source"));
+                assert_eq!(source.path, store, "{tool} {fields}");
+                assert_eq!(source.format, StreamFormat::HermesSqlite);
+                assert_eq!(source.session_id, generate_session_id("sess-1", "hermes"));
+                assert_eq!(source.external_session_id, "sess-1");
+                assert_eq!(
+                    source.external_parent_session_id.as_deref(),
+                    *parent,
+                    "{tool} {fields}"
+                );
+
+                let pre = HermesPreset
+                    .parse(
+                        &payload_with("pre_tool_call", tool, args, fields.clone()),
+                        "t",
+                    )
+                    .unwrap()
+                    .remove(0);
+                assert!(
+                    stream_source_of(&pre).is_none(),
+                    "{tool} {fields}: pre event"
+                );
+            }
+            for fields in &without_source {
+                let post = HermesPreset
+                    .parse(
+                        &payload_with("post_tool_call", tool, args, fields.clone()),
+                        "t",
+                    )
+                    .unwrap()
+                    .remove(0);
+                assert!(stream_source_of(&post).is_none(), "{tool} {fields}");
             }
         }
     }

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 // Bound source JSON plus row overhead, not RSS: parsing expands JSON. A single
 // oversized event is returned alone so its message/parts are never truncated.
-const BATCH_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
-const ROW_OVERHEAD_BYTES: u64 = 256;
+pub(crate) const BATCH_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const ROW_OVERHEAD_BYTES: u64 = 256;
 
 /// OpenCode agent that reads from an OpenCode SQLite database.
 pub struct OpenCodeAgent {
@@ -34,7 +34,7 @@ pub fn open_sqlite_readonly(path: &Path) -> Result<Connection, StreamError> {
     let conn =
         crate::sqlite::open_with_flags_and_memory_limits(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .map_err(|e| StreamError::Fatal {
-                message: format!("Failed to open OpenCode database {}: {}", path.display(), e),
+                message: format!("Failed to open SQLite database {}: {}", path.display(), e),
             })?;
 
     conn.execute_batch("PRAGMA busy_timeout = 5000;")
