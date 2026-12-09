@@ -1415,23 +1415,14 @@ fn redact_env_value(key: &str, value: &str) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    use crate::diagnostics::partial_output;
+
     #[cfg(not(windows))]
     fn stdout_stderr_sleep_command() -> (&'static str, Vec<&'static str>) {
         (
             "sh",
             vec!["-c", "printf out; printf err >&2; exec sleep 60"],
-        )
-    }
-
-    #[cfg(windows)]
-    fn stdout_stderr_sleep_command() -> (&'static str, Vec<&'static str>) {
-        (
-            "powershell.exe",
-            vec![
-                "-NoProfile",
-                "-Command",
-                "[Console]::Out.Write('out'); [Console]::Error.Write('err'); Start-Sleep -Seconds 60",
-            ],
         )
     }
 
@@ -1564,9 +1555,16 @@ mod tests {
 
     #[test]
     fn test_run_command_capture_with_timeout_reports_partial_output() {
+        #[cfg(windows)]
+        let exe = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let (program, args) = (exe.to_str().unwrap(), partial_output::ARGS);
+        #[cfg(not(windows))]
         let (program, args) = stdout_stderr_sleep_command();
-        // Allow powershell.exe to start and write both streams on busy CI runners.
+        // Allow the Windows child to start and write both streams on busy CI runners.
         let timeout = Duration::from_millis(if cfg!(windows) { 5_000 } else { 300 });
+        #[cfg(windows)]
+        let start = std::time::Instant::now();
         let err = run_command_capture_with_timeout(program, &args, timeout).unwrap_err();
 
         assert!(err.contains("timed out after"), "{err}");
@@ -1575,6 +1573,23 @@ mod tests {
                 || err.contains("failed to kill child process"),
             "{err}"
         );
+        #[cfg(windows)]
+        {
+            assert!(start.elapsed() >= timeout, "{err}");
+            let prefix = format!(
+                "timed out after {:.1}s running '{}'; sent kill to child process; \
+                 child process exited after timeout with status ",
+                timeout.as_secs_f64(),
+                format_command_for_error(program, &args),
+            );
+            let (status, stdout) = err
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix("; stderr before timeout: err"))
+                .and_then(|s| s.split_once("; stdout before timeout: "))
+                .unwrap_or_else(|| panic!("{err}"));
+            partial_output::check(status.parse().unwrap(), stdout);
+        }
+        #[cfg(not(windows))]
         assert!(err.contains("stdout before timeout: out"), "{err}");
         assert!(err.contains("stderr before timeout: err"), "{err}");
     }
