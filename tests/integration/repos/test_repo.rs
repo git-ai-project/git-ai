@@ -2491,6 +2491,13 @@ impl TestRepo {
         self.sync_daemon_family(target_repo_path);
     }
 
+    pub(crate) fn sync_daemon_family_for_path(&self, repo_path: &Path) {
+        if !self.has_active_daemon() {
+            return;
+        }
+        self.sync_daemon_family(repo_path);
+    }
+
     fn sync_daemon_family(&self, repo_path: &Path) {
         let repo_working_dir = repo_path
             .canonicalize()
