@@ -929,7 +929,9 @@ fn daemon_family_status_detail(repo_path: &Path) -> String {
 
     match read_daemon_family_status(&config, repo_path) {
         Ok(status) => format!(
-            "daemon status for repo: latest_seq={}, last_error={}",
+            "daemon status for repo: latest_seq={}, last_error={}\n    \
+             This counter includes Git commands and checkpoints applied in the current daemon state. \
+             It cannot tell whether Git sent a particular event.",
             status.latest_seq,
             status.last_error.as_deref().unwrap_or("<none>")
         ),
@@ -1016,6 +1018,26 @@ fn validate_self_check_blame_analysis(
 
     for (line, expected_class) in expected {
         let actual = classify_line(&analysis, line);
+        if actual != expected_class {
+            let explanation = if actual != LineClassification::Untracked {
+                ""
+            } else if analysis.humans.is_empty()
+                && analysis.prompt_records.is_empty()
+                && analysis.session_records.is_empty()
+            {
+                "\n    Blame returned no human, prompt or session records. \
+                 A missing or unreadable authorship note can also look untracked."
+            } else {
+                "\n    Blame returned records but no credit for this line."
+            };
+            return Err(format!(
+                "unexpected attribution for line {}: got {}, expected {}{explanation}\n{}",
+                line,
+                actual.as_str(),
+                expected_class.as_str(),
+                format_blame_analysis_debug(&analysis)
+            ));
+        }
         let raw_author = analysis
             .line_authors
             .get(&line)
@@ -1028,15 +1050,6 @@ fn validate_self_check_blame_analysis(
             expected_class.as_str(),
             raw_author
         ));
-        if actual != expected_class {
-            return Err(format!(
-                "unexpected attribution for line {}: got {}, expected {}\n{}",
-                line,
-                actual.as_str(),
-                expected_class.as_str(),
-                format_blame_analysis_debug(&analysis)
-            ));
-        }
     }
 
     details.push(format_blame_analysis_debug(&analysis));
@@ -1373,6 +1386,33 @@ fn format_status(status: Option<i32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn untracked_self_check_keeps_the_line_and_blame_evidence() {
+        let mut analysis = BlameAnalysisResult {
+            line_authors: (1..=3).map(|n| (n, "human".to_string())).collect(),
+            prompt_records: Default::default(),
+            session_records: Default::default(),
+            blame_hunks: Vec::new(),
+            humans: Default::default(),
+        };
+        let error = |analysis: &BlameAnalysisResult| {
+            let err = validate_self_check_blame_analysis(Ok(analysis.clone())).unwrap_err();
+            assert!(err.contains("line 2: got untracked, expected known_human"));
+            assert!(err.contains(&format_blame_analysis_debug(analysis)));
+            err
+        };
+        assert!(error(&analysis).contains("no human, prompt or session records"));
+        analysis.humans.insert(
+            "h_test".into(),
+            crate::authorship::authorship_log::HumanRecord {
+                author: "Test".into(),
+            },
+        );
+        assert!(error(&analysis).contains("records but no credit for this line"));
+        analysis.line_authors.insert(3, "h_test".into());
+        assert!(error(&analysis).contains("records but no credit for this line"));
+    }
 
     #[cfg(not(windows))]
     fn stdout_stderr_sleep_command() -> (&'static str, Vec<&'static str>) {
