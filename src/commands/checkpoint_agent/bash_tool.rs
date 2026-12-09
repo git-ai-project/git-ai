@@ -26,12 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 // ---------------------------------------------------------------------------
 
 /// Grace window for low-resolution filesystem detection (seconds).
-/// Builds with `test-support` use 0 unless `SHIPPED_GRACE_WINDOW_TEST_ENV` is set.
-const SHIPPED_MTIME_GRACE_WINDOW_SECS: u64 = 2;
-
-/// Set this variable in a test build's process to run with the shipped grace window.
-#[cfg(any(test, feature = "test-support"))]
-pub const SHIPPED_GRACE_WINDOW_TEST_ENV: &str = "GIT_AI_TEST_SHIPPED_MTIME_GRACE_WINDOW";
+const MTIME_GRACE_WINDOW_SECS: u64 = 2;
 
 /// Hard limit for the filesystem stat-diff walk.  If the walk exceeds this,
 /// the snapshot is abandoned (returning Err) and the hook falls back gracefully.
@@ -120,18 +115,7 @@ fn effective_daemon_socket() -> Option<std::path::PathBuf> {
 }
 
 /// Grace window in nanoseconds for low-resolution filesystem mtime comparison.
-const SHIPPED_MTIME_GRACE_WINDOW_NS: u128 =
-    (SHIPPED_MTIME_GRACE_WINDOW_SECS as u128) * 1_000_000_000;
-
-/// Grace window in effect for this process: the shipped window, or 0 in a
-/// test build that does not set `SHIPPED_GRACE_WINDOW_TEST_ENV`.
-fn mtime_grace_window_ns() -> u128 {
-    #[cfg(any(test, feature = "test-support"))]
-    if std::env::var_os(SHIPPED_GRACE_WINDOW_TEST_ENV).is_none() {
-        return 0;
-    }
-    SHIPPED_MTIME_GRACE_WINDOW_NS
-}
+const MTIME_GRACE_WINDOW_NS: u128 = (MTIME_GRACE_WINDOW_SECS as u128) * 1_000_000_000;
 
 /// Maximum number of files to track in a snapshot.  Repos larger than this
 /// skip the stat-diff system entirely (returning SnapshotFailed) to avoid adding
@@ -1138,7 +1122,7 @@ pub fn handle_bash_pre_tool_use_with_context_and_cwd(
             Err(_) => vec![],
         }
     } else {
-        dirty_paths_outside_grace(&snap, repo_root, mtime_grace_window_ns())
+        dirty_paths_outside_grace(&snap, repo_root, MTIME_GRACE_WINDOW_NS)
     };
 
     let socket = effective_daemon_socket().ok_or_else(|| {
@@ -1817,7 +1801,7 @@ mod tests {
         let outside = dir.path().join("outside.txt");
         fs::write(&inside, "line\n").unwrap();
         fs::write(&outside, "line\n").unwrap();
-        let grace_secs = SHIPPED_MTIME_GRACE_WINDOW_SECS;
+        let grace_secs = MTIME_GRACE_WINDOW_SECS;
         set_whole_second_mtime(&inside, WM_SECS + grace_secs);
         set_whole_second_mtime(&outside, WM_SECS + grace_secs + 1);
         let mut wm = watermarks_at_wm_secs("inside.txt");
@@ -1827,7 +1811,7 @@ mod tests {
         );
 
         let pre = snapshot(dir.path(), "sess", "pre", Some(&wm)).unwrap();
-        let dirty = dirty_paths_outside_grace(&pre, dir.path(), SHIPPED_MTIME_GRACE_WINDOW_NS);
+        let dirty = dirty_paths_outside_grace(&pre, dir.path(), MTIME_GRACE_WINDOW_NS);
 
         assert_eq!(dirty, vec![outside]);
     }
