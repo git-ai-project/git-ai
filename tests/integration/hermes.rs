@@ -601,3 +601,1296 @@ mod plugin_cwd {
         );
     }
 }
+
+#[cfg(not(windows))]
+mod installer {
+    use crate::repos::test_repo::{
+        DaemonTestScope, TestRepo, get_binary_path, real_git_executable,
+    };
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Output;
+
+    const MARKER: &str = "# git-ai-managed: hermes";
+    const ENABLE_HINT: &str = "plugins enable git-ai";
+    const UNSET_HINT: &str = "(run with HERMES_HOME unset)";
+
+    /// A scratch HOME with a Hermes default root, a stub `hermes` that logs the
+    /// environment it got, and a PATH with and one without that stub.
+    struct Fixture {
+        repo: TestRepo,
+        home: PathBuf,
+        root: PathBuf,
+        log: PathBuf,
+        path_with_stub: String,
+        path_without_hermes: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+            let home = repo.test_home_path().clone();
+            let log = home.join("hermes-calls.log");
+            let git_bin = home.join("git-bin");
+            let stub_bin = home.join("stub-bin");
+            fs::create_dir_all(&git_bin).unwrap();
+            fs::create_dir_all(&stub_bin).unwrap();
+            std::os::unix::fs::symlink(locate_git(), git_bin.join("git")).unwrap();
+
+            // Shell builtins only, so the stub needs nothing on PATH.
+            let stub = format!(
+                r#"#!/bin/sh
+line="HERMES_HOME=$HERMES_HOME $*"
+if [ -n "$HERMES_STUB_FAIL" ] && [ "$HERMES_HOME" = "$HERMES_STUB_FAIL" ]; then
+  exit 1
+fi
+case "$*" in
+  *"plugins enable"*)
+    if [ -f "{log}" ]; then
+      while IFS= read -r seen; do
+        if [ "$seen" = "$line" ]; then
+          echo "Plugin 'git-ai' is already enabled."
+        fi
+      done < "{log}"
+    fi
+    ;;
+esac
+echo "$line" >> "{log}"
+"#,
+                log = log.display()
+            );
+            let stub_path = stub_bin.join("hermes");
+            fs::write(&stub_path, stub).unwrap();
+            fs::set_permissions(&stub_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let join = |dirs: &[&Path]| {
+                std::env::join_paths(dirs)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            Self {
+                root: home.join(".hermes"),
+                path_with_stub: join(&[&stub_bin, &git_bin]),
+                path_without_hermes: join(&[&git_bin]),
+                repo,
+                home,
+                log,
+            }
+        }
+
+        /// A profile directory under the default root, with one identity file.
+        fn profile(&self, name: &str, identity_file: Option<&str>) -> PathBuf {
+            let dir = self.root.join("profiles").join(name);
+            fs::create_dir_all(&dir).unwrap();
+            if let Some(file) = identity_file {
+                fs::write(dir.join(file), "").unwrap();
+            }
+            dir
+        }
+
+        fn custom_home(&self) -> PathBuf {
+            let dir = self.home.join("custom-hermes");
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        /// Runs the binary with `inherited` as extra environment, such as the
+        /// `HERMES_HOME` that a Hermes session passes to its children.
+        fn run(&self, args: &[&str], path: &str, inherited: &[(&str, &Path)]) -> Output {
+            let inherited: Vec<(&str, String)> = inherited
+                .iter()
+                .map(|(key, value)| (*key, value.to_string_lossy().into_owned()))
+                .collect();
+            let mut envs: Vec<(&str, &str)> = vec![("PATH", path)];
+            envs.extend(inherited.iter().map(|(key, value)| (*key, value.as_str())));
+            let output = self
+                .repo
+                .git_ai_command_without_pre_sync_for_test(args, &envs)
+                .output()
+                .expect("run git-ai");
+            assert!(
+                output.status.success(),
+                "git-ai {args:?} failed:\nstdout: {}\nstderr: {}",
+                stdout(&output),
+                stderr(&output)
+            );
+            output
+        }
+
+        fn calls(&self) -> Vec<String> {
+            fs::read_to_string(&self.log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    fn locate_git() -> PathBuf {
+        let git = Path::new(real_git_executable());
+        if git.is_absolute() {
+            return git.to_path_buf();
+        }
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join(git))
+            .find(|candidate| candidate.is_file())
+            .expect("git on PATH")
+    }
+
+    fn stdout(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    fn stderr(output: &Output) -> String {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    }
+
+    fn plugin_dir(home: &Path) -> PathBuf {
+        home.join("plugins").join("git-ai")
+    }
+
+    fn enable_call(home: &Path, profile: &str) -> String {
+        format!("HERMES_HOME={} -p {profile} {ENABLE_HINT}", home.display())
+    }
+
+    fn remove_call(home: &Path, profile: &str) -> String {
+        format!(
+            "HERMES_HOME={} -p {profile} plugins remove git-ai",
+            home.display()
+        )
+    }
+
+    /// The call for a home that `-p` cannot name, which is told apart by
+    /// `HERMES_HOME` alone.
+    fn unpinned_call(home: &Path, command: &str) -> String {
+        format!("HERMES_HOME={} {command}", home.display())
+    }
+
+    /// `<root>/profiles/<name>` homes that `hermes -p` does not resolve to the
+    /// home itself, but that `hermes` runs in with `HERMES_HOME` alone: a name
+    /// that is no profile id, the name `default`, a valid id with no identity
+    /// file, a dot name that has a tombstone and each reserved name. Each comes
+    /// with the identity file to write and whether it has a tombstone.
+    const UNNAMEABLE_PROFILE_HOMES: [(&str, Option<&str>, bool); 9] = [
+        ("Work", Some("config.yaml"), false),
+        ("default", Some("config.yaml"), false),
+        ("fresh", None, false),
+        (".hidden", Some("config.yaml"), true),
+        ("test", Some("config.yaml"), false),
+        ("tmp", Some("config.yaml"), false),
+        ("root", Some("config.yaml"), false),
+        ("sudo", Some("config.yaml"), false),
+        ("hermes", Some("config.yaml"), false),
+    ];
+
+    /// A Hermes root outside the default one, that holds a foreign
+    /// `plugins/git-ai`, and the home `<root>/profiles/<name>` below it.
+    fn profile_shaped_home(
+        fx: &Fixture,
+        name: &str,
+        identity_file: Option<&str>,
+        tombstoned: bool,
+    ) -> (PathBuf, PathBuf) {
+        let root = fx.home.join("other-root");
+        write_foreign_plugin(&root);
+        let home = root.join("profiles").join(name);
+        fs::create_dir_all(&home).unwrap();
+        if let Some(file) = identity_file {
+            fs::write(home.join(file), "").unwrap();
+        }
+        if tombstoned {
+            fs::create_dir_all(root.join("profiles/.deleted").join(name)).unwrap();
+        }
+        (root, home)
+    }
+
+    /// A `HOME` whose folder is named `profiles`, so that the default home
+    /// `<HOME>/.hermes` is profile-shaped, with a foreign `plugins/git-ai` in the
+    /// folder above it. Returns the `HOME`, the default home and that folder.
+    fn default_home_under_profiles_dir(fx: &Fixture) -> (PathBuf, PathBuf, PathBuf) {
+        let above = fx.home.join("above");
+        write_foreign_plugin(&above);
+        let home = above.join("profiles");
+        let root = home.join(".hermes");
+        fs::create_dir_all(&root).unwrap();
+        (home, root, above)
+    }
+
+    fn refusal(folder: &Path) -> String {
+        format!(
+            "Refusing to overwrite unmanaged Hermes plugin: {}",
+            folder.display()
+        )
+    }
+
+    /// Writes a plugin folder the way git-ai does, with the marker on line 1.
+    fn write_marked_plugin(home: &Path) {
+        let dir = plugin_dir(home);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("__init__.py"),
+            format!("{MARKER}\n# old version\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("plugin.yaml"), "name: git-ai\n").unwrap();
+    }
+
+    /// A `plugins/git-ai` folder that another tool wrote.
+    fn write_foreign_plugin(home: &Path) {
+        let dir = plugin_dir(home);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("__init__.py"), "# community plugin\n").unwrap();
+        fs::write(dir.join("README"), "not ours\n").unwrap();
+    }
+
+    /// Every file under `dir` with its bytes, to compare a folder before and after.
+    fn snapshot(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
+            let Ok(entries) = fs::read_dir(dir) else {
+                return;
+            };
+            for entry in entries {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(&path, base, out);
+                } else {
+                    out.insert(
+                        path.strip_prefix(base).unwrap().to_path_buf(),
+                        fs::read(&path).unwrap(),
+                    );
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(dir, dir, &mut out);
+        out
+    }
+
+    fn assert_plugin_installed(home: &Path) {
+        let init = fs::read_to_string(plugin_dir(home).join("__init__.py"))
+            .unwrap_or_else(|e| panic!("no plugin in {}: {e}", home.display()));
+        assert_eq!(init.lines().next(), Some(MARKER), "marker on line 1");
+        assert!(
+            init.contains(&format!("GIT_AI_BIN = \"{}\"", get_binary_path().display())),
+            "binary path missing in {init}"
+        );
+        assert!(plugin_dir(home).join("plugin.yaml").is_file());
+    }
+
+    #[test]
+    fn test_install_hooks_installs_and_enables_plugin_in_every_hermes_home() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let b = fx.profile("b", Some(".env"));
+        let z = fx.profile("z", Some("config.yaml"));
+        fs::create_dir_all(fx.root.join("profiles/.deleted/z")).unwrap();
+        let cache = fx.profile("cache", None);
+        // Hermes accepts lowercase profile ids only.
+        let upper = fx.profile("Work", Some("config.yaml"));
+        let custom = fx.custom_home();
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &custom)],
+        );
+
+        for home in [&fx.root, &a, &b, &custom] {
+            assert_plugin_installed(home);
+        }
+        for home in [&z, &cache, &upper, &fx.root.join("profiles/.deleted")] {
+            assert!(!plugin_dir(home).exists(), "{} was written", home.display());
+        }
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                enable_call(&a, "a"),
+                enable_call(&b, "b"),
+                enable_call(&custom, "default"),
+            ]
+        );
+        assert!(stdout(&output).contains("restart the Hermes gateway"));
+    }
+
+    #[test]
+    fn test_install_hooks_pins_each_hermes_home_under_an_inherited_profile_home() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let b = fx.profile("b", Some(".env"));
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &a)],
+        );
+
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                enable_call(&a, "a"),
+                enable_call(&b, "b"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_is_idempotent_for_hermes() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+        let files_after_first = snapshot(&fx.root);
+        let calls_after_first = fx.calls();
+
+        let output = fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+
+        assert_eq!(snapshot(&fx.root), files_after_first, "files unchanged");
+        let calls = fx.calls();
+        assert_eq!(calls.len(), calls_after_first.len() * 2, "{calls:?}");
+        assert_eq!(calls[calls_after_first.len()..], calls_after_first[..]);
+        let out = stdout(&output);
+        assert!(out.contains("Hermes: Hooks already up to date"), "{out}");
+        for home in [&fx.root, &a] {
+            assert!(
+                out.contains(&format!("plugin already enabled for {}", home.display())),
+                "{out}"
+            );
+        }
+        assert!(!out.contains("restart the Hermes gateway"), "{out}");
+    }
+
+    #[test]
+    fn test_install_hooks_dry_run_leaves_hermes_homes_unchanged() {
+        let fx = Fixture::new();
+        fx.profile("a", Some("config.yaml"));
+        let before = snapshot(&fx.root);
+
+        let output = fx.run(&["install-hooks", "--dry-run"], &fx.path_with_stub, &[]);
+
+        assert_eq!(snapshot(&fx.root), before);
+        assert!(fx.calls().is_empty());
+        assert!(stdout(&output).contains("Hermes"));
+    }
+
+    #[test]
+    fn test_install_hooks_prints_enable_command_when_hermes_is_missing_or_fails() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let custom = fx.custom_home();
+
+        let missing = fx.run(
+            &["install-hooks"],
+            &fx.path_without_hermes,
+            &[("HERMES_HOME", &custom)],
+        );
+
+        for home in [&fx.root, &a, &custom] {
+            assert_plugin_installed(home);
+        }
+        let out = stdout(&missing);
+        for command in [
+            format!("hermes -p default {ENABLE_HINT} {UNSET_HINT}"),
+            format!("hermes -p a {ENABLE_HINT} {UNSET_HINT}"),
+            format!(
+                "HERMES_HOME={} hermes -p default {ENABLE_HINT}",
+                custom.display()
+            ),
+        ] {
+            assert!(out.contains(&command), "missing `{command}` in:\n{out}");
+        }
+        assert!(fx.calls().is_empty());
+
+        let failing = fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &custom), ("HERMES_STUB_FAIL", &a)],
+        );
+
+        let out = stdout(&failing);
+        assert!(
+            out.contains(&format!(
+                "Unable to enable the git-ai plugin for {}",
+                a.display()
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("hermes -p a {ENABLE_HINT} {UNSET_HINT}")));
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                enable_call(&custom, "default"),
+            ],
+            "the other homes are enabled"
+        );
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &custom)],
+        );
+
+        assert!(
+            fx.calls().contains(&enable_call(&a, "a")),
+            "a re-run repairs the failed enable"
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_skips_a_hermes_file_without_execute_permission() {
+        let fx = Fixture::new();
+        let shadow_bin = fx.home.join("shadow-bin");
+        fs::create_dir_all(&shadow_bin).unwrap();
+        let shadow = shadow_bin.join("hermes");
+        fs::write(&shadow, "not a program\n").unwrap();
+        fs::set_permissions(&shadow, fs::Permissions::from_mode(0o644)).unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(shadow_bin).chain(std::env::split_paths(&fx.path_with_stub)),
+        )
+        .unwrap();
+
+        fx.run(&["install-hooks"], path.to_str().unwrap(), &[]);
+
+        assert_eq!(
+            fx.calls(),
+            vec![enable_call(&fx.root, "default")],
+            "the stub behind the file runs, as it does from a shell"
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_refuses_unmanaged_hermes_plugin_per_home() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let b = fx.profile("b", Some(".env"));
+        let c = fx.profile("c", Some("config.yaml"));
+        write_foreign_plugin(&a);
+        fs::create_dir_all(plugin_dir(&c)).unwrap();
+        fs::write(plugin_dir(&c).join("plugin.yaml"), "name: git-ai\n").unwrap();
+        let foreign_before = (snapshot(&plugin_dir(&a)), snapshot(&plugin_dir(&c)));
+
+        let output = fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+
+        let err = stderr(&output);
+        assert!(err.contains(&refusal(&plugin_dir(&a))), "{err}");
+        assert!(err.contains(&plugin_dir(&c).display().to_string()), "{err}");
+        assert_eq!(
+            (snapshot(&plugin_dir(&a)), snapshot(&plugin_dir(&c))),
+            foreign_before
+        );
+        assert_plugin_installed(&b);
+        assert_eq!(
+            fx.calls(),
+            vec![enable_call(&fx.root, "default"), enable_call(&b, "b")]
+        );
+
+        // The same layout in a dry run: same error, no write, no spawn.
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let b = fx.profile("b", Some(".env"));
+        write_foreign_plugin(&a);
+        let before = snapshot(&fx.root);
+
+        let output = fx.run(&["install-hooks", "--dry-run"], &fx.path_with_stub, &[]);
+
+        assert!(stderr(&output).contains(&refusal(&plugin_dir(&a))));
+        assert_eq!(snapshot(&fx.root), before);
+        assert!(!plugin_dir(&b).exists());
+        assert!(fx.calls().is_empty());
+    }
+
+    #[test]
+    fn test_uninstall_hooks_removes_only_marked_plugins() {
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        let b = fx.profile("b", Some(".env"));
+        let custom = fx.custom_home();
+        for home in [&fx.root, &a, &custom] {
+            write_marked_plugin(home);
+        }
+        // Hermes writes bytecode next to the plugin once it has loaded it.
+        fs::create_dir_all(plugin_dir(&a).join("__pycache__")).unwrap();
+        fs::write(plugin_dir(&a).join("__pycache__/x.pyc"), "").unwrap();
+        write_foreign_plugin(&b);
+        let foreign_before = snapshot(&plugin_dir(&b));
+
+        fx.run(
+            &["uninstall-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &custom)],
+        );
+
+        assert_eq!(
+            fx.calls(),
+            vec![
+                remove_call(&fx.root, "default"),
+                remove_call(&a, "a"),
+                remove_call(&custom, "default"),
+            ]
+        );
+        for home in [&fx.root, &a, &custom] {
+            assert!(plugin_dir(home).symlink_metadata().is_err(), "{home:?}");
+        }
+        assert_eq!(snapshot(&plugin_dir(&b)), foreign_before);
+    }
+
+    #[test]
+    fn test_uninstall_hooks_without_hermes_deletes_marked_folder_and_notes_entry() {
+        let fx = Fixture::new();
+        write_marked_plugin(&fx.root);
+        let config = fx.root.join("config.yaml");
+        let config_text = "plugins:\n  enabled:\n    - git-ai\n";
+        fs::write(&config, config_text).unwrap();
+
+        let output = fx.run(&["uninstall-hooks"], &fx.path_without_hermes, &[]);
+
+        assert!(!plugin_dir(&fx.root).exists());
+        let out = stdout(&output);
+        assert!(out.contains("plugins.enabled"), "{out}");
+        assert!(out.contains(&config.display().to_string()), "{out}");
+        assert!(out.contains("loads nothing"), "{out}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), config_text);
+    }
+
+    #[test]
+    fn test_hermes_hook_status_gates_install_and_uninstall() {
+        // No home and no `hermes`: no Hermes line, and no home is created.
+        let fx = Fixture::new();
+        let output = fx.run(&["install-hooks"], &fx.path_without_hermes, &[]);
+        assert!(!stdout(&output).contains("Hermes"), "{}", stdout(&output));
+        assert!(!fx.root.exists());
+
+        // A home without `hermes` still counts as an installed tool.
+        fx.profile("a", Some("config.yaml"));
+        let output = fx.run(&["install-hooks"], &fx.path_without_hermes, &[]);
+        assert!(stdout(&output).contains("Hermes"), "{}", stdout(&output));
+
+        // Uninstall skips a home that holds only a foreign folder.
+        let fx = Fixture::new();
+        let a = fx.profile("a", Some("config.yaml"));
+        write_foreign_plugin(&a);
+        let output = fx.run(&["uninstall-hooks"], &fx.path_with_stub, &[]);
+        assert!(!stdout(&output).contains("Hermes"), "{}", stdout(&output));
+        assert!(fx.calls().is_empty());
+    }
+
+    #[test]
+    fn test_install_hooks_creates_the_default_home_where_hermes_has_none_yet() {
+        let fx = Fixture::new();
+
+        let output = fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+
+        assert!(
+            stdout(&output).contains("Hermes: Hooks updated"),
+            "{}",
+            stdout(&output)
+        );
+        let init = fs::read_to_string(plugin_dir(&fx.root).join("__init__.py")).unwrap();
+        assert!(init.starts_with(MARKER), "{init}");
+        assert!(plugin_dir(&fx.root).join("plugin.yaml").is_file());
+        assert_eq!(fx.calls(), vec![enable_call(&fx.root, "default")]);
+
+        let output = fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+
+        assert!(
+            stdout(&output).contains("Hermes: Hooks already up to date"),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_creates_an_inherited_hermes_home_that_does_not_exist_yet() {
+        let fx = Fixture::new();
+        let custom = fx.home.join("custom-hermes");
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &custom)],
+        );
+
+        assert!(
+            stdout(&output).contains("Hermes: Hooks updated"),
+            "{}",
+            stdout(&output)
+        );
+        assert!(plugin_dir(&custom).join("__init__.py").is_file());
+        assert!(!fx.root.exists());
+        assert_eq!(fx.calls(), vec![enable_call(&custom, "default")]);
+    }
+
+    #[test]
+    fn test_install_hooks_enables_a_profile_shaped_hermes_home_without_naming_a_profile() {
+        for (name, identity_file, tombstoned) in UNNAMEABLE_PROFILE_HOMES {
+            let fx = Fixture::new();
+            let (root, home) = profile_shaped_home(&fx, name, identity_file, tombstoned);
+            let root_plugin = snapshot(&plugin_dir(&root));
+
+            fx.run(
+                &["install-hooks"],
+                &fx.path_with_stub,
+                &[("HERMES_HOME", &home)],
+            );
+
+            assert_plugin_installed(&home);
+            assert_eq!(
+                fx.calls(),
+                vec![unpinned_call(&home, ENABLE_HINT)],
+                "profiles/{name}"
+            );
+            assert_eq!(snapshot(&plugin_dir(&root)), root_plugin, "profiles/{name}");
+        }
+    }
+
+    #[test]
+    fn test_install_hooks_prints_enable_command_without_profile_for_a_profile_shaped_home() {
+        for (name, identity_file, tombstoned) in UNNAMEABLE_PROFILE_HOMES {
+            let fx = Fixture::new();
+            let (_root, home) = profile_shaped_home(&fx, name, identity_file, tombstoned);
+
+            let output = fx.run(
+                &["install-hooks"],
+                &fx.path_without_hermes,
+                &[("HERMES_HOME", &home)],
+            );
+
+            let out = stdout(&output);
+            let command = unpinned_call(&home, &format!("hermes {ENABLE_HINT}"));
+            assert!(out.contains(&command), "missing `{command}` in:\n{out}");
+            assert!(!out.contains("-p "), "profiles/{name}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn test_uninstall_hooks_removes_from_a_profile_shaped_home_and_not_its_root() {
+        for (name, identity_file, tombstoned) in UNNAMEABLE_PROFILE_HOMES {
+            let fx = Fixture::new();
+            let (root, home) = profile_shaped_home(&fx, name, identity_file, tombstoned);
+            write_marked_plugin(&home);
+            let root_plugin = snapshot(&plugin_dir(&root));
+
+            fx.run(
+                &["uninstall-hooks"],
+                &fx.path_with_stub,
+                &[("HERMES_HOME", &home)],
+            );
+
+            assert_eq!(
+                fx.calls(),
+                vec![unpinned_call(&home, "plugins remove git-ai")],
+                "profiles/{name}"
+            );
+            assert!(plugin_dir(&home).symlink_metadata().is_err());
+            assert_eq!(snapshot(&plugin_dir(&root)), root_plugin, "profiles/{name}");
+        }
+    }
+
+    #[test]
+    fn test_install_hooks_enables_a_reserved_profile_of_the_default_root_without_naming_it() {
+        let fx = Fixture::new();
+        let reserved = fx.profile("test", Some("config.yaml"));
+
+        let enabled = fx.run(&["install-hooks"], &fx.path_with_stub, &[]);
+
+        assert!(stdout(&enabled).contains("Hermes: Hooks updated"));
+        assert_plugin_installed(&reserved);
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                unpinned_call(&reserved, ENABLE_HINT),
+            ]
+        );
+
+        let printed = fx.run(&["install-hooks"], &fx.path_without_hermes, &[]);
+
+        let out = stdout(&printed);
+        let command = unpinned_call(&reserved, &format!("hermes {ENABLE_HINT}"));
+        assert!(out.contains(&command), "missing `{command}` in:\n{out}");
+        assert!(!out.contains("-p test"), "{out}");
+    }
+
+    #[test]
+    fn test_install_hooks_enables_a_default_home_under_a_profiles_folder_without_naming_it() {
+        let fx = Fixture::new();
+        let (home, root, above) = default_home_under_profiles_dir(&fx);
+        let above_plugin = snapshot(&plugin_dir(&above));
+
+        fx.run(&["install-hooks"], &fx.path_with_stub, &[("HOME", &home)]);
+
+        assert_plugin_installed(&root);
+        assert_eq!(fx.calls(), vec![unpinned_call(&root, ENABLE_HINT)]);
+        assert_eq!(snapshot(&plugin_dir(&above)), above_plugin);
+    }
+
+    #[test]
+    fn test_install_hooks_prints_enable_command_without_profile_for_a_default_home_under_a_profiles_folder()
+     {
+        let fx = Fixture::new();
+        let (home, root, _above) = default_home_under_profiles_dir(&fx);
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_without_hermes,
+            &[("HOME", &home)],
+        );
+
+        let out = stdout(&output);
+        let command = unpinned_call(&root, &format!("hermes {ENABLE_HINT}"));
+        assert!(out.contains(&command), "missing `{command}` in:\n{out}");
+        assert!(!out.contains("-p "), "{out}");
+        assert!(!out.contains(UNSET_HINT), "{out}");
+    }
+
+    #[test]
+    fn test_uninstall_hooks_removes_from_a_default_home_under_a_profiles_folder_and_not_above_it() {
+        let fx = Fixture::new();
+        let (home, root, above) = default_home_under_profiles_dir(&fx);
+        write_marked_plugin(&root);
+        let above_plugin = snapshot(&plugin_dir(&above));
+
+        fx.run(&["uninstall-hooks"], &fx.path_with_stub, &[("HOME", &home)]);
+
+        assert_eq!(
+            fx.calls(),
+            vec![unpinned_call(&root, "plugins remove git-ai")]
+        );
+        assert!(plugin_dir(&root).symlink_metadata().is_err());
+        assert_eq!(snapshot(&plugin_dir(&above)), above_plugin);
+    }
+
+    #[test]
+    fn test_install_hooks_names_a_live_profile_outside_the_default_root() {
+        let fx = Fixture::new();
+        let (_root, home) = profile_shaped_home(&fx, "work", Some("config.yaml"), false);
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert_eq!(fx.calls(), vec![enable_call(&home, "work")]);
+    }
+
+    /// `<root>/profiles/gone`, a home that `hermes` cannot run in: it has an
+    /// identity file and a tombstone. Returns the root and the home.
+    fn tombstoned_home(fx: &Fixture) -> (PathBuf, PathBuf) {
+        profile_shaped_home(fx, "gone", Some("config.yaml"), true)
+    }
+
+    #[test]
+    fn test_install_hooks_expands_a_tilde_hermes_home_that_does_not_exist_yet() {
+        let fx = Fixture::new();
+        let home = fx.home.join("tilde-home");
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("~/tilde-home"))],
+        );
+
+        assert_plugin_installed(&home);
+        assert_eq!(fx.calls(), vec![enable_call(&home, "default")]);
+        assert!(
+            !fx.repo.path().join("~").exists(),
+            "a folder named ~ in the cwd"
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_expands_a_tilde_hermes_home_beside_the_default_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        let home = fx.home.join("tilde-home");
+        fs::create_dir_all(&home).unwrap();
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("~/tilde-home"))],
+        );
+
+        assert_plugin_installed(&home);
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                enable_call(&home, "default")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_expands_a_lone_tilde_hermes_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("~"))],
+        );
+
+        assert_plugin_installed(&fx.home);
+        assert_eq!(
+            fx.calls(),
+            vec![
+                enable_call(&fx.root, "default"),
+                enable_call(&fx.home, "default")
+            ]
+        );
+    }
+
+    #[test]
+    fn test_install_hooks_expands_a_variable_in_hermes_home_before_it_names_a_profile() {
+        let fx = Fixture::new();
+        let (_root, home) = profile_shaped_home(&fx, "work", Some("config.yaml"), false);
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[
+                ("HERMES_TEST_BASE", &home),
+                ("HERMES_HOME", Path::new("$HERMES_TEST_BASE")),
+            ],
+        );
+
+        assert_eq!(fx.calls(), vec![enable_call(&home, "work")]);
+    }
+
+    #[test]
+    fn test_install_hooks_expands_a_braced_variable_in_hermes_home() {
+        let fx = Fixture::new();
+        let home = fx.home.join("braced-home");
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[
+                ("HERMES_TEST_BASE", &fx.home),
+                ("HERMES_HOME", Path::new("${HERMES_TEST_BASE}/braced-home")),
+            ],
+        );
+
+        assert_plugin_installed(&home);
+        assert_eq!(fx.calls(), vec![enable_call(&home, "default")]);
+    }
+
+    #[test]
+    fn test_install_hooks_reads_a_blank_hermes_home_as_unset() {
+        let fx = Fixture::new();
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("  "))],
+        );
+
+        assert_plugin_installed(&fx.root);
+        assert_eq!(fx.calls(), vec![enable_call(&fx.root, "default")]);
+    }
+
+    #[test]
+    fn test_install_hooks_prints_the_expanded_home_in_the_enable_command() {
+        let fx = Fixture::new();
+        let home = fx.home.join("tilde-home");
+        fs::create_dir_all(&home).unwrap();
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_without_hermes,
+            &[("HERMES_HOME", Path::new("~/tilde-home"))],
+        );
+
+        let out = stdout(&output);
+        let command = format!(
+            "HERMES_HOME={} hermes -p default {ENABLE_HINT}",
+            home.display()
+        );
+        assert!(out.contains(&command), "missing `{command}` in:\n{out}");
+    }
+
+    #[test]
+    fn test_uninstall_hooks_removes_from_a_tilde_hermes_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        let home = fx.home.join("tilde-home");
+        write_marked_plugin(&home);
+
+        fx.run(
+            &["uninstall-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("~/tilde-home"))],
+        );
+
+        assert_eq!(fx.calls(), vec![remove_call(&home, "default")]);
+        assert!(plugin_dir(&home).symlink_metadata().is_err());
+    }
+
+    #[test]
+    fn test_install_hooks_skips_a_tombstoned_hermes_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        let (root, home) = tombstoned_home(&fx);
+        let root_plugin = snapshot(&plugin_dir(&root));
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert!(
+            !plugin_dir(&home).exists(),
+            "the tombstoned home was written"
+        );
+        assert_eq!(fx.calls(), vec![enable_call(&fx.root, "default")]);
+        assert_eq!(snapshot(&plugin_dir(&root)), root_plugin);
+    }
+
+    #[test]
+    fn test_install_hooks_writes_nothing_where_a_tombstoned_hermes_home_is_the_only_home() {
+        let fx = Fixture::new();
+        let (_root, home) = tombstoned_home(&fx);
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert!(
+            !plugin_dir(&home).exists(),
+            "the tombstoned home was written"
+        );
+        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert!(!stdout(&output).contains("Unable to enable"));
+    }
+
+    #[test]
+    fn test_install_hooks_prints_no_enable_command_for_a_tombstoned_hermes_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        let (_root, home) = tombstoned_home(&fx);
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_without_hermes,
+            &[("HERMES_HOME", &home)],
+        );
+
+        let out = stdout(&output);
+        assert!(!out.contains(&home.display().to_string()), "{out}");
+        assert!(!plugin_dir(&home).exists());
+    }
+
+    #[test]
+    fn test_uninstall_hooks_leaves_a_tombstoned_hermes_home_alone() {
+        let fx = Fixture::new();
+        let (_root, home) = tombstoned_home(&fx);
+        write_marked_plugin(&home);
+        let before = snapshot(&plugin_dir(&home));
+
+        let output = fx.run(
+            &["uninstall-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert_eq!(snapshot(&plugin_dir(&home)), before);
+        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert!(
+            !stdout(&output).contains("plugins.enabled"),
+            "{}",
+            stdout(&output)
+        );
+    }
+
+    #[test]
+    fn test_uninstall_hooks_removes_from_a_reserved_profile_of_the_default_root_without_naming_it()
+    {
+        let fx = Fixture::new();
+        let reserved = fx.profile("test", Some("config.yaml"));
+        write_marked_plugin(&reserved);
+        write_foreign_plugin(&fx.root);
+        let root_plugin = snapshot(&plugin_dir(&fx.root));
+
+        fx.run(&["uninstall-hooks"], &fx.path_with_stub, &[]);
+
+        assert_eq!(
+            fx.calls(),
+            vec![unpinned_call(&reserved, "plugins remove git-ai")]
+        );
+        assert!(plugin_dir(&reserved).symlink_metadata().is_err());
+        assert_eq!(snapshot(&plugin_dir(&fx.root)), root_plugin);
+    }
+
+    /// Values of `HERMES_HOME` that `hermes` would not read as the folder that
+    /// the installer would take them for: each is no absolute path after one
+    /// expansion, or it changes when `hermes` expands it again, since the
+    /// installer hands the expanded value to `hermes`. Each comes with the
+    /// folder that an installer which took the value as it stands would write.
+    /// `run_with_hermes_home` sets the variables that the values name.
+    fn unreadable_hermes_homes(fx: &Fixture) -> Vec<(&'static str, &'static str, PathBuf)> {
+        let cwd = fx.repo.path();
+        vec![
+            ("relative path", "rel/home", cwd.join("rel/home")),
+            (
+                "unset variable",
+                "$HERMES_TEST_UNSET/home",
+                cwd.join("$HERMES_TEST_UNSET/home"),
+            ),
+            (
+                "windows variable and backslash",
+                "%HERMES_TEST_BASE%\\hermes",
+                cwd.join("%HERMES_TEST_BASE%\\hermes"),
+            ),
+            (
+                "windows variable and slash",
+                "%HERMES_TEST_BASE%/hermes",
+                cwd.join("%HERMES_TEST_BASE%/hermes"),
+            ),
+            (
+                "tilde and a user",
+                "~no-such-user/home",
+                cwd.join("~no-such-user/home"),
+            ),
+            (
+                "variable that holds a relative path",
+                "$HERMES_TEST_RELATIVE",
+                cwd.join("$HERMES_TEST_BASE/dx"),
+            ),
+            (
+                "variable that holds an absolute path and a variable",
+                "$HERMES_TEST_ABSOLUTE",
+                fx.home.join("$HERMES_TEST_BASE"),
+            ),
+        ]
+    }
+
+    /// Runs `command` with `HERMES_HOME` set to `value`, and with the variables
+    /// that the values of `unreadable_hermes_homes` name: `HERMES_TEST_BASE` is
+    /// a scratch folder, and the two others hold a reference to it.
+    fn run_with_hermes_home(fx: &Fixture, command: &str, value: &str) -> Output {
+        let absolute = fx.home.join("$HERMES_TEST_BASE");
+        fx.run(
+            &[command],
+            &fx.path_with_stub,
+            &[
+                ("HERMES_TEST_BASE", &fx.home),
+                ("HERMES_TEST_RELATIVE", Path::new("$HERMES_TEST_BASE/dx")),
+                ("HERMES_TEST_ABSOLUTE", &absolute),
+                ("HERMES_HOME", Path::new(value)),
+            ],
+        )
+    }
+
+    /// Every `plugins/git-ai` folder under `dir`.
+    fn plugin_folders(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                continue;
+            }
+            if path.ends_with("plugins/git-ai") {
+                found.push(path);
+            } else {
+                found.extend(plugin_folders(&path));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn test_install_hooks_skips_a_hermes_home_that_hermes_would_read_as_another_folder() {
+        let mut failures = Vec::new();
+        for row in 0..unreadable_hermes_homes(&Fixture::new()).len() {
+            let fx = Fixture::new();
+            let (label, value, _landing) = unreadable_hermes_homes(&fx).remove(row);
+
+            run_with_hermes_home(&fx, "install-hooks", value);
+
+            let written: Vec<_> = [fx.repo.path(), fx.home.as_path()]
+                .into_iter()
+                .flat_map(plugin_folders)
+                .collect();
+            if !written.is_empty() {
+                failures.push(format!("{label}: wrote {written:?}"));
+            }
+            if !fx.calls().is_empty() {
+                failures.push(format!("{label}: ran hermes {:?}", fx.calls()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn test_uninstall_hooks_skips_a_hermes_home_that_hermes_would_read_as_another_folder() {
+        let mut failures = Vec::new();
+        for row in 0..unreadable_hermes_homes(&Fixture::new()).len() {
+            let fx = Fixture::new();
+            let (label, value, landing) = unreadable_hermes_homes(&fx).remove(row);
+            write_marked_plugin(&landing);
+            let before = snapshot(&plugin_dir(&landing));
+
+            run_with_hermes_home(&fx, "uninstall-hooks", value);
+
+            if snapshot(&plugin_dir(&landing)) != before {
+                failures.push(format!("{label}: changed {}", landing.display()));
+            }
+            if !fx.calls().is_empty() {
+                failures.push(format!("{label}: ran hermes {:?}", fx.calls()));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn test_install_hooks_does_not_expand_a_tilde_user_hermes_home() {
+        let fx = Fixture::new();
+
+        // `root` is in the password database of every Unix host. A dry run
+        // writes nothing and starts nothing.
+        let output = fx.run(
+            &["install-hooks", "--dry-run"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", Path::new("~root/hermes-home"))],
+        );
+
+        let out = stdout(&output);
+        assert!(!out.contains("would enable"), "{out}");
+    }
+
+    /// A Hermes root outside the default one, that Hermes knows by its config
+    /// file, with a foreign `plugins/git-ai`, and the home `<root>/profiles/new`
+    /// below it, which does not exist.
+    fn missing_profile_home(fx: &Fixture) -> (PathBuf, PathBuf) {
+        let root = fx.home.join("other-root");
+        write_foreign_plugin(&root);
+        fs::write(root.join("config.yaml"), "").unwrap();
+        (root.clone(), root.join("profiles").join("new"))
+    }
+
+    #[test]
+    fn test_install_hooks_creates_no_profile_folder_where_hermes_has_none() {
+        let fx = Fixture::new();
+        let (root, home) = missing_profile_home(&fx);
+        let root_plugin = snapshot(&plugin_dir(&root));
+
+        let output = fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert!(!home.exists(), "the missing profile home was created");
+        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert!(!stdout(&output).contains("Unable to enable"));
+        assert_eq!(snapshot(&plugin_dir(&root)), root_plugin);
+    }
+
+    #[test]
+    fn test_install_hooks_creates_no_profile_folder_beside_the_default_home() {
+        let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        let (_root, home) = missing_profile_home(&fx);
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert!(!home.exists(), "the missing profile home was created");
+        assert_eq!(fx.calls(), vec![enable_call(&fx.root, "default")]);
+    }
+
+    #[test]
+    fn test_uninstall_hooks_creates_no_profile_folder_where_hermes_has_none() {
+        let fx = Fixture::new();
+        let (root, home) = missing_profile_home(&fx);
+        let root_plugin = snapshot(&plugin_dir(&root));
+
+        fx.run(
+            &["uninstall-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        assert!(!home.exists(), "the missing profile home was created");
+        assert!(fx.calls().is_empty(), "{:?}", fx.calls());
+        assert_eq!(snapshot(&plugin_dir(&root)), root_plugin);
+    }
+
+    #[test]
+    fn test_install_hooks_creates_a_missing_dot_named_home_under_a_profiles_folder() {
+        let fx = Fixture::new();
+        let (root, _home) = missing_profile_home(&fx);
+        let home = root.join("profiles").join(".hidden");
+
+        fx.run(
+            &["install-hooks"],
+            &fx.path_with_stub,
+            &[("HERMES_HOME", &home)],
+        );
+
+        // Hermes reads a dot name as no profile, so it does not refuse the home.
+        assert_plugin_installed(&home);
+        assert_eq!(fx.calls(), vec![unpinned_call(&home, ENABLE_HINT)]);
+    }
+}
+
+/// On Windows, a Hermes launcher can be a `.cmd` file, which a program started
+/// by the bare name `hermes` does not find. The `pip` install makes an `.exe`,
+/// which the bare name finds.
+#[cfg(windows)]
+mod installer_windows {
+    use crate::repos::test_repo::{DaemonTestScope, TestRepo};
+    use std::fs;
+
+    #[test]
+    fn test_install_and_uninstall_hooks_run_a_hermes_that_is_only_a_cmd_launcher() {
+        let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+        let home = repo.test_home_path().clone();
+        let log = home.join("hermes-calls.log");
+        let stub_dir = home.join("stub-bin");
+        let hermes_home = home.join("custom-hermes");
+        fs::create_dir_all(&stub_dir).unwrap();
+        fs::create_dir_all(&hermes_home).unwrap();
+        fs::write(
+            stub_dir.join("hermes.cmd"),
+            format!("@echo off\r\necho %*>> \"{}\"\r\n", log.display()),
+        )
+        .unwrap();
+        let path = std::env::join_paths(
+            std::iter::once(stub_dir)
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap();
+
+        for verb in ["install-hooks", "uninstall-hooks"] {
+            let output = repo
+                .git_ai_command_without_pre_sync_for_test(
+                    &[verb],
+                    &[
+                        ("PATH", path.to_str().unwrap()),
+                        ("HERMES_HOME", hermes_home.to_str().unwrap()),
+                    ],
+                )
+                .output()
+                .expect("run git-ai");
+            assert!(output.status.success(), "{verb} failed: {output:?}");
+        }
+
+        let calls = fs::read_to_string(&log).unwrap_or_default();
+        let calls: Vec<&str> = calls.lines().map(str::trim).collect();
+        assert_eq!(calls, ["plugins enable git-ai", "plugins remove git-ai"]);
+    }
+}
