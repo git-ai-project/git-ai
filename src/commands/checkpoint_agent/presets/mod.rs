@@ -124,6 +124,7 @@ pub enum StreamFormat {
     CopilotEventStreamJsonl,
     AmpThreadJson,
     OpenCodeSqlite,
+    HermesSqlite,
     PiJsonl,
 }
 
@@ -139,9 +140,10 @@ impl StreamFormat {
             | Self::PiJsonl
             | Self::CopilotEventStreamJsonl => WatermarkType::ByteOffset,
             Self::DroidJsonl => WatermarkType::Hybrid,
-            Self::CopilotSessionJson | Self::ContinueJson | Self::AmpThreadJson => {
-                WatermarkType::RecordIndex
-            }
+            Self::CopilotSessionJson
+            | Self::ContinueJson
+            | Self::AmpThreadJson
+            | Self::HermesSqlite => WatermarkType::RecordIndex,
             Self::OpenCodeSqlite => WatermarkType::TimestampCursor,
         }
     }
