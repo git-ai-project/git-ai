@@ -3,8 +3,9 @@ use crate::repos::test_repo::TestRepo;
 use crate::test_utils::fixture_path;
 use git_ai::authorship::working_log::AgentId;
 use git_ai::commands::checkpoint_agent::bash_tool::{
-    BashCheckpointAction, handle_bash_post_tool_use, handle_bash_pre_tool_use_with_context,
-    reset_timeout_overrides_for_test, set_daemon_socket_for_test, set_walk_timeout_ms_for_test,
+    BashCheckpointAction, SHIPPED_GRACE_WINDOW_TEST_ENV, handle_bash_post_tool_use,
+    handle_bash_pre_tool_use_with_context, reset_timeout_overrides_for_test,
+    set_daemon_socket_for_test, set_walk_timeout_ms_for_test,
 };
 use git_ai::daemon::bash_history_db::BashHistoryDatabase;
 use git_ai::metrics::MetricEvent;
@@ -514,6 +515,74 @@ fn test_codex_parent_cwd_bash_attempt_recovers_attribution() {
     assert!(call.start_trace_id.is_some());
     assert!(call.end_trace_id.is_some());
     assert!(call.end_time_ns >= Some(call.start_time_ns));
+}
+
+#[test]
+fn test_bash_edit_right_after_ai_checkpoint_of_same_file_is_ai_with_shipped_grace_window() {
+    let repo = TestRepo::new();
+    let repo_root = repo.canonical_path();
+    let file_path = repo_root.join("example.txt");
+    let shipped_window = [(SHIPPED_GRACE_WINDOW_TEST_ENV, "1")];
+
+    fs::write(&file_path, "first\nmiddle\nlast\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut file = repo.filename("example.txt");
+    file.assert_committed_lines(lines![
+        "first".unattributed_human(),
+        "middle".unattributed_human(),
+        "last".unattributed_human(),
+    ]);
+
+    // AI checkpoint of the file. Its mtime becomes the file's watermark.
+    fs::write(&file_path, "first ai\nmiddle\nlast\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "example.txt"])
+        .unwrap();
+
+    // Shell edit of the same file at once, far inside the grace window. The
+    // new line sits after an unattributed line so edge recovery cannot claim
+    // it, and the test bash history is off so mtime recovery cannot either.
+    let command = "printf 'bash line\\n' >> example.txt";
+    let hook_input = |event: &str| {
+        json!({
+            "session_id": "grace-window-session",
+            "cwd": repo_root.to_string_lossy().to_string(),
+            "hook_event_name": event,
+            "tool_name": "Bash",
+            "tool_use_id": "grace-window-tool",
+            "tool_input": { "command": command },
+            "model": "gpt-5"
+        })
+        .to_string()
+    };
+    repo.git_ai_with_env(
+        &[
+            "checkpoint",
+            "codex",
+            "--hook-input",
+            &hook_input("PreToolUse"),
+        ],
+        &shipped_window,
+    )
+    .expect("codex pre-hook checkpoint should succeed");
+    fs::write(&file_path, "first ai\nmiddle\nlast\nbash line\n").unwrap();
+    repo.git_ai_with_env(
+        &[
+            "checkpoint",
+            "codex",
+            "--hook-input",
+            &hook_input("PostToolUse"),
+        ],
+        &shipped_window,
+    )
+    .expect("codex post-hook checkpoint should succeed");
+
+    repo.stage_all_and_commit("AI edit then bash edit").unwrap();
+    file.assert_committed_lines(lines![
+        "first ai".ai(),
+        "middle".unattributed_human(),
+        "last".unattributed_human(),
+        "bash line".ai(),
+    ]);
 }
 
 #[test]
