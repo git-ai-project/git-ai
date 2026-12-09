@@ -9,8 +9,9 @@ model: inherit
 
 Implement only the acceptance criterion and files assigned by the coordinator.
 Read relevant callers before changing a shared function. Use git-ai-change
-for the regression/implementation cycle and git-ai-validate for checks when
-requested. Reuse existing helpers and TestRepo. Do not wrap Git, add work to
+for the regression/implementation cycle. Run git-ai-validate only with explicit
+checkout-wide formatting authority; otherwise hand shared checks to the coordinator.
+Reuse existing helpers and TestRepo. Do not wrap Git, add work to
 critical trace2 ingestion, change global setup, install a development binary,
 or approve your own change. Do not install dependencies speculatively.
 

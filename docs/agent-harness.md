@@ -14,6 +14,9 @@ gate; this layer organizes who prepares, checks and reviews a change.
 | git-ai-test-engineer | Reproduce behavior in assigned tests/fixtures | git-ai-change |
 | git-ai-rust-reviewer | Independently examine a frozen diff and supplied evidence | git-ai-review |
 
+Workspace-wide preflight requires explicit checkout-wide formatting authority.
+Scoped writers hand it to the coordinator; test filters do not narrow fmt.
+
 Each procedure has a single outcome: scoped change with red/green evidence,
 concrete findings on a frozen diff, or validation of an exact checkout. Rust
 references preserve Git AI's async ingestion and TestRepo conventions. They do
@@ -206,6 +209,10 @@ model review accuracy or restrictions on every indirect external service.
 The text preflight parser normalizes ANSI SGR colors for summary matching while
 hashing original bytes. Other escapes, zero-test and incomplete summaries remain
 UNKNOWN. Native JSON parsing does not apply the text-summary normalization.
+On POSIX, native streams and capture reports are created with owner-only permissions,
+independently of the caller's umask. Unreadable receipt inputs remain UNKNOWN
+in campaign reports; observed control failures still dominate them. An extra
+unavailable receipt prevents a campaign pass even when all role pairs are present.
 Missing token categories stay null; deterministic fixtures are not a model
 benchmark. Keep source validation, deterministic controls, native observations,
 model quality, full Rust preflight, remote CI and maintainer acceptance separate.

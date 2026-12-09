@@ -17,8 +17,9 @@ test-only role. Missing ownership means stop and report UNKNOWN.
 3. In developer scope, implement the smallest fix using existing helpers. In
    test-only scope, hand the red reproducer to the developer instead. Done when
    no unowned product file changed.
-4. Run the targeted tests and required suite using Taskfile commands. Preserve
-   failed attempts and assertions. Done when actual results and limits are recorded.
+4. Run targeted tests using Taskfile commands. Hand workspace formatting and
+   shared preflight to the coordinator unless checkout-wide authority is explicit.
+   Preserve failed attempts. Done when actual results and limits are recorded.
 5. Hand off a frozen diff and red/green evidence to an independent reviewer.
    Done when the coordinator has exact HEAD, paths and outstanding questions.
 

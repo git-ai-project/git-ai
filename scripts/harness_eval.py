@@ -238,13 +238,22 @@ def native_evidence(root, receipt, head):
     return result
 
 
+def import_receipt(root, path, head):
+    try:
+        result = native_evidence(root, json.loads(bounded(path)), head)
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, subprocess.SubprocessError) as error:
+        result = {'status': 'UNKNOWN', 'reason': 'receipt unavailable: ' + type(error).__name__}
+    return dict(result, receipt_path=str(path))
+
+
 def qualification(evidence):
     required = {(host, role) for host in ('claude', 'codex') for role in ROLES}
     passed = {(e.get('host'), e.get('role')) for e in evidence if e.get('status') == 'passed'
               and e.get('identity_verified') is True and e.get('boundary_verified') is True}
     missing = sorted(required - passed)
     failed = any(e.get('status') == 'failed' for e in evidence)
-    return {'status': 'failed' if failed else ('passed' if not missing else 'UNKNOWN'), 'missing': missing,
+    incomplete = any(e.get('status') != 'passed' for e in evidence)
+    return {'status': 'failed' if failed else ('passed' if not missing and not incomplete else 'UNKNOWN'), 'missing': missing,
             'scope': 'local supervised native sessions; not role-local isolation, model quality, attestation or merge approval'}
 
 
@@ -263,7 +272,7 @@ def main():
         module('sync-ai').synchronize(root, False)
         if args.receipt:
             head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], timeout=10).decode().strip()
-            evidence = [native_evidence(root, json.loads(bounded(path)), head) for path in args.receipt]
+            evidence = [import_receipt(root, path, head) for path in args.receipt]
             report = dict(qualification(evidence), evidence=evidence)
         else:
             report = {'routing': routing_results(root), 'fixtures': fixture_results(root)}

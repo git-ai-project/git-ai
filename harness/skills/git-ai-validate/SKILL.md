@@ -6,8 +6,9 @@ description: "Run existing Git AI Taskfile quality checks and revalidate the con
 # Validate the exact checkout
 
 Inputs: target checkout/HEAD, Task executable and full or focused test scope.
-Only the coordinator or an authorized writer performs this procedure: task fmt
-can change files. A read-only reviewer must hand this task back.
+The caller needs explicit checkout-wide formatting authority: task fmt may edit
+unassigned files even with a test filter. Scoped writers without that authority
+hand preflight to the coordinator. Read-only reviewers always hand it back.
 
 1. Inspect status, instructions and tools; exclude concurrent writers/builds.
    Use the target worktree's own Cargo target. Done when identity, ownership

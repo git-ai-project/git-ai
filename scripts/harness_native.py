@@ -74,12 +74,18 @@ def control_bundle(root, role, nonce):
     return result
 
 
+def private_output(path, binary=False):
+    # Set permissions at creation, before sensitive bytes can become visible.
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    return os.fdopen(fd, 'wb' if binary else 'w')
+
+
 def run_bounded(argv, root, path, timeout=120, limit=MAX_TRACE, stderr_path=None):
     result = {'status': 'UNKNOWN', 'exit_code': None, 'pid': None, 'ppid': os.getpid()}
     started = time.monotonic()
     with contextlib.ExitStack() as stack:
-        stream = stack.enter_context(path.open('xb'))
-        errors = stack.enter_context(stderr_path.open('xb')) if stderr_path else stream
+        stream = stack.enter_context(private_output(path, binary=True))
+        errors = stack.enter_context(private_output(stderr_path, binary=True)) if stderr_path else stream
         try:
             process = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE if stderr_path else subprocess.STDOUT,
@@ -370,7 +376,7 @@ def main():
             if len(data) > MAX_TRACE:
                 raise ValueError('supervisor config too large')
             result = (capture if args.mode == 'capture' else supervise)(json.loads(data), args.evidence)
-            with (args.evidence / ('capture.json' if args.mode == 'capture' else 'boundary.json')).open('x') as stream:
+            with private_output(args.evidence / ('capture.json' if args.mode == 'capture' else 'boundary.json')) as stream:
                 stream.write(json.dumps(result, indent=2) + '\n')
             return 0 if result['status'] == 'passed' else 2
     except (OSError, ValueError, TypeError, KeyError, StopIteration) as error:
