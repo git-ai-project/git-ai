@@ -1,0 +1,16 @@
+# Generated project roles. Models inherit; host authority is unchanged.
+[agents]
+enabled = true
+max_concurrent_threads_per_session = 3
+
+[agents.git-ai-rust-developer]
+description = "Implement an assigned Git AI Rust change with a failing regression and explicit file ownership."
+config_file = "agents/git-ai-rust-developer.toml"
+
+[agents.git-ai-test-engineer]
+description = "Reproduce Git AI defects and test healthy controls using assigned tests and temporary fixtures only."
+config_file = "agents/git-ai-test-engineer.toml"
+
+[agents.git-ai-rust-reviewer]
+description = "Independently review assigned Git AI Rust diffs and evidence without edits, builds or publication."
+config_file = "agents/git-ai-rust-reviewer.toml"

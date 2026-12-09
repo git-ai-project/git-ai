@@ -1,0 +1,8 @@
+# Harness inventory hashes require identical checkout bytes across hosts.
+/.gitattributes text eol=lf
+/harness/** text eol=lf
+/.claude/agents/** text eol=lf
+/.claude/skills/** text eol=lf
+/.agents/skills/** text eol=lf
+/.codex/** text eol=lf
+/.harness-generated.json text eol=lf
