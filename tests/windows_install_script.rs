@@ -143,6 +143,7 @@ fn configure_install_env(command: &mut Command, repo: &TestRepo) {
     command.env("GIT_AI_LOCAL_BINARY", get_binary_path());
     command.env("GIT_AI_SKIP_PATH_UPDATE", "1");
     command.env("PATH", path_with_git);
+    command.env_remove("HERMES_HOME");
     command.env("HOME", repo.test_home_path());
     command.env("USERPROFILE", repo.test_home_path());
     command.env("HOMEDRIVE", home_drive);

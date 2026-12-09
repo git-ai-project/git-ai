@@ -465,6 +465,111 @@ pub fn codex_home_dir() -> PathBuf {
     home_dir().join(".codex")
 }
 
+/// Default Hermes root: `~/.hermes`, or `%LOCALAPPDATA%\hermes` on Windows.
+/// Profiles live in `<root>/profiles/<name>`.
+pub fn hermes_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(dir) = std::env::var("LOCALAPPDATA")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("hermes");
+        }
+        home_dir().join("AppData").join("Local").join("hermes")
+    }
+    #[cfg(not(windows))]
+    {
+        home_dir().join(".hermes")
+    }
+}
+
+/// What `$HERMES_HOME` holds.
+pub enum HermesHomeEnv {
+    /// Unset or blank: Hermes takes its default home.
+    Unset,
+    /// A folder that Hermes reads the same on a second expansion.
+    Usable(PathBuf),
+    /// A value that the installer cannot match Hermes on. Hermes reads a
+    /// relative path against its working directory. It expands a value again
+    /// that the installer hands to it, so a second expansion must not change
+    /// it. Python's `ntpath` expands `%NAME%` on Windows, which the installer
+    /// does not.
+    Unusable,
+}
+
+/// `$HERMES_HOME`, read as Hermes reads it (`hermes_constants.py`,
+/// `get_process_hermes_home` and `_expand_hermes_home`): trimmed, then `$NAME`
+/// and `${NAME}` expanded, then a leading `~` that stands alone or ends at a
+/// separator. The value is `Usable` where the result is absolute and a second
+/// expansion leaves it as it is.
+pub fn hermes_home_from_env() -> HermesHomeEnv {
+    let Ok(value) = std::env::var("HERMES_HOME") else {
+        return HermesHomeEnv::Unset;
+    };
+    if value.trim().is_empty() {
+        return HermesHomeEnv::Unset;
+    }
+    let expanded = expand_hermes_home(&value);
+    let path = PathBuf::from(&expanded);
+    if path.is_absolute() && expand_hermes_home(&expanded) == expanded {
+        HermesHomeEnv::Usable(path)
+    } else {
+        HermesHomeEnv::Unusable
+    }
+}
+
+fn expand_hermes_home(value: &str) -> String {
+    expand_user(&expand_variables(value.trim()))
+}
+
+/// Python's `os.path.expandvars`: `$NAME` and `${NAME}` become the value of that
+/// variable, and a reference to an unset variable stays as written.
+fn expand_variables(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(dollar) = rest.find('$') {
+        expanded.push_str(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        // `length` counts the `$`; a `${` with no `}` is no reference.
+        let (name, length) = match after.strip_prefix('{') {
+            Some(braced) => braced
+                .find('}')
+                .map_or(("", 1), |end| (&braced[..end], end + 3)),
+            None => {
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                (&after[..end], end + 1)
+            }
+        };
+        match std::env::var(name) {
+            Ok(value) if !name.is_empty() => expanded.push_str(&value),
+            _ => expanded.push_str(&rest[dollar..dollar + length]),
+        }
+        rest = &rest[dollar + length..];
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+/// Python's `os.path.expanduser` for a leading `~` that stands alone or ends at
+/// a separator. It becomes the home folder of the user. A `~name` form stays as
+/// written.
+fn expand_user(value: &str) -> String {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let Some(tail) = value
+        .strip_prefix('~')
+        .filter(|tail| tail.is_empty() || tail.starts_with(separators))
+    else {
+        return value.to_string();
+    };
+    let home = home_dir().to_string_lossy().into_owned();
+    match format!("{}{tail}", home.trim_end_matches(separators)) {
+        expanded if expanded.is_empty() => "/".to_string(),
+        expanded => expanded,
+    }
+}
+
 /// Gemini CLI config directory, respecting the GEMINI_CLI_HOME env var.
 /// GEMINI_CLI_HOME points to the user home root, and Gemini stores config under .gemini.
 pub fn gemini_config_dir() -> PathBuf {
