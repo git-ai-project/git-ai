@@ -1,8 +1,10 @@
 use crate::error::GitAiError;
 use crate::mdm::hook_installer::{HookCheckResult, HookInstaller, HookInstallerParams};
-use crate::mdm::utils::{generate_diff, home_dir, normalize_windows_path_for_shell, write_atomic};
+use crate::mdm::utils::{
+    generate_diff, has_marker_line, home_dir, normalize_windows_path_for_shell,
+    read_file_if_exists, write_atomic,
+};
 use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "macos", test))]
 use std::sync::mpsc;
@@ -130,21 +132,11 @@ impl ClineInstaller {
     }
 
     fn is_managed_script(content: &str) -> bool {
-        content
-            .lines()
-            .any(|line| line.trim() == MANAGED_MARKER.trim())
+        has_marker_line(content, MANAGED_MARKER)
     }
 
     fn read_hook_script(path: &Path) -> Result<Option<String>, GitAiError> {
-        match fs::read_to_string(path) {
-            Ok(content) => Ok(Some(content)),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(GitAiError::Generic(format!(
-                "Unable to access Cline hooks at {}: {}",
-                path.display(),
-                error
-            ))),
-        }
+        read_file_if_exists(path, "Cline hooks")
     }
 
     fn inspect_hook_scripts(binary_path: &Path) -> Result<(bool, bool), GitAiError> {
