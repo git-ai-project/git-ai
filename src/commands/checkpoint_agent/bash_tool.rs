@@ -26,10 +26,12 @@ use std::time::{Duration, Instant, SystemTime};
 // ---------------------------------------------------------------------------
 
 /// Grace window for low-resolution filesystem detection (seconds).
-#[cfg(not(any(test, feature = "test-support")))]
-const MTIME_GRACE_WINDOW_SECS: u64 = 2;
+/// Builds with `test-support` use 0 unless `SHIPPED_GRACE_WINDOW_TEST_ENV` is set.
+const SHIPPED_MTIME_GRACE_WINDOW_SECS: u64 = 2;
+
+/// Set this variable in a test build's process to run with the shipped grace window.
 #[cfg(any(test, feature = "test-support"))]
-const MTIME_GRACE_WINDOW_SECS: u64 = 0;
+pub const SHIPPED_GRACE_WINDOW_TEST_ENV: &str = "GIT_AI_TEST_SHIPPED_MTIME_GRACE_WINDOW";
 
 /// Hard limit for the filesystem stat-diff walk.  If the walk exceeds this,
 /// the snapshot is abandoned (returning Err) and the hook falls back gracefully.
@@ -118,7 +120,18 @@ fn effective_daemon_socket() -> Option<std::path::PathBuf> {
 }
 
 /// Grace window in nanoseconds for low-resolution filesystem mtime comparison.
-const MTIME_GRACE_WINDOW_NS: u128 = (MTIME_GRACE_WINDOW_SECS as u128) * 1_000_000_000;
+const SHIPPED_MTIME_GRACE_WINDOW_NS: u128 =
+    (SHIPPED_MTIME_GRACE_WINDOW_SECS as u128) * 1_000_000_000;
+
+/// Grace window in effect for this process: the shipped window, or 0 in a
+/// test build that does not set `SHIPPED_GRACE_WINDOW_TEST_ENV`.
+fn mtime_grace_window_ns() -> u128 {
+    #[cfg(any(test, feature = "test-support"))]
+    if std::env::var_os(SHIPPED_GRACE_WINDOW_TEST_ENV).is_none() {
+        return 0;
+    }
+    SHIPPED_MTIME_GRACE_WINDOW_NS
+}
 
 /// Maximum number of files to track in a snapshot.  Repos larger than this
 /// skip the stat-diff system entirely (returning SnapshotFailed) to avoid adding
@@ -475,10 +488,11 @@ fn is_wm_covered(
     per_file_wm: &HashMap<String, u128>,
     posix_key: &str,
 ) -> bool {
+    let grace_ns = mtime_grace_window_ns();
     if let Some(&file_wm) = per_file_wm.get(posix_key) {
-        return mtime_ns <= file_wm + MTIME_GRACE_WINDOW_NS;
+        return mtime_ns <= file_wm + grace_ns;
     }
-    effective_wm.is_some_and(|ewm| mtime_ns <= ewm + MTIME_GRACE_WINDOW_NS)
+    effective_wm.is_some_and(|ewm| mtime_ns <= ewm + grace_ns)
 }
 
 // ---------------------------------------------------------------------------
