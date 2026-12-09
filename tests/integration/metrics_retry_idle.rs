@@ -141,3 +141,44 @@ fn daemon_remains_responsive_after_exhausted_metrics_migration() {
     assert_eq!(terminal_rows, 20000);
     assert_eq!(retryable_index, 1);
 }
+
+#[test]
+fn await_requires_confirmation_from_the_metrics_persist_worker() {
+    use git_ai::daemon::{ControlRequest, TelemetryEnvelope, send_control_request};
+    use git_ai::metrics::{AgentUsageValues, EventAttributes, MetricEvent, PosEncoded};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    // Hold the marker past the worker's 10s deadline, within the CLI's deadline.
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", path.to_str().unwrap()),
+        ("GIT_AI_TEST_METRICS_PERSIST_DELAY_MS", "13000"),
+    ]);
+    let event = MetricEvent::new(
+        &AgentUsageValues::new(),
+        EventAttributes::new().tool("test").to_sparse(),
+    );
+    let request = ControlRequest::SubmitTelemetry {
+        envelopes: vec![TelemetryEnvelope::Metrics {
+            events: vec![event],
+        }],
+    };
+    let reply = send_control_request(&repo.daemon_control_socket_path(), &request).unwrap();
+    assert!(reply.ok, "{:?}", reply.error);
+
+    let mut command =
+        repo.git_ai_command_without_pre_sync_for_test(&["await", "--timeout", "25"], &[]);
+    let first = command.output().unwrap();
+    let retry = command.output().unwrap();
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    let message = String::from_utf8_lossy(&first.stderr);
+    assert!(
+        message.contains("could not confirm telemetry flush"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("background service finished"),
+        "{message}"
+    );
+    assert!(retry.status.success(), "{retry:?}");
+}

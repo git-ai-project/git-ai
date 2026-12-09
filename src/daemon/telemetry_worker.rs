@@ -371,7 +371,7 @@ impl DaemonTelemetryWorkerHandle {
             .map_err(|_| GitAiError::Generic("telemetry worker has stopped".to_string()))?;
         completion_rx
             .await
-            .map_err(|_| GitAiError::Generic("telemetry flush was cancelled".to_string()))
+            .map_err(|_| GitAiError::Generic("could not confirm telemetry flush".to_string()))
     }
 
     /// Reset matching local metrics in the serialized telemetry loop.
@@ -757,6 +757,9 @@ async fn telemetry_flush_loop(
                 .await
         {
             tracing::warn!("telemetry: awaited flush proceeding without a full persist drain");
+            // Drop these reply senders so their callers get an error. Keep the
+            // selected flush mode and shared work unchanged.
+            flush_requests.clear();
         }
         let snapshot = {
             let mut buf = buffer.lock().await;
@@ -803,7 +806,9 @@ async fn telemetry_flush_loop(
         let (requeue_daemon_logs, await_status) = flush_result;
 
         for request in flush_requests.drain(..) {
-            let _ = request.completion.send(await_status.unwrap_or_default());
+            if let Some(status) = await_status {
+                let _ = request.completion.send(status);
+            }
         }
 
         if !requeue_daemon_logs.is_empty() {
