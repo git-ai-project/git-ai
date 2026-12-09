@@ -576,6 +576,7 @@ pub fn should_include_new_file(gitignore: &Gitignore, path: &Path, is_dir: bool)
 ///
 /// Only stores entries for files that pass the git-ai ignore filter (gitignore
 /// + defaults + .git-ai-ignore + linguist) AND have `mtime > effective_wm`.
+///
 /// The grace window is not applied here: a shell edit right after a checkpoint
 /// must stay visible to `diff()`. `dirty_paths_outside_grace` applies it.
 ///
