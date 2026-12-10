@@ -516,6 +516,113 @@ fn test_codex_parent_cwd_bash_attempt_recovers_attribution() {
     assert!(call.end_time_ns >= Some(call.start_time_ns));
 }
 
+fn codex_bash_hook_input(cwd: &Path, event: &str, command: &str) -> String {
+    json!({
+        "session_id": "grace-window-session",
+        "cwd": cwd.to_string_lossy().to_string(),
+        "hook_event_name": event,
+        "tool_name": "Bash",
+        "tool_use_id": "grace-window-tool",
+        "tool_input": { "command": command },
+        "model": "gpt-5"
+    })
+    .to_string()
+}
+
+#[test]
+fn test_bash_edit_right_after_ai_checkpoint_of_same_file_is_ai() {
+    let repo = TestRepo::new();
+    let repo_root = repo.canonical_path();
+    let file_path = repo_root.join("example.txt");
+
+    fs::write(&file_path, "first\nmiddle\nlast\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut file = repo.filename("example.txt");
+    file.assert_committed_lines(lines![
+        "first".unattributed_human(),
+        "middle".unattributed_human(),
+        "last".unattributed_human(),
+    ]);
+
+    // AI checkpoint of the file. Its mtime becomes the file's watermark.
+    fs::write(&file_path, "first ai\nmiddle\nlast\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "example.txt"])
+        .unwrap();
+
+    // Shell edit of the same file at once, far inside the grace window. The
+    // new line sits after an unattributed line so edge recovery cannot claim
+    // it, and the test bash history is off so mtime recovery cannot either.
+    let command = "printf 'bash line\\n' >> example.txt";
+    let hook_input = |event: &str| codex_bash_hook_input(&repo_root, event, command);
+    repo.git_ai(&[
+        "checkpoint",
+        "codex",
+        "--hook-input",
+        &hook_input("PreToolUse"),
+    ])
+    .expect("codex pre-hook checkpoint should succeed");
+    fs::write(&file_path, "first ai\nmiddle\nlast\nbash line\n").unwrap();
+    repo.git_ai(&[
+        "checkpoint",
+        "codex",
+        "--hook-input",
+        &hook_input("PostToolUse"),
+    ])
+    .expect("codex post-hook checkpoint should succeed");
+
+    repo.stage_all_and_commit("AI edit then bash edit").unwrap();
+    file.assert_committed_lines(lines![
+        "first ai".ai(),
+        "middle".unattributed_human(),
+        "last".unattributed_human(),
+        "bash line".ai(),
+    ]);
+}
+
+#[test]
+fn test_bash_file_created_right_after_full_human_checkpoint_is_ai() {
+    let repo = TestRepo::new();
+    let repo_root = repo.canonical_path();
+
+    fs::write(repo_root.join("base.txt"), "one\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    let mut base = repo.filename("base.txt");
+    base.assert_committed_lines(lines!["one".unattributed_human()]);
+
+    // A full Human checkpoint sets the worktree watermark to now. The file
+    // the shell call creates next has no per-file watermark, so the worktree
+    // watermark is the only one that covers it.
+    fs::write(repo_root.join("base.txt"), "one\ntwo\n").unwrap();
+    repo.git_ai(&["checkpoint", "human"]).unwrap();
+
+    let command = "printf 'made\\nby bash\\n' > created.txt";
+    let hook_input = |event: &str| codex_bash_hook_input(&repo_root, event, command);
+    repo.git_ai(&[
+        "checkpoint",
+        "codex",
+        "--hook-input",
+        &hook_input("PreToolUse"),
+    ])
+    .expect("codex pre-hook checkpoint should succeed");
+    fs::write(repo_root.join("created.txt"), "made\nby bash\n").unwrap();
+    repo.git_ai(&[
+        "checkpoint",
+        "codex",
+        "--hook-input",
+        &hook_input("PostToolUse"),
+    ])
+    .expect("codex post-hook checkpoint should succeed");
+
+    repo.stage_all_and_commit("Human edit then bash creates a file")
+        .unwrap();
+    base.assert_committed_lines(lines![
+        "one".unattributed_human(),
+        "two".unattributed_human(),
+    ]);
+    let mut created = repo.filename("created.txt");
+    created.assert_committed_lines(lines!["made".ai(), "by bash".ai()]);
+}
+
 #[test]
 fn test_bash_recovery_does_not_attribute_manual_edit_after_unrelated_bash() {
     let (_bash_db_dir, bash_db_path) = isolated_bash_history_db_path();

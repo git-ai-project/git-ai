@@ -26,10 +26,7 @@ use std::time::{Duration, Instant, SystemTime};
 // ---------------------------------------------------------------------------
 
 /// Grace window for low-resolution filesystem detection (seconds).
-#[cfg(not(any(test, feature = "test-support")))]
 const MTIME_GRACE_WINDOW_SECS: u64 = 2;
-#[cfg(any(test, feature = "test-support"))]
-const MTIME_GRACE_WINDOW_SECS: u64 = 0;
 
 /// Hard limit for the filesystem stat-diff walk.  If the walk exceeds this,
 /// the snapshot is abandoned (returning Err) and the hook falls back gracefully.
@@ -214,7 +211,7 @@ impl StatEntry {
 /// A complete filesystem snapshot: stat-tuples keyed by normalized path.
 ///
 /// Only stores entries for files that pass the git-ai ignore filter AND have
-/// `mtime > effective_worktree_wm + GRACE` (i.e., not covered by any watermark).
+/// `mtime > effective_worktree_wm` (i.e., not covered by any watermark).
 /// Filtering is applied uniformly to all files — there is no special treatment
 /// for git-tracked vs untracked files.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -466,19 +463,49 @@ pub fn git_index_mtime_ns(repo_root: &Path) -> Option<u128> {
 /// be stored in the snapshot.
 ///
 /// A file is covered when:
-/// - It has a per-file watermark AND `mtime ≤ file_wm + GRACE`, OR
+/// - It has a per-file watermark AND `mtime ≤ file_wm + grace`, OR
 /// - No per-file watermark but an effective worktree wm exists AND
-///   `mtime ≤ effective_wm + GRACE`.
+///   `mtime ≤ effective_wm + grace`.
 fn is_wm_covered(
     mtime_ns: u128,
     effective_wm: Option<u128>,
     per_file_wm: &HashMap<String, u128>,
     posix_key: &str,
+    grace_ns: u128,
 ) -> bool {
     if let Some(&file_wm) = per_file_wm.get(posix_key) {
-        return mtime_ns <= file_wm + MTIME_GRACE_WINDOW_NS;
+        return mtime_ns <= file_wm + grace_ns;
     }
-    effective_wm.is_some_and(|ewm| mtime_ns <= ewm + MTIME_GRACE_WINDOW_NS)
+    effective_wm.is_some_and(|ewm| mtime_ns <= ewm + grace_ns)
+}
+
+/// Paths of snapshot entries that are not covered by their watermark even
+/// after the grace window, joined onto `repo_root`.
+///
+/// The snapshot keeps every file above its watermark so that `diff()` sees a
+/// shell edit made right after a checkpoint. A file within the grace window
+/// may only look newer because the filesystem rounds mtimes, so it is not
+/// treated as dirty before the shell call.
+fn dirty_paths_outside_grace(
+    snap: &StatSnapshot,
+    repo_root: &Path,
+    grace_ns: u128,
+) -> Vec<PathBuf> {
+    snap.entries
+        .iter()
+        .filter(|(rel, stat)| {
+            let mtime_ns = stat.mtime.map(system_time_to_nanos).unwrap_or(0);
+            let posix_key = normalize_to_posix(&rel.to_string_lossy());
+            !is_wm_covered(
+                mtime_ns,
+                snap.effective_worktree_wm,
+                &snap.per_file_wm,
+                &posix_key,
+                grace_ns,
+            )
+        })
+        .map(|(rel, _)| repo_root.join(rel))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +559,10 @@ pub fn should_include_new_file(gitignore: &Gitignore, path: &Path, is_dir: bool)
 /// Take a stat snapshot of the repo working tree.
 ///
 /// Only stores entries for files that pass the git-ai ignore filter (gitignore
-/// + defaults + .git-ai-ignore + linguist) AND have `mtime > effective_wm + GRACE`.
+/// + defaults + .git-ai-ignore + linguist) AND have `mtime > effective_wm`.
+///
+/// The grace window is not applied here: a shell edit right after a checkpoint
+/// must stay visible to `diff()`. `dirty_paths_outside_grace` applies it.
 ///
 /// Filtering is applied uniformly to all files — there is no special treatment
 /// for git-tracked vs untracked files.
@@ -663,7 +693,7 @@ pub fn snapshot(
                 let stat = StatEntry::from_metadata(&meta);
                 let mtime_ns = stat.mtime.map(system_time_to_nanos).unwrap_or(0);
                 let posix_key = normalize_to_posix(&normalized.to_string_lossy());
-                if !is_wm_covered(mtime_ns, effective_worktree_wm, &per_file_wm, &posix_key) {
+                if !is_wm_covered(mtime_ns, effective_worktree_wm, &per_file_wm, &posix_key, 0) {
                     entries.insert(normalized, stat);
                     if entries.len() > MAX_TRACKED_FILES {
                         tracing::debug!(
@@ -1092,7 +1122,7 @@ pub fn handle_bash_pre_tool_use_with_context_and_cwd(
             Err(_) => vec![],
         }
     } else {
-        snap.entries.keys().map(|rel| repo_root.join(rel)).collect()
+        dirty_paths_outside_grace(&snap, repo_root, MTIME_GRACE_WINDOW_NS)
     };
 
     let socket = effective_daemon_socket().ok_or_else(|| {
@@ -1719,5 +1749,88 @@ mod tests {
             should_include_new_file(&gitignore, Path::new("generated/manual.go"), false),
             "non-generated file in generated/ should not be ignored"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // Grace window on filesystems with whole-second mtimes
+    // -----------------------------------------------------------------------
+
+    const WM_SECS: u64 = 1_700_000_000;
+
+    fn set_whole_second_mtime(path: &Path, secs: u64) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    fn watermarks_at_wm_secs(file: &str) -> DaemonWatermarks {
+        let wm_ns = u128::from(WM_SECS) * 1_000_000_000;
+        DaemonWatermarks {
+            per_file: HashMap::from([(file.to_string(), wm_ns)]),
+            worktree: Some(wm_ns),
+        }
+    }
+
+    /// A file that no shell call touched keeps the same stat in the pre and
+    /// the post snapshot, even when its whole-second mtime is within the
+    /// grace window after its watermark.
+    #[test]
+    fn test_diff_ignores_untouched_file_with_whole_second_mtime_inside_grace_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "line\n").unwrap();
+        set_whole_second_mtime(&path, WM_SECS + 1);
+        let wm = watermarks_at_wm_secs("notes.txt");
+
+        let pre = snapshot(dir.path(), "sess", "pre", Some(&wm)).unwrap();
+        let post = snapshot(dir.path(), "sess", "post", Some(&wm)).unwrap();
+
+        assert!(pre.entries.contains_key(Path::new("notes.txt")));
+        assert!(diff(&pre, &post).is_empty());
+    }
+
+    /// Before the shell call, a file whose whole-second mtime is within the
+    /// grace window after its watermark is not dirty. A file past the window is.
+    #[test]
+    fn test_dirty_paths_skip_whole_second_mtime_inside_grace_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let inside = dir.path().join("inside.txt");
+        let outside = dir.path().join("outside.txt");
+        fs::write(&inside, "line\n").unwrap();
+        fs::write(&outside, "line\n").unwrap();
+        let grace_secs = MTIME_GRACE_WINDOW_SECS;
+        set_whole_second_mtime(&inside, WM_SECS + grace_secs);
+        set_whole_second_mtime(&outside, WM_SECS + grace_secs + 1);
+        let mut wm = watermarks_at_wm_secs("inside.txt");
+        wm.per_file.insert(
+            "outside.txt".to_string(),
+            u128::from(WM_SECS) * 1_000_000_000,
+        );
+
+        let pre = snapshot(dir.path(), "sess", "pre", Some(&wm)).unwrap();
+        let dirty = dirty_paths_outside_grace(&pre, dir.path(), MTIME_GRACE_WINDOW_NS);
+
+        assert_eq!(dirty, vec![outside]);
+    }
+
+    /// A shell edit that lands inside the grace window after the watermark,
+    /// with whole-second mtimes, shows in `diff()`.
+    #[test]
+    fn test_diff_reports_shell_edit_with_whole_second_mtime_inside_grace_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, "line\n").unwrap();
+        set_whole_second_mtime(&path, WM_SECS);
+        let wm = watermarks_at_wm_secs("notes.txt");
+
+        let pre = snapshot(dir.path(), "sess", "pre", Some(&wm)).unwrap();
+        fs::write(&path, "line\nshell line\n").unwrap();
+        set_whole_second_mtime(&path, WM_SECS + 1);
+        let post = snapshot(dir.path(), "sess", "post", Some(&wm)).unwrap();
+
+        assert_eq!(diff(&pre, &post).all_changed_paths(), vec!["notes.txt"]);
     }
 }
