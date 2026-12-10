@@ -16,17 +16,28 @@ fn extract_json(output: &str) -> serde_json::Value {
     panic!("no valid JSON object found in output:\n{}", output);
 }
 
+enum NotesSync {
+    Fetch,
+    GitPush,
+    NamedRemotePush,
+}
+
 #[test]
 fn fetch_notes_preserves_unpublished_notes_with_mirrored_refspec() {
-    check_mirrored_notes_refspec(false);
+    check_mirrored_notes_refspec(NotesSync::Fetch);
 }
 
 #[test]
 fn push_preserves_unpublished_notes_with_mirrored_refspec() {
-    check_mirrored_notes_refspec(true);
+    check_mirrored_notes_refspec(NotesSync::GitPush);
 }
 
-fn check_mirrored_notes_refspec(push: bool) {
+#[test]
+fn named_remote_push_preserves_unpublished_notes_with_mirrored_refspec() {
+    check_mirrored_notes_refspec(NotesSync::NamedRemotePush);
+}
+
+fn check_mirrored_notes_refspec(sync: NotesSync) {
     let (local, upstream) = TestRepo::new_with_remote();
     let mut shared = local.filename("shared.txt");
     shared.set_contents(vec!["remote edit".ai()]);
@@ -56,22 +67,45 @@ fn check_mirrored_notes_refspec(push: bool) {
         ])
         .unwrap();
 
-    if push {
-        // The daemon fetches and merges remote notes after the branch push.
-        local.git(&["push", "origin", "HEAD"]).unwrap();
-    } else {
-        local.git_ai(&["fetch-notes", "origin"]).unwrap();
+    match sync {
+        NotesSync::Fetch => {
+            local.git_ai(&["fetch-notes", "origin"]).unwrap();
+        }
+        NotesSync::GitPush => {
+            local.git(&["push", "origin", "HEAD"]).unwrap();
+        }
+        NotesSync::NamedRemotePush => {
+            // Publish the commit without triggering the daemon's notes push.
+            local.git_og(&["push", "origin", "HEAD"]).unwrap();
+            assert!(
+                local
+                    .read_authorship_note_in_git_dir(upstream.path(), &local_sha)
+                    .is_none()
+            );
+            local
+                .git_ai(&[
+                    "push-authorship-notes",
+                    "--json",
+                    r#"{"remote_name":"origin"}"#,
+                ])
+                .unwrap();
+        }
     }
     for (sha, note) in [(&local_sha, &local_note), (&remote_sha, &remote_note)] {
-        if push {
+        assert_eq!(
+            local.read_authorship_note(sha).as_ref(),
+            Some(note),
+            "local authorship note for {sha}"
+        );
+        if !matches!(sync, NotesSync::Fetch) {
             assert_eq!(
                 local
                     .read_authorship_note_in_git_dir(upstream.path(), sha)
                     .as_ref(),
-                Some(note)
+                Some(note),
+                "published authorship note for {sha}"
             );
         }
-        assert_eq!(local.read_authorship_note(sha).as_ref(), Some(note));
     }
 }
 
