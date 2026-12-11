@@ -179,6 +179,98 @@ fn untraced_commit_with_delivered_checkpoints_is_attributed_after_scan() {
 }
 
 #[test]
+fn untraced_bare_commit_reflog_is_attributed_and_bare_amend_is_skipped() {
+    let (_metrics_dir, metrics_db_path, repo) = fixup_repo();
+    write_file(&repo, "agent.txt", "base\n");
+    let base = repo
+        .stage_all_and_commit("traced base")
+        .expect("traced base commit")
+        .commit_sha;
+    let mut file = repo.filename("agent.txt");
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.request_untraced_fixup_scan();
+
+    // Simulate an in-process gix client (e.g. OMP): checkpoints arrive via
+    // hooks, then HEAD and its branch are updated with a bare "commit" reflog
+    // message (no trailing ": <subject>") and no trace2 frames.
+    codex_edit(&repo, "agent.txt", "base\nai line\n", "tool-use-1");
+    assert!(working_log_dir(&repo, &base).is_dir());
+    raw_git(&repo, &["add", "-A"]);
+    let tree = raw_git(&repo, &["write-tree"]).trim().to_string();
+    let bare_commit = raw_git(
+        &repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &base,
+            "-m",
+            "bare reflog commit",
+        ],
+    )
+    .trim()
+    .to_string();
+    raw_git(
+        &repo,
+        &["update-ref", "-m", "commit", "HEAD", &bare_commit, &base],
+    );
+    assert_eq!(
+        raw_git(&repo, &["reflog", "-1", "--format=%gs", "HEAD"]).trim(),
+        "commit"
+    );
+    assert!(repo.read_authorship_note(&bare_commit).is_none());
+
+    repo.request_untraced_fixup_scan();
+
+    file.assert_committed_lines(lines!["base".unattributed_human(), "ai line".ai()]);
+    assert!(
+        !working_log_dir(&repo, &base).is_dir(),
+        "the working log is consumed for bare commit reflogs"
+    );
+    assert_eq!(
+        commit_source(&metrics_db_path, &bare_commit),
+        Some("untraced_fixup")
+    );
+    assert_eq!(health_counter(&repo, "untraced_commits_fixed"), 1);
+
+    // A bare "commit (amend)" reflog (also written by OMP on amend) is a
+    // rewrite and must stay skipped.
+    let amended = raw_git(
+        &repo,
+        &["commit-tree", &tree, "-p", &base, "-m", "bare amend commit"],
+    )
+    .trim()
+    .to_string();
+    raw_git(
+        &repo,
+        &[
+            "update-ref",
+            "-m",
+            "commit (amend)",
+            "HEAD",
+            &amended,
+            &bare_commit,
+        ],
+    );
+    assert_eq!(
+        raw_git(&repo, &["reflog", "-1", "--format=%gs", "HEAD"]).trim(),
+        "commit (amend)"
+    );
+
+    repo.request_untraced_fixup_scan();
+
+    assert!(repo.read_authorship_note(&amended).is_none());
+    assert!(repo.read_authorship_note(&bare_commit).is_some());
+    file.assert_committed_lines(lines![
+        "base".unattributed_human(),
+        "ai line".unattributed_human(),
+    ]);
+    assert!(committed_metrics_for_commit(&metrics_db_path, &amended).is_empty());
+    assert_eq!(health_counter(&repo, "untraced_commits_skipped"), 1);
+    assert_eq!(health_counter(&repo, "untraced_commits_fixed"), 1);
+}
+
+#[test]
 fn traced_commits_keep_a_null_commit_source_and_are_never_reclaimed() {
     let (_metrics_dir, metrics_db_path, repo) = fixup_repo();
     write_file(&repo, "agent.txt", "base\n");

@@ -12,7 +12,7 @@ Attribution runs in the daemon, driven by trace2. Three situations produce
 commits that never reach it:
 
 - the daemon was off (upgrade, crash, reboot);
-- the git client emits no trace2 (JGit / IntelliJ, libgit2-based tools);
+- the git client emits no trace2 (JGit / IntelliJ, libgit2-based tools, gix-based tools such as OMP);
 - trace2 is emitted but cannot reach the daemon socket (sandboxes; the daemon
   also refuses to start inside Cursor/Claude/Codex sandboxes).
 
@@ -27,10 +27,10 @@ main evidence.
 The per-worktree `HEAD` reflog is written only for operations performed in
 that worktree, with a tool-generated message:
 
-| reflog message prefix | meaning | fixup |
+| reflog message | meaning | fixup |
 |---|---|---|
-| `commit:`, `commit (initial):`, `commit (merge):` | a new commit created here | candidate |
-| `commit (amend):` | rewrite | skip |
+| `commit`, `commit (initial)`, `commit (merge)` (exact or followed by `:`) | a new commit created here | candidate |
+| `commit (amend)` / `commit (amend):` | rewrite | skip |
 | `rebase*`, `pull*`, `cherry-pick:`, `revert:`, `merge *:`, `reset:`, `checkout:`, `am:`, anything else | rewrite, replay, or remote content | skip |
 
 A candidate must be **corroborated by the branch reflog**: the identical
@@ -157,10 +157,11 @@ of byte comparisons more.
 ## Test obligations
 
 `tests/integration/untraced_commit_fixup.rs` covers: attribution from a
-delivered working log and from recovery alone; daemon-off commit after
-restart; untraced amend, rebase (daemon on and off), pull, and detached commit
-skipped; no backfill on first sighting; exactly-once (one note, one metric,
-traced commits never reclaimed); linked worktrees; the periodic and startup
-scans; the feature flag. Unit tests live in `src/daemon/ref_cursor.rs`
+delivered working log and from recovery alone; bare `"commit"` reflog messages
+(e.g. gix/OMP) attributed and bare `"commit (amend)"` skipped; daemon-off commit
+after restart; untraced amend, rebase (daemon on and off), pull, and detached
+commit skipped; no backfill on first sighting; exactly-once (one note, one
+metric, traced commits never reclaimed); linked worktrees; the periodic and
+startup scans; the feature flag. Unit tests live in `src/daemon/ref_cursor.rs`
 (claim), `src/daemon/family_actor.rs`, `src/daemon/repo_family_store.rs`, and
 `src/git/repo_state.rs` (worktree enumeration).

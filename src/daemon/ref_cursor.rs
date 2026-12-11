@@ -157,10 +157,11 @@ pub struct UntracedClaim {
     pub more: bool,
 }
 
-/// Reflog messages git, JGit and libgit2 write for a commit created in this
-/// worktree. Amends, cherry-picks and reverts are rewrites and stay out.
-const UNTRACED_COMMIT_REFLOG_PREFIXES: &[&str] =
-    &["commit:", "commit (initial):", "commit (merge):"];
+/// Reflog message actions git, JGit, libgit2 and gix-based clients write for a
+/// commit created in this worktree — either followed by `: <subject>` or bare
+/// without a colon (e.g. OMP/gix). Amends, cherry-picks and reverts are
+/// rewrites and stay out.
+const UNTRACED_COMMIT_REFLOG_ACTIONS: &[&str] = &["commit", "commit (initial)", "commit (merge)"];
 
 /// Bytes of `HEAD` reflog one pass walks before handing the rest to a
 /// follow-up pass, so a months-long backlog never holds the family lock for
@@ -2452,7 +2453,7 @@ impl RefCursor {
     /// emits no trace2, or from a sandbox that cannot reach the daemon.
     ///
     /// A record is claimed only when it is old enough, unowned, shaped like a
-    /// new commit (`UNTRACED_COMMIT_REFLOG_PREFIXES`) and corroborated by the
+    /// new commit (`UNTRACED_COMMIT_REFLOG_ACTIONS`) and corroborated by the
     /// same record in a branch reflog — git writes both for a commit on a
     /// checked-out branch, and only `HEAD`'s for a detached commit (including a
     /// manual `git commit` inside a stopped rebase). Everything else is settled
@@ -2928,12 +2929,18 @@ fn reflog_modified_at_or_after(modified_secs: Option<i64>, timestamp_secs: Optio
     }
 }
 
+fn is_untraced_commit_reflog_message(message: &str) -> bool {
+    UNTRACED_COMMIT_REFLOG_ACTIONS.iter().any(|action| {
+        message
+            .strip_prefix(action)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+    })
+}
+
 fn is_untraced_commit_candidate(entry: &CursorEntry) -> bool {
     valid_ref_transition(&entry.old, &entry.new)
         && valid_non_zero_oid(&entry.new)
-        && UNTRACED_COMMIT_REFLOG_PREFIXES
-            .iter()
-            .any(|prefix| entry.message.starts_with(prefix))
+        && is_untraced_commit_reflog_message(&entry.message)
 }
 
 /// The `git commit` a claimed reflog record stands in for, shaped so the
@@ -6985,6 +6992,80 @@ mod tests {
             .claim_untraced_commits(&untraced_request(&git_dir, &worktree))
             .unwrap();
         assert!(again.commands.is_empty());
+    }
+
+    #[test]
+    fn untraced_claim_returns_bare_commit_reflog_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("repo");
+        let git_dir = create_git_dir(&worktree);
+        let family = FamilyKey::new(git_dir.to_string_lossy().to_string());
+        let mut cursor = RefCursor::new(family);
+
+        // Seed on a fresh empty worktree so an initial bare commit is claimable.
+        seed_untraced_cursor(&mut cursor, &git_dir, &worktree);
+
+        extend_branch_commit(
+            &git_dir,
+            "refs/heads/main",
+            &zero_oid(),
+            A,
+            10,
+            "commit (initial)",
+        );
+        extend_branch_commit(&git_dir, "refs/heads/main", A, B, 20, "commit");
+        extend_branch_commit(&git_dir, "refs/heads/main", B, C, 30, "commit (merge)");
+        // Detached bare commit (HEAD-only, no branch log) must still be skipped.
+        extend_reflog(&git_dir, "HEAD", &[reflog_line_at(C, D, 40, "commit")]);
+
+        let claim = cursor
+            .claim_untraced_commits(&untraced_request(&git_dir, &worktree))
+            .unwrap();
+
+        assert_eq!(
+            head_ref_changes(&claim.commands),
+            vec![
+                (zero_oid(), A.to_string()),
+                (A.to_string(), B.to_string()),
+                (B.to_string(), C.to_string()),
+            ]
+        );
+        assert_eq!(claim.skipped, 1);
+        assert!(claim.commands[0].ref_changes.contains(&RefChange {
+            reference: "refs/heads/main".to_string(),
+            old: zero_oid(),
+            new: A.to_string(),
+        }));
+    }
+
+    #[test]
+    fn untraced_claim_skips_bare_rewrites_and_near_miss_commit_messages() {
+        let temp = tempfile::tempdir().unwrap();
+        let worktree = temp.path().join("repo");
+        let git_dir = create_git_dir(&worktree);
+        extend_branch_commit(&git_dir, "refs/heads/main", A, B, 10, "commit: base");
+        let family = FamilyKey::new(git_dir.to_string_lossy().to_string());
+        let mut cursor = RefCursor::new(family);
+        seed_untraced_cursor(&mut cursor, &git_dir, &worktree);
+
+        for (old, new, message) in [
+            (B, C, "commit (amend)"),
+            (C, D, "commit (cherry-pick)"),
+            (D, E, "commit (cherry-pick): picked"),
+            (E, F, "commit (revert)"),
+            (F, G, "commit (revert): reverted"),
+            (G, A, "commitish: foo"),
+            (A, B, "commit foo"),
+        ] {
+            extend_branch_commit(&git_dir, "refs/heads/main", old, new, 20, message);
+        }
+
+        let claim = cursor
+            .claim_untraced_commits(&untraced_request(&git_dir, &worktree))
+            .unwrap();
+
+        assert!(claim.commands.is_empty(), "{:?}", claim.commands);
+        assert_eq!(claim.skipped, 7);
     }
 
     #[test]
