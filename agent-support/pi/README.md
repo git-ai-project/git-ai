@@ -1,8 +1,9 @@
 # Pi support
 
-`git-ai install-hooks` installs a managed Pi extension at:
+`git-ai install-hooks` installs a managed Pi/OMP extension for each detected installation at:
 
-- `~/.pi/agent/extensions/git-ai.ts`
+- `~/.pi/agent/extensions/git-ai.ts` (when Pi is detected)
+- `~/.omp/agent/extensions/git-ai.ts` (when OMP is detected)
 
 That extension emits canonical Pi `before_edit` / `after_edit` checkpoint payloads and runs:
 
@@ -93,7 +94,10 @@ Without an override file, the managed Pi extension only treats these as mutating
 Check generated extension:
 
 ```bash
+# Pi
 grep -n "checkpoint', 'pi'\|git-ai.override.json" ~/.pi/agent/extensions/git-ai.ts
+# OMP
+grep -n "checkpoint', 'pi'\|git-ai.override.json" ~/.omp/agent/extensions/git-ai.ts
 ```
 
 Check tracked checkpoints in a repo:
