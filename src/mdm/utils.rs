@@ -2,6 +2,7 @@ use crate::authorship::imara_diff_utils::{LineChangeTag, compute_line_changes};
 use crate::error::GitAiError;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::CstRootNode;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -87,38 +88,55 @@ pub fn version_meets_requirement(version: (u32, u32), min_version: (u32, u32)) -
 
 /// Check if a binary with the given name exists in the system PATH
 pub fn binary_exists(name: &str) -> bool {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            // First check exact name as provided
-            let candidate = dir.join(name);
-            if candidate.exists() && candidate.is_file() {
-                return true;
-            }
+    find_binary(name).is_some()
+}
 
-            // On Windows, executables usually have extensions listed in PATHEXT
-            #[cfg(windows)]
-            {
-                let pathext =
-                    std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.BAT;.CMD;.COM".to_string());
-                for ext in pathext.split(';') {
-                    let ext = ext.trim();
-                    if ext.is_empty() {
-                        continue;
-                    }
-                    let ext = if ext.starts_with('.') {
-                        ext.to_string()
-                    } else {
-                        format!(".{}", ext)
-                    };
-                    let candidate = dir.join(format!("{}{}", name, ext));
-                    if candidate.exists() && candidate.is_file() {
-                        return true;
-                    }
-                }
-            }
-        }
+/// The path of the binary with the given name in the system PATH. On Windows
+/// the path can end in an extension of PATHEXT, such as `.cmd`, that the name
+/// lacks, and a program started by the bare name would not find it.
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    find_binary_in(name, std::env::var_os("PATH"), &executable_extensions())
+}
+
+/// The extensions of PATHEXT with their leading dot. Empty off Windows, where
+/// a file starts by its own name.
+fn executable_extensions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
     }
-    false
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.BAT;.CMD;.COM".to_string())
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect()
+}
+
+fn find_binary_in(
+    name: &str,
+    path_var: Option<OsString>,
+    extensions: &[String],
+) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var?).collect();
+    // The bare name comes after the names with an extension, in every folder: a
+    // file without one, such as a Git Bash shim, is not a program that Windows
+    // starts, and it must not hide a launcher in the same or a later folder.
+    let with_extension = dirs.iter().flat_map(|dir| {
+        extensions
+            .iter()
+            .map(move |ext| dir.join(format!("{name}{ext}")))
+    });
+    let bare = dirs.iter().map(|dir| dir.join(name));
+    with_extension
+        .chain(bare)
+        .find(|candidate| candidate.is_file())
 }
 
 /// Represents a resolved command for running an editor's CLI.
@@ -1531,5 +1549,91 @@ mod tests {
         // A path with no parent component should not error
         let path = Path::new("standalone_file.txt");
         ensure_parent_dir(path).unwrap();
+    }
+
+    fn path_of(dirs: &[&Path]) -> OsString {
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    fn touch(path: &Path) {
+        fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn test_find_binary_in_returns_the_file_that_the_search_finds() {
+        let dir = TempDir::new().unwrap();
+        let launcher = dir.path().join("tool.cmd");
+        touch(&launcher);
+        let path_var = path_of(&[dir.path()]);
+
+        let extensions = [".cmd".to_string()];
+        assert_eq!(
+            find_binary_in("tool", Some(path_var.clone()), &extensions),
+            Some(launcher)
+        );
+        assert_eq!(find_binary_in("absent", Some(path_var), &extensions), None);
+        assert_eq!(find_binary_in("tool", None, &extensions), None);
+    }
+
+    #[test]
+    fn test_find_binary_in_without_extensions_returns_the_name_in_the_first_folder() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool"));
+        touch(&second.path().join("tool"));
+
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[first.path(), second.path()])), &[]),
+            Some(first.path().join("tool"))
+        );
+    }
+
+    /// A file without an extension, such as a Git Bash shim, is not a program
+    /// that Windows starts, so a launcher with an extension wins over it.
+    #[test]
+    fn test_find_binary_in_prefers_a_launcher_with_an_extension_to_the_bare_name() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool"));
+        touch(&first.path().join("tool.cmd"));
+        touch(&second.path().join("tool.exe"));
+        let extensions = [".exe".to_string(), ".cmd".to_string()];
+
+        // In the same folder.
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[first.path()])), &extensions),
+            Some(first.path().join("tool.cmd"))
+        );
+        // In a later folder.
+        let bare_only = TempDir::new().unwrap();
+        touch(&bare_only.path().join("tool"));
+        assert_eq!(
+            find_binary_in(
+                "tool",
+                Some(path_of(&[bare_only.path(), second.path()])),
+                &extensions
+            ),
+            Some(second.path().join("tool.exe"))
+        );
+        // The bare name is the last resort.
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[bare_only.path()])), &extensions),
+            Some(bare_only.path().join("tool"))
+        );
+    }
+
+    #[test]
+    fn test_find_binary_in_keeps_the_order_of_the_folders_among_launchers() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool.cmd"));
+        touch(&second.path().join("tool.exe"));
+        let extensions = [".exe".to_string(), ".cmd".to_string()];
+
+        assert_eq!(
+            find_binary_in(
+                "tool",
+                Some(path_of(&[first.path(), second.path()])),
+                &extensions
+            ),
+            Some(first.path().join("tool.cmd"))
+        );
     }
 }
