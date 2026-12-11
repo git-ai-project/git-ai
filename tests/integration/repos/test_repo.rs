@@ -554,7 +554,13 @@ pub(crate) fn strip_inherited_test_credentials(command: &mut Command) {
 }
 
 fn configure_test_home_env(command: &mut Command, test_home: &Path) {
+    // On Unix, the sanitized process PATH below starts with the harness's
+    // no-op `hermes`. Windows sanitizes nothing and gets no stub.
+    ensure_isolated_process_home();
     strip_inherited_test_credentials(command);
+    // A run from inside Hermes inherits HERMES_HOME, and the Hermes installer
+    // would then write that real home.
+    command.env_remove("HERMES_HOME");
     command.env("HOME", test_home);
     if !command
         .get_envs()
@@ -1088,6 +1094,7 @@ fn is_known_checkpoint_preset(arg: &str) -> bool {
             | "windsurf"
             | "opencode"
             | "pi"
+            | "hermes"
             | "ai_tab"
             | "firebender"
             | "mock_ai"
@@ -3676,7 +3683,7 @@ fn find_real_git_by_probe() -> String {
 ///   so no daemon auto-spawn from in-process Config::get() calls.
 /// - `~/.gitconfig` is a minimal stub so plain git subprocesses don't fail.
 /// - Developer's real `~/.git-ai/`, `~/.claude/`, `~/.gitconfig` are unreachable.
-fn ensure_isolated_process_home() {
+pub(crate) fn ensure_isolated_process_home() {
     static PROCESS_HOME: OnceLock<std::path::PathBuf> = OnceLock::new();
     PROCESS_HOME.get_or_init(|| {
         let home = std::env::temp_dir().join(format!("git-ai-test-home-{}", std::process::id()));
@@ -3716,6 +3723,9 @@ fn ensure_isolated_process_home() {
         unsafe {
             std::env::set_var("HOME", &home);
             std::env::set_var("GIT_AI_TEST_DB_PATH", &process_test_db);
+            // A run from inside Hermes inherits HERMES_HOME, and an in-process
+            // install would then write that real home.
+            std::env::remove_var("HERMES_HOME");
             #[cfg(windows)]
             {
                 std::env::set_var("USERPROFILE", &home);
@@ -3755,11 +3765,29 @@ fn ensure_isolated_process_home() {
                     })
                     .collect::<Vec<_>>()
                     .join(":");
-                std::env::set_var("PATH", sanitized);
+                // The installer enables its Hermes plugin wherever `hermes` is on
+                // PATH, and a launch of the real one is not read-only. Put a no-op
+                // first, so that no test reaches the real one.
+                let hermes_stub_dir = write_hermes_stub_dir(&home);
+                std::env::set_var("PATH", format!("{}:{sanitized}", hermes_stub_dir.display()));
             }
         }
         home
     });
+}
+
+/// Writes an executable no-op `hermes` into a new folder under `home` and
+/// returns the folder.
+#[cfg(not(windows))]
+fn write_hermes_stub_dir(home: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = home.join("hermes-stub-bin");
+    fs::create_dir_all(&dir).expect("create hermes stub dir");
+    let stub = dir.join("hermes");
+    fs::write(&stub, "#!/bin/sh\nexit 0\n").expect("write hermes stub");
+    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("chmod hermes stub");
+    dir
 }
 
 pub(crate) fn real_git_executable() -> &'static str {
@@ -4228,5 +4256,60 @@ mod tests {
             home.join(".git-ai").join("internal"),
             "in-process git-ai config lookup must use the isolated test home"
         );
+    }
+
+    #[test]
+    fn test_isolated_process_home_drops_an_inherited_hermes_home() {
+        ensure_isolated_process_home();
+
+        assert_eq!(
+            std::env::var_os("HERMES_HOME"),
+            None,
+            "an in-process install would write the Hermes home that a Hermes session passes down"
+        );
+    }
+
+    /// First `hermes` on `path`, the way a shell resolves it.
+    #[cfg(unix)]
+    fn first_hermes_on(path: &std::ffi::OsStr) -> Option<PathBuf> {
+        std::env::split_paths(path)
+            .map(|dir| dir.join("hermes"))
+            .find(|candidate| candidate.is_file())
+    }
+
+    #[cfg(unix)]
+    fn assert_is_the_harness_hermes_stub(stub: &Path) {
+        assert!(
+            stub.starts_with(std::env::var("HOME").expect("HOME should be isolated")),
+            "{} is not the harness stub: a test would start the hermes of the machine",
+            stub.display()
+        );
+        assert_eq!(
+            fs::read_to_string(stub).expect("read hermes stub"),
+            "#!/bin/sh\nexit 0\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_isolated_process_home_puts_a_no_op_hermes_first_on_path() {
+        ensure_isolated_process_home();
+
+        let stub = first_hermes_on(&std::env::var_os("PATH").expect("PATH should be set"))
+            .expect("an in-process install must find a hermes");
+        assert_is_the_harness_hermes_stub(&stub);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_test_home_env_puts_a_no_op_hermes_first_on_path() {
+        let test_home = tempfile::tempdir().expect("create test home");
+        let mut command = Command::new("sh");
+        command.args(["-c", "command -v hermes"]);
+        configure_test_home_env(&mut command, test_home.path());
+
+        let output = run_command_output(&mut command, "resolve hermes").expect("resolve hermes");
+        let resolved = String::from_utf8(output.stdout).expect("utf8 path");
+        assert_is_the_harness_hermes_stub(Path::new(resolved.trim()));
     }
 }

@@ -3,13 +3,27 @@
 //! This module tests the git-ai install-hooks and uninstall-hooks commands,
 //! which handle installation of git hooks for various IDEs and coding agents.
 
-use crate::repos::test_repo::{DaemonTestScope, TestRepo, get_binary_path};
-use git_ai::commands::install_hooks::{
-    InstallResult, InstallStatus, run, run_uninstall, to_hashmap,
+use crate::repos::test_repo::{
+    DaemonTestScope, TestRepo, ensure_isolated_process_home, get_binary_path,
 };
+use git_ai::commands::install_hooks::{InstallResult, InstallStatus, to_hashmap};
+use git_ai::error::GitAiError;
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
+
+/// `install_hooks::run` in this process, with HOME and HERMES_HOME isolated, so
+/// that no test installs into the developer's real agent homes.
+fn run(args: &[String]) -> Result<HashMap<String, String>, GitAiError> {
+    ensure_isolated_process_home();
+    git_ai::commands::install_hooks::run(args)
+}
+
+/// `install_hooks::run_uninstall` in this process, isolated as [`run`] is.
+fn run_uninstall(args: &[String]) -> Result<HashMap<String, String>, GitAiError> {
+    ensure_isolated_process_home();
+    git_ai::commands::install_hooks::run_uninstall(args)
+}
 
 // ==============================================================================
 // InstallStatus Tests
@@ -241,6 +255,7 @@ fn plain_install_hooks_preserves_the_invoking_user_home() {
         .arg("install-hooks")
         .current_dir(repo.path())
         .env("HOME", invoking_home)
+        .env_remove("HERMES_HOME")
         .env("API_KEY", "package-test-key")
         .env("GIT_AI_TEST_DB_PATH", &test_db)
         .env("GITAI_TEST_DB_PATH", &test_db)

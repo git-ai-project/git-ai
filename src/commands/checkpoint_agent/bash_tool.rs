@@ -366,6 +366,11 @@ pub fn classify_tool(agent: Agent, tool_name: &str) -> ToolClass {
             "bash" => ToolClass::Bash,
             _ => ToolClass::Skip,
         },
+        Agent::Hermes => match tool_name {
+            "write_file" | "patch" => ToolClass::FileEdit,
+            "terminal" | "execute_code" => ToolClass::Bash,
+            _ => ToolClass::Skip,
+        },
         Agent::Windsurf => match tool_name {
             "code_action" => ToolClass::FileEdit,
             "run_command" => ToolClass::Bash,
@@ -402,6 +407,7 @@ pub enum Agent {
     Firebender,
     Codex,
     Pi,
+    Hermes,
     Windsurf,
     Cursor,
     Cline,
