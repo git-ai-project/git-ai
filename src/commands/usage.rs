@@ -1,7 +1,7 @@
 //! `git-ai usage` — local statistics from persisted metric events.
 
 use crate::metrics::local_stats::{
-    BucketGranularity, LocalActivityStats, RepoActivitySummary, compute_all,
+    BucketGranularity, LocalActivityStats, RepoActivitySummary, usage_report,
 };
 use chrono::{Datelike, Duration, NaiveDate};
 use serde::Serialize;
@@ -13,6 +13,8 @@ struct UsageJsonOutput<'a> {
     #[serde(flatten)]
     stats: &'a LocalActivityStats,
     repos: &'a [RepoActivitySummary],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history_warning: Option<&'static str>,
 }
 
 const DEFAULT_PERIOD: &str = "30d";
@@ -84,8 +86,8 @@ pub fn handle_usage(args: &[String]) {
 
     // Fetch events once and derive both views from the same snapshot so the
     // per-repo breakdown totals are always consistent with the headline stats.
-    let (stats, repos) = match compute_all(since_ts, period_label, granularity, None) {
-        Ok(pair) => pair,
+    let (stats, repos, pruned) = match usage_report(since_ts, period_label, granularity, None) {
+        Ok(report) => report,
         Err(e) => {
             eprintln!("error: {}", e);
             std::process::exit(1);
@@ -107,18 +109,13 @@ pub fn handle_usage(args: &[String]) {
             + stats.tokens.cache_creation
             == 0
         && stats.tokens.estimated_cost_usd == 0.0;
-    if no_data {
-        eprintln!(
-            "No activity data found for the {} window.",
-            stats.period_label
-        );
-        std::process::exit(1);
-    }
-
-    if json {
+    let history_warning = pruned
+        .then_some("Local history for this period may be incomplete due to the retention limit.");
+    if json && (!no_data || pruned) {
         let output = UsageJsonOutput {
             stats: &stats,
             repos: &repos,
+            history_warning,
         };
         match serde_json::to_string_pretty(&output) {
             Ok(s) => println!("{}", s),
@@ -127,7 +124,21 @@ pub fn handle_usage(args: &[String]) {
                 std::process::exit(1);
             }
         }
-    } else {
+    }
+    if no_data {
+        if let Some(warning) = history_warning {
+            eprintln!("{warning}");
+        }
+        eprintln!(
+            "No activity data found for the {} window.",
+            stats.period_label
+        );
+        std::process::exit(1);
+    }
+    if !json {
+        if let Some(warning) = history_warning {
+            println!("{warning}");
+        }
         print_terminal(&stats, &repos);
     }
 }

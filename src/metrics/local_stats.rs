@@ -87,8 +87,7 @@ pub struct TokenSummary {
     /// Per-model breakdown, sorted by total tokens descending.
     pub by_model: Vec<TokenModelStat>,
     /// Week-over-week spend comparison (current 7 days vs previous 7 days).
-    /// None when either week has no cost data (e.g. viewing a period < 14 days
-    /// or when pricing is unavailable for all models).
+    /// None for a short window, possibly incomplete weeks, or no spend.
     pub wow_spend: Option<WowSpend>,
 }
 
@@ -189,16 +188,11 @@ const USAGE_EVENT_IDS: &[u16] = &[
     9, // TokenUsage
 ];
 
-/// Acquire the global DB lock and fetch metric history for the given window.
-fn fetch_metric_history(
-    since_ts: u32,
-    repo_filter: Option<&str>,
-) -> Result<Vec<MetricHistoryRecord>, GitAiError> {
-    let db = MetricsDatabase::global()?;
-    let db_lock = db
+/// Hold the lock only while fetching rows, before aggregating them in memory.
+fn lock_db() -> Result<std::sync::MutexGuard<'static, MetricsDatabase>, GitAiError> {
+    MetricsDatabase::global()?
         .lock()
-        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.get_metric_history(since_ts, repo_filter, USAGE_EVENT_IDS)
+        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))
 }
 
 /// Aggregate metric history since `since_ts` (Unix seconds) into activity stats.
@@ -211,9 +205,9 @@ pub fn compute_activity(
     granularity: BucketGranularity,
     repo_filter: Option<&str>,
 ) -> Result<LocalActivityStats, GitAiError> {
-    let records = fetch_metric_history(since_ts, repo_filter)?;
+    let (records, pruned) = lock_db()?.usage_history(since_ts, repo_filter, USAGE_EVENT_IDS)?;
     let refs: Vec<&MetricHistoryRecord> = records.iter().collect();
-    compute_activity_from_records(&refs, since_ts, period_label, granularity)
+    compute_activity_with_history(&refs, since_ts, period_label, granularity, pruned)
 }
 
 /// Aggregate a pre-fetched slice of `MetricHistoryRecord`s into activity stats.
@@ -225,6 +219,16 @@ fn compute_activity_from_records(
     since_ts: u32,
     period_label: String,
     granularity: BucketGranularity,
+) -> Result<LocalActivityStats, GitAiError> {
+    compute_activity_with_history(records, since_ts, period_label, granularity, None)
+}
+
+fn compute_activity_with_history(
+    records: &[&MetricHistoryRecord],
+    since_ts: u32,
+    period_label: String,
+    granularity: BucketGranularity,
+    pruned: Option<u64>,
 ) -> Result<LocalActivityStats, GitAiError> {
     let mut total_commits = 0u32;
     let mut total_ai_lines = 0u32;
@@ -380,7 +384,7 @@ fn compute_activity_from_records(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as u32;
-    let (tokens, cost_by_day) = build_token_summary(token_buckets, now_ts, since_ts);
+    let (tokens, cost_by_day) = build_token_summary(token_buckets, now_ts, since_ts, pruned);
 
     // Map by order key for fill_buckets to look up real data.
     let bucket_by_order: HashMap<i64, BucketAccum> = bucket_map
@@ -607,6 +611,7 @@ fn build_token_summary(
     token_buckets: HashMap<TokenBucketKey, TokenBucket>,
     now_ts: u32,
     since_ts: u32,
+    pruned: Option<u64>,
 ) -> (TokenSummary, BTreeMap<NaiveDate, f64>) {
     // Per-day spend, bucketed by the usage bucket's local date.
     let mut cost_by_day: BTreeMap<NaiveDate, f64> = BTreeMap::new();
@@ -616,7 +621,8 @@ fn build_token_summary(
     // omission rather than by fact.
     let this_week_start = now_ts.saturating_sub(7 * 24 * 3600) as u64;
     let last_week_start = now_ts.saturating_sub(14 * 24 * 3600) as u64;
-    let wow_eligible = since_ts as u64 <= last_week_start;
+    let wow_eligible =
+        since_ts as u64 <= last_week_start && pruned.is_none_or(|ts| ts < last_week_start);
 
     let mut this_week_cost = 0.0f64;
     let mut last_week_cost = 0.0f64;
@@ -1071,11 +1077,23 @@ pub fn compute_all(
     granularity: BucketGranularity,
     repo_filter: Option<&str>,
 ) -> Result<(LocalActivityStats, Vec<RepoActivitySummary>), GitAiError> {
-    let records = fetch_metric_history(since_ts, repo_filter)?;
-    let refs: Vec<&MetricHistoryRecord> = records.iter().collect();
-    let stats = compute_activity_from_records(&refs, since_ts, period_label, granularity)?;
-    let repos = repo_summaries_from_records(&records, since_ts, granularity)?;
+    let (stats, repos, _) = usage_report(since_ts, period_label, granularity, repo_filter)?;
     Ok((stats, repos))
+}
+
+/// The flag means the window may be incomplete. Pruning records a database-wide
+/// date without a repository or event type.
+pub(crate) fn usage_report(
+    since_ts: u32,
+    period_label: String,
+    granularity: BucketGranularity,
+    repo_filter: Option<&str>,
+) -> Result<(LocalActivityStats, Vec<RepoActivitySummary>, bool), GitAiError> {
+    let (records, pruned) = lock_db()?.usage_history(since_ts, repo_filter, USAGE_EVENT_IDS)?;
+    let refs: Vec<&MetricHistoryRecord> = records.iter().collect();
+    let stats = compute_activity_with_history(&refs, since_ts, period_label, granularity, pruned)?;
+    let repos = repo_summaries_from_records(&records, since_ts, granularity)?;
+    Ok((stats, repos, pruned.is_some()))
 }
 
 /// Compute a per-repository breakdown for the given time window.
@@ -1088,7 +1106,7 @@ pub fn compute_repo_summaries(
     granularity: BucketGranularity,
     repo_filter: Option<&str>,
 ) -> Result<Vec<RepoActivitySummary>, GitAiError> {
-    let all_records = fetch_metric_history(since_ts, repo_filter)?;
+    let all_records = lock_db()?.get_metric_history(since_ts, repo_filter, USAGE_EVENT_IDS)?;
     repo_summaries_from_records(&all_records, since_ts, granularity)
 }
 
