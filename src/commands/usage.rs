@@ -1,5 +1,6 @@
 //! `git-ai usage` — local statistics from persisted metric events.
 
+use crate::metrics::db::{DEFAULT_RETENTION_DAYS, MetricsDatabase};
 use crate::metrics::local_stats::{
     BucketGranularity, LocalActivityStats, RepoActivitySummary, usage_report,
 };
@@ -34,6 +35,11 @@ fn resolve_period(token: &str) -> Result<(u64, String, BucketGranularity), Strin
 }
 
 pub fn handle_usage(args: &[String]) {
+    if args.first().is_some_and(|s| s == "retention") {
+        handle_retention(&args[1..]);
+        return;
+    }
+
     let mut json = false;
     let mut period = DEFAULT_PERIOD.to_string();
 
@@ -143,6 +149,35 @@ pub fn handle_usage(args: &[String]) {
     }
 }
 
+fn handle_retention(args: &[String]) {
+    let arg = match args {
+        [] => "show",
+        [value] => value.as_str(),
+        _ => {
+            eprintln!("Expected git-ai usage retention [show|DAYS|reset].");
+            std::process::exit(1);
+        }
+    };
+    match MetricsDatabase::usage_retention(arg) {
+        Ok(Some(days)) => println!("{days} days (saved)"),
+        Ok(None) => println!("{DEFAULT_RETENTION_DAYS} days (default)"),
+        Err(_) => {
+            eprintln!("Cannot read or update retention. Check the primary metrics database.");
+            eprintln!("Use show, positive whole days or reset.");
+            std::process::exit(1);
+        }
+    }
+    if arg != "show" {
+        print_retention_notice();
+    }
+}
+
+fn print_retention_notice() {
+    eprintln!("Daily cleanup applies this limit across repositories on save or delivery.");
+    eprintln!("Records older than the limit, including pending uploads, are deleted permanently.");
+    eprintln!("Reset cannot restore them. SQLite can reuse space without shrinking the file.");
+}
+
 fn days_ago(days: u64) -> u32 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -162,7 +197,10 @@ fn print_help() {
     eprintln!("  --help                            Show this help");
     eprintln!();
     eprintln!("Shows activity over the selected window from locally recorded metric events.");
-    eprintln!("Metric rows older than approximately 365 days are pruned locally.");
+    eprintln!("git-ai usage retention [show|DAYS|reset] shows or changes the local limit.");
+    eprintln!("Use positive whole days. Reset restores the {DEFAULT_RETENTION_DAYS}-day default.");
+    eprintln!("Age uses the event date, then the delivery date. Rows with neither are kept.");
+    print_retention_notice();
 }
 
 fn print_terminal(stats: &LocalActivityStats, repos: &[RepoActivitySummary]) {

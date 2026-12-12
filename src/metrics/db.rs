@@ -12,6 +12,7 @@ use crate::metrics::types::{MetricEvent, MetricEventId};
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -28,6 +29,8 @@ pub(crate) const METADATA_BACKFILL_BATCH_SIZE: usize = 1000;
 const EVENT_METADATA_BACKFILL_COMPLETED_KEY: &str = "event_metadata_backfill_completed";
 const LAST_PRUNE_TS: &str = "metrics_last_prune_ts";
 const LATEST_PRUNED_EVENT_TS: &str = "metrics_latest_pruned_event_ts";
+const RETENTION_DAYS: &str = "metrics_retention_days";
+pub(crate) const DEFAULT_RETENTION_DAYS: u32 = 365;
 const NS_PER_SECOND: u128 = 1_000_000_000;
 
 // Share the prepared statement across keys. Each read uses the current SQLite snapshot.
@@ -178,11 +181,12 @@ struct PruneCandidates {
 /// Database wrapper for metrics storage
 pub struct MetricsDatabase {
     conn: Connection,
+    is_fallback: bool,
 }
 
 impl MetricsDatabase {
-    /// How long metric rows are retained for local history/offline retry (365 days).
-    const METRICS_RETENTION_SECS: u64 = 365 * 24 * 3600;
+    /// Default history and offline retry window when the shared setting is absent.
+    const METRICS_RETENTION_SECS: u64 = DEFAULT_RETENTION_DAYS as u64 * 86_400;
     /// Minimum interval between prune passes (24 hours).
     const METRICS_PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
 
@@ -201,10 +205,19 @@ impl MetricsDatabase {
         Ok(db_mutex)
     }
 
+    fn from_connection(conn: Connection) -> Self {
+        Self {
+            conn,
+            is_fallback: false,
+        }
+    }
+
     /// Create a new database connection
     fn new() -> Result<Self, GitAiError> {
-        let db_path = Self::database_path()?;
+        Self::open_primary(Self::database_path()?)
+    }
 
+    fn open_primary(db_path: PathBuf) -> Result<Self, GitAiError> {
         // Ensure parent directory exists
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -220,7 +233,7 @@ impl MetricsDatabase {
             "#,
         )?;
 
-        let mut db = Self { conn };
+        let mut db = Self::from_connection(conn);
         db.initialize_schema()?;
 
         Ok(db)
@@ -241,7 +254,10 @@ impl MetricsDatabase {
             "#,
         )?;
 
-        let mut db = Self { conn };
+        let mut db = Self {
+            conn,
+            is_fallback: true,
+        };
         db.initialize_schema()?;
         Ok(db)
     }
@@ -258,7 +274,7 @@ impl MetricsDatabase {
             "#,
         )?;
 
-        let mut db = Self { conn };
+        let mut db = Self::from_connection(conn);
         db.initialize_schema()?;
 
         Ok((db, temp_dir))
@@ -278,7 +294,7 @@ impl MetricsDatabase {
             "#,
         )?;
 
-        let mut db = Self { conn };
+        let mut db = Self::from_connection(conn);
         db.initialize_schema()?;
 
         Ok(db)
@@ -295,6 +311,72 @@ impl MetricsDatabase {
         let home = dirs::home_dir()
             .ok_or_else(|| GitAiError::Generic("Could not determine home directory".to_string()))?;
         Ok(home.join(".git-ai").join("internal").join("metrics-db"))
+    }
+
+    /// Only the primary database may supply a shared retention limit.
+    pub(crate) fn usage_retention(arg: &str) -> Result<Option<NonZeroU32>, GitAiError> {
+        let days = match arg {
+            "show" | "reset" => None,
+            value => Some(parse_retention_days(value.trim_start_matches('0'))?),
+        };
+        let path = Self::database_path()?;
+        if !path.is_absolute() {
+            return Err(GitAiError::Generic(
+                "Expected an absolute metrics DB path.".into(),
+            ));
+        }
+        // Neither show nor reset should create a missing primary.
+        if days.is_none()
+            && let Err(err) = path.symlink_metadata()
+        {
+            return match err.kind() {
+                std::io::ErrorKind::NotFound => Ok(None),
+                _ => Err(err.into()),
+            };
+        }
+        let mut db = match arg {
+            "show" => {
+                let conn = crate::sqlite::open_with_flags_and_memory_limits(
+                    path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                return saved_retention_days(&conn);
+            }
+            "reset" => Self::from_connection(crate::sqlite::open_with_flags_and_memory_limits(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?),
+            _ => Self::open_primary(path)?,
+        };
+        db.set_retention_days(days)?;
+        Ok(days)
+    }
+
+    fn set_retention_days(&mut self, days: Option<NonZeroU32>) -> Result<(), GitAiError> {
+        if self.is_fallback || self.conn.path().is_none_or(str::is_empty) {
+            return Err(GitAiError::Generic(
+                "Expected the primary metrics DB.".into(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        if let Some(days) = days {
+            tx.execute(
+                "INSERT INTO schema_metadata (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![RETENTION_DAYS, days.get()],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM schema_metadata WHERE key = ?1",
+                [RETENTION_DAYS],
+            )?;
+        }
+        // Never report a reset if the old, shorter limit is still in effect.
+        if saved_retention_days(&tx)? != days {
+            return Err(GitAiError::Generic("Retention was not updated.".into()));
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// Initialize schema and handle migrations
@@ -924,12 +1006,24 @@ impl MetricsDatabase {
         }))
     }
 
+    /// An unreadable or untrusted policy must neither prune nor fail a committed save.
+    fn prune_cutoff(conn: &Connection, now: u64, is_fallback: bool) -> Option<u64> {
+        let age = match saved_retention_days(conn).ok()? {
+            None => Self::METRICS_RETENTION_SECS,
+            Some(_) if is_fallback => return None,
+            Some(days) => u64::from(days.get()) * 86_400,
+        };
+        Some(now.saturating_sub(age))
+    }
+
     fn prune_old_metrics_at(&mut self, now: u64) -> Result<(), GitAiError> {
         if !Self::prune_is_due(&self.conn, now)? {
             return Ok(());
         }
 
-        let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
+        let Some(cutoff) = Self::prune_cutoff(&self.conn, now, self.is_fallback) else {
+            return Ok(());
+        };
         let rows = self.old_metric_row_ids(cutoff)?;
         self.commit_prune(now, rows)
     }
@@ -940,7 +1034,10 @@ impl MetricsDatabase {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if !Self::prune_is_due(&tx, now)? {
+        // A reset or other change invalidates a scan using a different cutoff.
+        if !Self::prune_is_due(&tx, now)?
+            || Self::prune_cutoff(&tx, now, self.is_fallback) != Some(rows.cutoff)
+        {
             tx.rollback()?;
             return Ok(());
         }
@@ -1560,6 +1657,28 @@ fn recovery_attrs_from_event_json(event_json: &str) -> (Option<String>, Option<S
     )
 }
 
+fn parse_retention_days(value: &str) -> Result<NonZeroU32, GitAiError> {
+    if value.len() <= 10
+        && !value.starts_with('0')
+        && value.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(days) = value.parse()
+    {
+        return Ok(days);
+    }
+    Err(GitAiError::Generic(
+        "Invalid metrics retention days.".into(),
+    ))
+}
+
+fn saved_retention_days(conn: &Connection) -> Result<Option<NonZeroU32>, GitAiError> {
+    conn.prepare_cached(METADATA_VALUE_SQL)?
+        .query_row([RETENTION_DAYS], |row| {
+            Ok(parse_retention_days(row.get_ref(0)?.as_str()?))
+        })
+        .optional()?
+        .transpose()
+}
+
 fn latest_pruned_event_ts(conn: &Connection) -> Result<Option<u64>, GitAiError> {
     conn.prepare_cached(METADATA_VALUE_SQL)?
         .query_row([LATEST_PRUNED_EVENT_TS], |row| {
@@ -1724,7 +1843,7 @@ mod tests {
         let conn = crate::sqlite::open_with_memory_limits(&db_path).unwrap();
         conn.execute_batch("PRAGMA journal_mode=WAL;").unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
 
         (db, temp_dir)
@@ -1965,7 +2084,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2004,7 +2123,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2047,7 +2166,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2116,7 +2235,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
 
         let version: String = db
@@ -2699,7 +2818,7 @@ mod tests {
         drop(db);
         let conn = crate::sqlite::open_with_memory_limits(temp_dir.path().join("test-metrics.db"))
             .unwrap();
-        let mut db = MetricsDatabase { conn };
+        let mut db = MetricsDatabase::from_connection(conn);
         db.initialize_schema().unwrap();
         assert!(db.event_metadata_backfill_completed().unwrap());
 
@@ -3398,6 +3517,99 @@ mod tests {
             latest_pruned_event_ts(&db.conn).unwrap(),
             ids,
         )
+    }
+
+    #[test]
+    fn retention_reset_protects_history_in_both_connection_orders() {
+        let now = 1_700_000_000_u32;
+        let due = u64::from(now);
+        let last = due - 2 * 86_400;
+        let recent = event_json(now - 10 * 86_400);
+        let expired = now - 366 * 86_400;
+        for live_first in [true, false] {
+            let (mut live, dir) = create_test_db();
+            let path = dir.path().join("test-metrics.db");
+            live.set_retention_days(NonZeroU32::new(7)).unwrap();
+            live.prune_old_metrics_at(last).unwrap();
+            for ts in [now - 10 * 86_400, expired] {
+                live.conn
+                    .execute(
+                        "INSERT INTO metrics (event_json, delivered_ts)
+                         VALUES (?1, NULL), (?1, ?2)",
+                        params![event_json(ts), now],
+                    )
+                    .unwrap();
+            }
+            let stale = live.old_metric_row_ids(due - 7 * 86_400).unwrap();
+            assert_eq!(stale.ids, [1, 2, 3, 4]);
+            MetricsDatabase::open_at_path(&path)
+                .unwrap()
+                .set_retention_days(None)
+                .unwrap();
+            live.commit_prune(due, stale).unwrap();
+            assert_eq!(prune_state(&live), (last, None, vec![1, 2, 3, 4]));
+
+            let mut fresh = MetricsDatabase::open_at_path(&path).unwrap();
+            let (first, second) = if live_first {
+                (&mut live, &mut fresh)
+            } else {
+                (&mut fresh, &mut live)
+            };
+            first.prune_old_metrics_at(due).unwrap();
+            let expected = (due, Some(u64::from(expired)), vec![1, 2]);
+            assert_eq!(prune_state(second), expected);
+            second.prune_old_metrics_at(due + 1).unwrap();
+            drop((live, fresh));
+
+            let db = MetricsDatabase::open_at_path(&path).unwrap();
+            assert_eq!(saved_retention_days(&db.conn).unwrap(), None);
+            assert_eq!(prune_state(&db), expected);
+            for (id, delivered) in [(1, None), (2, Some(now))] {
+                let row: (String, Option<u32>) = db
+                    .conn
+                    .query_row(
+                        "SELECT event_json, delivered_ts FROM metrics WHERE id = ?1",
+                        [id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(row.0, recent);
+                assert_eq!(row.1, delivered);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_retention_keeps_committed_rows_until_a_valid_limit_is_set() {
+        let (mut db, _dir) = create_test_db();
+        db.prune_old_metrics_at(1).unwrap();
+        db.conn
+            .execute_batch("INSERT INTO schema_metadata VALUES ('metrics_retention_days', '+7')")
+            .unwrap();
+        let ids = db
+            .insert_events(&[event_json(99), event_json(100), "undated".into()])
+            .unwrap();
+        db.mark_records_delivered(&ids[1..2], 1).unwrap();
+        assert_eq!(prune_state(&db), (1, None, ids.clone()));
+        assert_eq!(db.count().unwrap(), 2);
+
+        db.set_retention_days(NonZeroU32::new(7)).unwrap();
+        let due = 7 * 86_400 + 100;
+        db.prune_old_metrics_at(due).unwrap();
+        assert_eq!(prune_state(&db), (due, Some(99), vec![ids[1], ids[2]]));
+    }
+
+    #[test]
+    fn fallback_cannot_supply_a_retention_limit() {
+        let dir = TempDir::new().unwrap();
+        let mut db = MetricsDatabase::new_fallback_at_path(&dir.path().join("temp.db")).unwrap();
+        assert!(db.set_retention_days(NonZeroU32::new(7)).is_err());
+        db.prune_old_metrics_at(1).unwrap();
+        db.conn
+            .execute_batch("INSERT INTO schema_metadata VALUES ('metrics_retention_days', '7')")
+            .unwrap();
+        let ids = db.insert_events(&[event_json(days_ago(10))]).unwrap();
+        assert_eq!(prune_state(&db), (1, None, ids));
     }
 
     #[test]
