@@ -16,6 +16,73 @@ fn seed_ai_commit(repo: &TestRepo) {
     ]);
 }
 
+#[test]
+fn usage_warns_only_for_windows_with_pruned_history() {
+    let (_dir, path) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_scope(crate::repos::test_repo::DaemonTestScope::NoDaemon);
+    let run = |args: &[&str]| {
+        repo.git_ai_command_without_pre_sync_for_test(
+            &["usage"],
+            &[("GIT_AI_TEST_METRICS_DB_PATH", path.as_str())],
+        )
+        .args(args)
+        .output()
+        .unwrap()
+    };
+    let report = |period: &str| {
+        let out = run(&["--json", "--period", period]);
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let mut db = git_ai::metrics::db::MetricsDatabase::open_at_path(path.as_ref()).unwrap();
+    let peer = git_ai::sqlite::open_with_memory_limits(&path).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let seed_pruned = |days: u64| {
+        peer.execute(
+            "INSERT OR REPLACE INTO schema_metadata (key, value)
+             VALUES ('metrics_latest_pruned_event_ts', ?1)",
+            [now - days * 86_400],
+        )
+        .unwrap();
+    };
+
+    let fresh = run(&["--json"]);
+    assert_eq!(fresh.status.code(), Some(1));
+    assert!(fresh.stdout.is_empty());
+    seed_pruned(20);
+    let empty = run(&["--json"]);
+    assert_eq!(empty.status.code(), Some(1));
+    let empty: Value = serde_json::from_slice(&empty.stdout).unwrap();
+    let warning = empty["history_warning"].as_str().unwrap();
+    assert!(warning.contains("incomplete"));
+    let text = run(&[]);
+    assert_eq!(text.status.code(), Some(1));
+    assert!(String::from_utf8(text.stderr).unwrap().contains(warning));
+
+    // A gap earlier in the month leaves the last two weeks comparable.
+    let ts = now - 2 * 86_400;
+    let event = serde_json::json!({
+        "t": ts, "e": 9, "v": {"0": ts / 300 * 300, "7": 1_000_000}, "a": {}
+    });
+    db.insert_events(&[event.to_string()]).unwrap();
+    let month = report("30d");
+    assert_eq!(month["history_warning"], warning);
+    assert_eq!(month["tokens"]["wow_spend"]["last_week_usd"], 0.0);
+
+    seed_pruned(10);
+    let month = report("30d");
+    assert_eq!(month["history_warning"], warning);
+    assert_eq!(month["tokens"]["estimated_cost_usd"], 1.0);
+    assert_eq!(month["tokens"].get("wow_spend"), Some(&Value::Null));
+    assert!(report("7d").get("history_warning").is_none());
+    let text = run(&[]);
+    assert!(text.status.success());
+    assert!(String::from_utf8(text.stdout).unwrap().contains(warning));
+}
+
 /// Run `git-ai usage` with the metrics DB pointed at the daemon's isolated path,
 /// retrying until the just-committed activity is persisted or the deadline passes.
 fn usage_json(repo: &TestRepo, metrics_db_path: &str, extra_args: &[&str]) -> Value {

@@ -1052,6 +1052,21 @@ impl MetricsDatabase {
         Ok(count as usize)
     }
 
+    /// Read the window and its latest pruned event from the same snapshot.
+    /// The date covers all repositories and event types, even for a filtered report.
+    pub(crate) fn usage_history(
+        &self,
+        since_ts: u32,
+        repo_filter: Option<&str>,
+        event_ids: &[u16],
+    ) -> Result<(Vec<MetricHistoryRecord>, Option<u64>), GitAiError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let pruned = latest_pruned_event_ts(&tx)?.filter(|&ts| ts >= u64::from(since_ts));
+        let records = self.get_metric_history(since_ts, repo_filter, event_ids)?;
+        tx.commit()?;
+        Ok((records, pruned))
+    }
+
     /// Query persisted metric rows since `since_ts` (Unix seconds).
     ///
     /// When `repo_filter` is `Some(url)`, only events matching that repo_url are returned.
@@ -3167,6 +3182,26 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM metrics", [], |row| row.get(0))
             .unwrap();
         assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn usage_history_includes_the_window_start_even_with_a_repo_filter() {
+        let (mut db, _dir) = create_test_db();
+        db.insert_events(&[event_json_with_repo(days_ago(1), 9, "other")])
+            .unwrap();
+        let read = |since| db.usage_history(since, Some("example"), &[9]).unwrap();
+        assert_eq!(read(42).1, None);
+        db.conn
+            .execute(
+                "INSERT INTO schema_metadata (key, value) VALUES (?1, '42')",
+                [LATEST_PRUNED_EVENT_TS],
+            )
+            .unwrap();
+        // The date applies to the whole database, regardless of matching records.
+        let (records, pruned) = read(42);
+        assert!(records.is_empty());
+        assert_eq!(pruned, Some(42));
+        assert_eq!(read(43).1, None);
     }
 
     #[test]
