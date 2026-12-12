@@ -9,6 +9,7 @@ use crate::metrics::attrs::attr_pos;
 use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::{MetricEvent, MetricEventId};
+use rusqlite::types::{Type, ValueRef};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
@@ -25,7 +26,12 @@ const MAX_METRIC_UPLOAD_ATTEMPTS: u32 = 6;
 const METRIC_PROCESSING_LOCK_TIMEOUT_SECS: u64 = 10 * 60;
 pub(crate) const METADATA_BACKFILL_BATCH_SIZE: usize = 1000;
 const EVENT_METADATA_BACKFILL_COMPLETED_KEY: &str = "event_metadata_backfill_completed";
+const LAST_PRUNE_TS: &str = "metrics_last_prune_ts";
+const LATEST_PRUNED_EVENT_TS: &str = "metrics_latest_pruned_event_ts";
 const NS_PER_SECOND: u128 = 1_000_000_000;
+
+// Share the prepared statement across keys. Each read uses the current SQLite snapshot.
+const METADATA_VALUE_SQL: &str = "SELECT value FROM schema_metadata WHERE key = ?1";
 
 const RETRYABLE_METRIC_IDS_SQL: &str = "SELECT id FROM metrics \
      WHERE delivered_ts IS NULL \
@@ -162,6 +168,13 @@ struct MetricEventMetadata {
     external_tool_use_id: Option<String>,
 }
 
+struct PruneCandidates {
+    ids: Vec<i64>,
+    undated_len: usize,
+    cutoff: u64,
+    newest: Option<u64>,
+}
+
 /// Database wrapper for metrics storage
 pub struct MetricsDatabase {
     conn: Connection,
@@ -287,18 +300,17 @@ impl MetricsDatabase {
     /// Initialize schema and handle migrations
     fn initialize_schema(&mut self) -> Result<(), GitAiError> {
         // FAST PATH: Check if database is already at current version
-        let version_check: Result<usize, _> = self.conn.query_row(
-            "SELECT value FROM schema_metadata WHERE key = 'version'",
-            [],
-            |row| {
+        let read_version = |conn: &Connection| {
+            let mut stmt = conn.prepare_cached(METADATA_VALUE_SQL)?;
+            stmt.query_row(["version"], |row| {
                 let version_str: String = row.get(0)?;
                 version_str
                     .parse::<usize>()
                     .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-            },
-        );
+            })
+        };
 
-        if let Ok(current_version) = version_check {
+        if let Ok(current_version) = read_version(&self.conn) {
             if current_version == SCHEMA_VERSION {
                 return Ok(());
             }
@@ -322,19 +334,7 @@ impl MetricsDatabase {
         )?;
 
         // Get current schema version (0 if brand new database)
-        let current_version: usize = self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_metadata WHERE key = 'version'",
-                [],
-                |row| {
-                    let version_str: String = row.get(0)?;
-                    version_str
-                        .parse::<usize>()
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
-                },
-            )
-            .unwrap_or(0);
+        let current_version = read_version(&self.conn).unwrap_or(0);
 
         // Apply all missing migrations sequentially
         for target_version in current_version..SCHEMA_VERSION {
@@ -573,7 +573,8 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        self.prune_old_metrics_if_due()?;
+        // A cleanup failure must not invite a retry of these committed inserts.
+        let _ = self.prune_old_metrics_if_due();
         Ok(ids)
     }
 
@@ -666,7 +667,8 @@ impl MetricsDatabase {
         }
 
         tx.commit()?;
-        self.prune_old_metrics_if_due()?;
+        // Delivery is already committed even if the cleanup transaction fails.
+        let _ = self.prune_old_metrics_if_due();
         Ok(())
     }
 
@@ -907,67 +909,137 @@ impl MetricsDatabase {
     /// rows cannot be aged by event timestamp, so delivered malformed rows fall back to
     /// `delivered_ts`.
     fn prune_old_metrics_if_due(&mut self) -> Result<(), GitAiError> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        self.prune_old_metrics_at(current_unix_ts())
+    }
 
-        let last_prune: Option<i64> = self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_metadata WHERE key = 'metrics_last_prune_ts'",
-                [],
-                |row| row.get(0),
-            )
+    fn prune_is_due(conn: &Connection, now: u64) -> Result<bool, GitAiError> {
+        let last_prune: Option<i64> = conn
+            .prepare_cached(METADATA_VALUE_SQL)?
+            .query_row([LAST_PRUNE_TS], |row| row.get(0))
             .optional()?
             .and_then(|v: String| v.parse().ok());
 
-        if let Some(last) = last_prune
-            && now.saturating_sub(last as u64) < Self::METRICS_PRUNE_INTERVAL_SECS
-        {
+        Ok(last_prune.is_none_or(|last| {
+            now.saturating_sub(last as u64) >= Self::METRICS_PRUNE_INTERVAL_SECS
+        }))
+    }
+
+    fn prune_old_metrics_at(&mut self, now: u64) -> Result<(), GitAiError> {
+        if !Self::prune_is_due(&self.conn, now)? {
             return Ok(());
         }
 
         let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
-        let rows_to_prune = self.old_metric_row_ids(cutoff)?;
-        let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO schema_metadata (key, value) VALUES ('metrics_last_prune_ts', ?1)",
-            params![now.to_string()],
+        let rows = self.old_metric_row_ids(cutoff)?;
+        self.commit_prune(now, rows)
+    }
+
+    fn commit_prune(&mut self, now: u64, rows: PruneCandidates) -> Result<(), GitAiError> {
+        // Read the gate in a fresh writer snapshot. A peer may have finished while
+        // we scanned or while SQLite was acquiring the write lock.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !Self::prune_is_due(&tx, now)? {
+            tx.rollback()?;
+            return Ok(());
+        }
+        let require_one = |changed| match changed {
+            1 => Ok(()),
+            _ => Err(GitAiError::Generic("Incomplete metrics cleanup.".into())),
+        };
+        let mut stamp = tx.prepare_cached(
+            "INSERT INTO schema_metadata (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )?;
-        {
+        require_one(stamp.execute(params![LAST_PRUNE_TS, now])?)?;
+        let (undated, dated) = rows.ids.split_at(rows.undated_len);
+        if !dated.is_empty() {
             let mut stmt = tx.prepare_cached("DELETE FROM metrics WHERE id = ?1")?;
-            for id in rows_to_prune {
-                stmt.execute(params![id])?;
+            for id in dated {
+                require_one(stmt.execute(params![id])?)?;
             }
         }
+        if !undated.is_empty() {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM metrics WHERE id = ?1 AND typeof(delivered_ts) = 'integer'
+                 AND delivered_ts >= 0 AND delivered_ts < ?2",
+            )?;
+            stmt.raw_bind_parameter(2, rows.cutoff)?;
+            for id in undated {
+                stmt.raw_bind_parameter(1, id)?;
+                let changed = stmt.raw_execute()?;
+                if changed == 0 {
+                    // Distinguish a requeue or redelivery from an ignored eligible DELETE.
+                    let delivery: Option<i64> = tx
+                        .prepare_cached("SELECT delivered_ts FROM metrics WHERE id = ?1")?
+                        .query_row([id], |r| r.get(0))?;
+                    if delivery.is_none_or(|ts| ts < 0 || ts as u64 >= rows.cutoff) {
+                        continue;
+                    }
+                }
+                require_one(changed)?;
+            }
+        }
+        // Every dated row was deleted. Compare under the writer lock so an
+        // older removal cannot overwrite a newer date from another connection.
+        if let Some(ts) = rows.newest
+            && latest_pruned_event_ts(&tx)?.is_none_or(|previous| ts > previous)
+        {
+            require_one(stamp.execute(params![LATEST_PRUNED_EVENT_TS, ts])?)?;
+        }
+        drop(stamp);
         tx.commit()?;
 
         Ok(())
     }
 
-    fn old_metric_row_ids(&self, cutoff: u64) -> Result<Vec<i64>, GitAiError> {
-        let mut stmt = self.conn.prepare(
+    fn old_metric_row_ids(&self, cutoff: u64) -> Result<PruneCandidates, GitAiError> {
+        let mut stmt = self.conn.prepare_cached(
             "SELECT id, event_json, event_ts, delivered_ts FROM metrics ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<i64>>(2)?,
-                row.get::<_, Option<i64>>(3)?,
-            ))
-        })?;
-
+        let mut rows = stmt.query([])?;
         let mut ids = Vec::new();
-        for row in rows {
-            let (id, event_json, event_ts, delivered_ts) = row?;
-            if metric_row_is_older_than_cutoff(&event_json, event_ts, delivered_ts, cutoff) {
+        let mut undated_len = 0;
+        let mut newest = None;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            // Borrow the payload, preserving TEXT and UTF-8 checks even with a cached date.
+            let event_json = match row.get_ref(1)? {
+                ValueRef::Text(bytes) => std::str::from_utf8(bytes).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(err))
+                }),
+                other => Err(rusqlite::Error::InvalidColumnType(
+                    1,
+                    "event_json".into(),
+                    other.data_type(),
+                )),
+            }?;
+            let event_ts: Option<i64> = row.get(2)?;
+            let delivered_ts: Option<i64> = row.get(3)?;
+            let date = event_ts
+                .and_then(|ts| u64::try_from(ts).ok())
+                .or_else(|| extract_metric_event_ts(event_json).map(u64::from));
+            let age_ts = date.or_else(|| delivered_ts.and_then(|ts| u64::try_from(ts).ok()));
+            if age_ts.is_some_and(|ts| ts < cutoff) {
                 ids.push(id);
+                if date.is_none() {
+                    // Partition delivery-only IDs into the prefix without a second vector.
+                    let last = ids.len() - 1;
+                    ids.swap(undated_len, last);
+                    undated_len += 1;
+                } else {
+                    newest = newest.max(date);
+                }
             }
         }
 
-        Ok(ids)
+        Ok(PruneCandidates {
+            ids,
+            undated_len,
+            cutoff,
+            newest,
+        })
     }
 
     /// Get count of pending metrics.
@@ -1473,28 +1545,69 @@ fn recovery_attrs_from_event_json(event_json: &str) -> (Option<String>, Option<S
     )
 }
 
-fn metric_row_is_older_than_cutoff(
-    event_json: &str,
-    event_ts: Option<i64>,
-    delivered_ts: Option<i64>,
-    cutoff: u64,
-) -> bool {
-    if let Some(ts) = event_ts
-        && ts >= 0
-    {
-        return (ts as u64) < cutoff;
-    }
-
-    if let Some(ts) = extract_metric_event_ts(event_json) {
-        return u64::from(ts) < cutoff;
-    }
-
-    delivered_ts.is_some_and(|ts| ts >= 0 && (ts as u64) < cutoff)
+fn latest_pruned_event_ts(conn: &Connection) -> Result<Option<u64>, GitAiError> {
+    conn.prepare_cached(METADATA_VALUE_SQL)?
+        .query_row([LATEST_PRUNED_EVENT_TS], |row| {
+            Ok(row.get_ref(0)?.as_str()?.parse::<u64>())
+        })
+        .optional()?
+        .transpose()
+        .map_err(|_| GitAiError::Generic("Invalid metrics history date.".into()))
 }
 
 fn extract_metric_event_ts(event_json: &str) -> Option<u32> {
-    let value: Value = serde_json::from_str(event_json).ok()?;
-    extract_metric_event_ts_from_value(&value)
+    use serde::de::{MapAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
+    use std::borrow::Cow;
+    use std::fmt;
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct Key<'a>(#[serde(borrow)] Cow<'a, str>);
+
+    struct EventTime;
+
+    impl<'de> Visitor<'de> for EventTime {
+        type Value = Option<u32>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a metrics event")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut ts = None;
+            while let Some(Key(key)) = map.next_key()? {
+                // Let Value handle its reserved object representations.
+                if key.starts_with('$') {
+                    return Err(serde::de::Error::custom("reserved key"));
+                }
+                // Validate every field, including nested numbers and escapes, without
+                // retaining the outer map. The last t wins even if it is invalid.
+                let field: Value = map.next_value()?;
+                if key == "t" {
+                    ts = field.as_u64().and_then(|n| u32::try_from(n).ok());
+                }
+            }
+            Ok(ts)
+        }
+    }
+
+    if !event_json.trim_ascii_start().starts_with('{') {
+        return None;
+    }
+    let mut de = serde_json::Deserializer::from_str(event_json);
+    match de.deserialize_map(EventTime) {
+        Ok(ts) => {
+            de.end().ok()?;
+            ts
+        }
+        Err(err) if err.is_data() => {
+            drop(de); // Release scratch space before the full parse.
+            let value: Value = serde_json::from_str(event_json).ok()?;
+            extract_metric_event_ts_from_value(&value)
+        }
+        Err(_) => None,
+    }
 }
 
 fn extract_metric_event_ts_from_value(value: &Value) -> Option<u32> {
@@ -3225,6 +3338,360 @@ mod tests {
             .query_row("SELECT event_json FROM metrics", [], |row| row.get(0))
             .unwrap();
         assert!(remaining.contains(&format!("\"t\":{recent_event_ts}")));
+    }
+
+    fn prune_state(db: &MetricsDatabase) -> (u64, Option<u64>, Vec<i64>) {
+        let last: String = db
+            .conn
+            .query_row(
+                "SELECT value FROM schema_metadata WHERE key = 'metrics_last_prune_ts'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut stmt = db
+            .conn
+            .prepare("SELECT id FROM metrics ORDER BY id")
+            .unwrap();
+        let ids = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        (
+            last.parse().unwrap(),
+            latest_pruned_event_ts(&db.conn).unwrap(),
+            ids,
+        )
+    }
+
+    #[test]
+    fn prune_history_respects_daily_gate_and_strict_cutoff() {
+        let (mut db, _dir) = create_test_db();
+        let due = MetricsDatabase::METRICS_RETENTION_SECS + 100;
+        let last = due - MetricsDatabase::METRICS_PRUNE_INTERVAL_SECS;
+        db.prune_old_metrics_at(last).unwrap();
+        db.conn
+            .execute_batch(
+                r#"INSERT INTO metrics (event_json, event_ts, delivered_ts) VALUES
+                   ('{"t":200}', 97, NULL), ('{"t":98}', -1, 200), ('undated', NULL, 99),
+                   ('{"t":1}', 100, 1), ('undated', NULL, 100), ('undated', NULL, NULL)"#,
+            )
+            .unwrap();
+        db.prune_old_metrics_at(due - 1).unwrap();
+        assert_eq!(prune_state(&db), (last, None, vec![1, 2, 3, 4, 5, 6]));
+        db.prune_old_metrics_at(due).unwrap();
+        assert_eq!(prune_state(&db), (due, Some(98), vec![4, 5, 6]));
+    }
+
+    #[test]
+    fn prune_reuses_the_metadata_lookup_from_open() {
+        let (db, dir) = create_test_db();
+        drop(db);
+        let mut db = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        let steps = |db: &MetricsDatabase| {
+            db.conn
+                .prepare_cached(METADATA_VALUE_SQL)
+                .unwrap()
+                .get_status(StatementStatus::VmStep)
+        };
+        let after_open = steps(&db);
+        assert!(after_open > 0);
+
+        let events = [event_json(42), event_json(days_ago(1))];
+        let ids = db.insert_events(&events).unwrap();
+        assert!(steps(&db) > after_open);
+        let (_, latest, kept) = prune_state(&db);
+        assert_eq!(latest, Some(42));
+        assert_eq!(kept, [ids[1]]);
+    }
+
+    #[test]
+    fn prune_timestamp_matches_full_json_parsing() {
+        for json in [
+            r#"{"e":1,"a":{"tool":"test"},"v":[1,2]}"#,
+            r#"{"a":{"t":1},"v":"t"}"#,
+            r#"{"\u0074":4294967295}"#,
+            r#"{"\\u0074":1}"#,
+            r#"{"\u0074":1,"t":0}"#,
+            r#"{"t":1,"\u0074":null}"#,
+            r#"{"t":4294967296}"#,
+            r#"{"t":1.0}"#,
+            r#"{"t":1,"other":1e999}"#,
+            r#"{"t":1,"other":"\uD800"}"#,
+            r#"{"v":["#,
+            r#"{"t":1} trailing"#,
+            r#"  {"v":[true,{"t":200}],"e":1,"\u0074":99}  "#,
+            r#"{"t":[1],"t":7}"#,
+            r#"{"t":7,"t":{"t":8}}"#,
+            r#"{"t":-0}"#,
+            r#"{"t":1e0}"#,
+            r#"{"a":{"\uDC00":0},"t":1}"#,
+            r#"{"t":1,"a":[{"too_big":1e9999}]}"#,
+            r#"{"t":1,"a":"\uD83D\uDE00"}"#,
+            r#"{"\u0024key":0,"t":12}"#,
+            r#"{"t":1}{"t":2}"#,
+            r#"[{"t":1}]"#,
+            r#"{"$serde_json::private::RawValue":"{\"t\":12}"}"#,
+        ] {
+            let expected = serde_json::from_str::<Value>(json)
+                .ok()
+                .as_ref()
+                .and_then(extract_metric_event_ts_from_value);
+            assert_eq!(extract_metric_event_ts(json), expected, "{json}");
+        }
+    }
+
+    #[test]
+    fn prune_timestamp_observes_json_depth_limit() {
+        for depth in [125, 126, 127, 128] {
+            let nested = format!("{}0{}", "[".repeat(depth), "]".repeat(depth));
+            for json in [
+                format!(r#"{{"t":5,"v":{nested}}}"#),
+                format!(r#"{{"v":{nested},"\u0074":5}}"#),
+            ] {
+                let expected = serde_json::from_str::<Value>(&json)
+                    .ok()
+                    .as_ref()
+                    .and_then(extract_metric_event_ts_from_value);
+                assert_eq!(extract_metric_event_ts(&json), expected, "depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn prune_distinguishes_missing_and_escaped_event_dates() {
+        let (mut db, _dir) = create_test_db();
+        let due = MetricsDatabase::METRICS_RETENTION_SECS + 100;
+        db.conn
+            .execute_batch(
+                r#"INSERT INTO metrics (event_json, delivered_ts) VALUES
+                   ('{"v":[1,2]}', 99), ('{"v":[1,2]}', 100), ('{"v":[1,2]}', NULL),
+                   ('{"\u0074":100}', 1), ('{"\u0074":97}', NULL),
+                   ('{"t":101,"v":["\uD800"]}', 99), ('{"a":{"\uDC00":0},"t":102}', 99)"#,
+            )
+            .unwrap();
+        db.prune_old_metrics_at(due).unwrap();
+        assert_eq!(prune_state(&db), (due, Some(97), vec![2, 3, 4]));
+    }
+
+    #[test]
+    fn prune_reuses_the_scan_after_invalid_utf8() {
+        let (mut db, _dir) = create_test_db();
+        let due = MetricsDatabase::METRICS_RETENTION_SECS + 100;
+        db.prune_old_metrics_at(1).unwrap();
+        db.conn
+            .execute_batch(
+                r#"INSERT INTO metrics (event_json, event_ts, delivered_ts) VALUES
+                   ('{"t":42}', NULL, NULL),
+                   ('{"t":2,"\u0074":100}', NULL, 3),
+                   ('{"nested":{"t":100}}', NULL, 99),
+                   ('{"t":18446744073709551616}', NULL, 99),
+                   ('{"t":2', NULL, NULL),
+                   (CAST(X'FF' AS TEXT), 31, NULL)"#,
+            )
+            .unwrap();
+        assert!(db.old_metric_row_ids(100).is_err());
+        assert_eq!(prune_state(&db), (1, None, vec![1, 2, 3, 4, 5, 6]));
+
+        db.conn
+            .execute(
+                "UPDATE metrics SET event_json = ?1 WHERE id = 6",
+                [event_json(200)],
+            )
+            .unwrap();
+        db.prune_old_metrics_at(due).unwrap();
+        assert_eq!(prune_state(&db), (due, Some(42), vec![2, 5]));
+    }
+
+    #[test]
+    fn prune_history_keeps_the_latest_deleted_event_date() {
+        let (mut db, dir) = create_test_db();
+        for (event, expected) in [
+            ("undated".into(), None),
+            (event_json(0), Some(0)),
+            (event_json(42), Some(42)),
+            (event_json(11), Some(42)),
+            ("undated".into(), Some(42)),
+        ] {
+            db.conn
+                .execute_batch("DELETE FROM schema_metadata WHERE key = 'metrics_last_prune_ts'")
+                .unwrap();
+            db.insert_events_with_delivered_ts(&[event], Some(1))
+                .unwrap();
+            let (_, date, ids) = prune_state(&db);
+            assert!(ids.is_empty());
+            assert_eq!(date, expected);
+        }
+        drop(db);
+        let db = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        assert_eq!(latest_pruned_event_ts(&db.conn).unwrap(), Some(42));
+    }
+
+    #[test]
+    fn prune_history_rolls_back_incomplete_cleanup() {
+        for failure in [
+            "BEFORE UPDATE ON schema_metadata WHEN NEW.key = 'metrics_last_prune_ts'
+             BEGIN SELECT RAISE(IGNORE); END",
+            "BEFORE DELETE ON metrics WHEN OLD.id = 2 AND NOT EXISTS
+             (SELECT 1 FROM metrics WHERE id = 1) BEGIN SELECT RAISE(IGNORE); END",
+            "BEFORE UPDATE ON schema_metadata WHEN NEW.key = 'metrics_latest_pruned_event_ts'
+             AND NOT EXISTS (SELECT 1 FROM metrics) BEGIN SELECT RAISE(IGNORE); END",
+            "AFTER UPDATE ON schema_metadata WHEN NEW.key = 'metrics_latest_pruned_event_ts'
+             BEGIN SELECT RAISE(FAIL, 'history write failed'); END",
+        ] {
+            let (mut db, dir) = create_test_db();
+            db.conn
+                .execute_batch(&format!(
+                    r#"INSERT INTO schema_metadata VALUES ('metrics_last_prune_ts', '1'),
+                       ('metrics_latest_pruned_event_ts', '2');
+                       INSERT INTO metrics (event_json) VALUES ('{{"t":31}}'), ('{{"t":42}}');
+                       CREATE TRIGGER reject_prune {failure};"#
+                ))
+                .unwrap();
+            assert!(db.prune_old_metrics_if_due().is_err());
+            drop(db);
+            let path = dir.path().join("test-metrics.db");
+            let mut db = MetricsDatabase::open_at_path(&path).unwrap();
+            assert_eq!(prune_state(&db), (1, Some(2), vec![1, 2]));
+            db.conn.execute_batch("DROP TRIGGER reject_prune").unwrap();
+            db.prune_old_metrics_if_due().unwrap();
+            assert!(metric_metadata_rows(&db).is_empty());
+            assert_eq!(latest_pruned_event_ts(&db.conn).unwrap(), Some(42));
+        }
+    }
+
+    #[test]
+    fn prune_history_failure_preserves_committed_insert_and_delivery() {
+        let (mut db, dir) = create_test_db();
+        let path = dir.path().join("test-metrics.db");
+        let recent = days_ago(1);
+        let events = [event_json(42), event_json(recent)];
+        db.conn
+            .execute_batch(
+                "INSERT INTO schema_metadata VALUES ('metrics_last_prune_ts', '1');
+                 CREATE TRIGGER fail_date BEFORE INSERT ON schema_metadata
+                 WHEN NEW.key = 'metrics_latest_pruned_event_ts'
+                 BEGIN SELECT RAISE(ABORT, 'history write failed'); END;",
+            )
+            .unwrap();
+        let reopen = |db: MetricsDatabase| {
+            drop(db);
+            MetricsDatabase::open_at_path(&path).unwrap()
+        };
+        let check_row = |db: &MetricsDatabase, id: i64, ts: u32, delivered: Option<u64>| {
+            let row: (String, u32, Option<u64>) = db
+                .conn
+                .query_row(
+                    "SELECT event_json, event_ts, delivered_ts FROM metrics WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .unwrap();
+            assert_eq!(row, (event_json(ts), ts, delivered));
+        };
+        // SQLite counts the completed marker update and DELETE even after rollback.
+        let cleanup_changes = 2;
+        let changes = |db: &MetricsDatabase| -> i64 {
+            db.conn
+                .query_row("SELECT total_changes()", [], |r| r.get(0))
+                .unwrap()
+        };
+
+        let before = changes(&db);
+        let ids = db.insert_events(&events).unwrap();
+        assert_eq!(ids, [1, 2]);
+        assert_eq!(changes(&db) - before, 2 + cleanup_changes);
+        db = reopen(db);
+        assert_eq!(prune_state(&db), (1, None, vec![1, 2]));
+        check_row(&db, 1, 42, None);
+        check_row(&db, 2, recent, None);
+
+        let before = changes(&db);
+        let delivered = unix_now();
+        db.mark_records_delivered(&ids[1..], delivered).unwrap();
+        assert_eq!(changes(&db) - before, 1 + cleanup_changes);
+        db = reopen(db);
+        assert_eq!(prune_state(&db), (1, None, vec![1, 2]));
+        check_row(&db, 1, 42, None);
+        check_row(&db, 2, recent, Some(delivered));
+
+        db.conn.execute_batch("DROP TRIGGER fail_date").unwrap();
+        db.mark_records_delivered(&ids[..1], delivered).unwrap();
+        db = reopen(db);
+        let (last, latest, kept) = prune_state(&db);
+        assert!(last > 1);
+        assert_eq!(latest, Some(42));
+        assert_eq!(kept, [2]);
+        check_row(&db, 2, recent, Some(delivered));
+    }
+
+    #[test]
+    fn prune_rechecks_delivery_after_requeue() {
+        let (mut db, dir) = create_test_db();
+        let mut peer = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        db.prune_old_metrics_if_due().unwrap(); // Keep setup and redelivery from pruning.
+        let due = prune_state(&db).0 + MetricsDatabase::METRICS_PRUNE_INTERVAL_SECS;
+        let cutoff = due - MetricsDatabase::METRICS_RETENTION_SECS;
+        let events = [
+            "undated".into(),
+            event_json(3),
+            "{}".into(),
+            r#"{"t":5}"#.into(),
+            "{}".into(),
+            event_json(days_ago(1)),
+        ];
+        let ids = db
+            .insert_events_with_delivered_ts(&events, Some(1))
+            .unwrap();
+        let selected = db.old_metric_row_ids(cutoff).unwrap();
+        assert_eq!(selected.ids.len(), 5);
+        assert_eq!(peer.reingest_metrics(None, None).unwrap(), 6);
+        peer.mark_records_delivered(&ids[2..3], cutoff).unwrap();
+        peer.mark_records_delivered(&ids[4..5], cutoff - 1).unwrap();
+        db.commit_prune(due, selected).unwrap();
+
+        assert_eq!(
+            prune_state(&peer),
+            (due, Some(5), vec![ids[0], ids[2], ids[5]])
+        );
+        assert_eq!(pending_event_jsons(&peer), [events[5].as_str(), "undated"]);
+    }
+
+    #[test]
+    fn prune_accepts_a_competing_cleanup() {
+        let (mut db, dir) = create_test_db();
+        let mut peer = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        let due = MetricsDatabase::METRICS_RETENTION_SECS + 100;
+        db.conn
+            .execute_batch(r#"INSERT INTO metrics (event_json) VALUES ('{"t":98}'), ('{"t":99}')"#)
+            .unwrap();
+        let selected = db.old_metric_row_ids(100).unwrap();
+        assert_eq!(selected.ids, [1, 2]);
+        peer.prune_old_metrics_at(due - 1).unwrap(); // ID 2 is exactly at the peer's cutoff.
+        db.commit_prune(due, selected).unwrap();
+        assert_eq!(prune_state(&db), (due - 1, Some(98), vec![2]));
+    }
+
+    #[test]
+    fn prune_rolls_back_an_ignored_delivery_delete() {
+        let (mut db, _dir) = create_test_db();
+        db.prune_old_metrics_at(1).unwrap();
+        db.conn
+            .execute_batch(
+                r#"INSERT INTO metrics (event_json, delivered_ts)
+                   VALUES ('{"t":3}', NULL), ('{}', 1);
+                   CREATE TRIGGER reject_delete BEFORE DELETE ON metrics
+                   WHEN OLD.id = 2 AND NOT EXISTS (SELECT 1 FROM metrics WHERE id = 1)
+                   BEGIN SELECT RAISE(IGNORE); END"#,
+            )
+            .unwrap();
+        assert!(db.prune_old_metrics_if_due().is_err());
+        assert_eq!(prune_state(&db), (1, None, vec![1, 2]));
+        db.conn.execute_batch("DROP TRIGGER reject_delete").unwrap();
+        db.prune_old_metrics_if_due().unwrap();
+        assert_eq!(latest_pruned_event_ts(&db.conn).unwrap(), Some(3));
+        assert!(metric_metadata_rows(&db).is_empty());
     }
 
     #[test]
