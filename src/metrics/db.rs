@@ -225,18 +225,140 @@ impl MetricsDatabase {
 
         // Open with WAL mode and performance optimizations
         let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
         let mut db = Self::from_connection(conn);
-        db.initialize_schema()?;
+        // Only these optional reads are nonblocking. On an established WAL
+        // file, reuse the metadata statement and skip first-writer setup.
+        db.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let has_metadata = db.conn.prepare_cached(METADATA_VALUE_SQL).is_ok();
+        let fresh = !has_metadata && matches!(Self::empty_schema(&db.conn), Ok(true));
+        let ready = has_metadata && matches!(Self::in_wal(&db.conn), Ok(true));
+        db.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
 
+        let created = if ready {
+            false
+        } else {
+            let started = std::time::Instant::now();
+            let wal = db.conn.execute_batch("PRAGMA journal_mode=WAL;");
+            let created = db.bootstrap_primary(wal, fresh, started)?;
+            db.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
+            created
+        };
+        db.conn
+            .execute_batch("PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;")?;
+        if !created {
+            db.initialize_schema()?;
+        }
         Ok(db)
+    }
+
+    fn empty_schema(conn: &Connection) -> rusqlite::Result<bool> {
+        conn.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM main.sqlite_schema)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
+    fn in_wal(conn: &Connection) -> rusqlite::Result<bool> {
+        conn.query_row("PRAGMA journal_mode", [], |row| {
+            Ok(row.get_ref(0)?.as_str()? == "wal")
+        })
+    }
+
+    fn bootstrap_primary(
+        &self,
+        wal: rusqlite::Result<()>,
+        was_empty: bool,
+        started: std::time::Instant,
+    ) -> Result<bool, GitAiError> {
+        let conn = &self.conn;
+        let busy = |err: &rusqlite::Error| {
+            err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                && conn.is_autocommit()
+        };
+        // Competing journal upgrades can report BUSY without invoking the busy handler.
+        let deferred = match wal {
+            Ok(()) => None,
+            Err(err) if busy(&err) => Some(err),
+            Err(err) => return Err(err.into()),
+        };
+
+        // After a successful WAL request, keep SQLite's normal timeout for
+        // schema creation even if the process paused before BEGIN. Only BUSY
+        // recovery shares the remaining allowance from the original request.
+        let budget =
+            || conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT.saturating_sub(started.elapsed()));
+        let schema_budget = || match deferred {
+            Some(_) => budget(),
+            None => Ok(()),
+        };
+
+        // A peer may have finished since the probe. Never request a writer on
+        // that basis alone or upgrade a read transaction into a writer.
+        schema_budget()?;
+        let empty = Self::empty_schema(conn)?;
+        let mut created = false;
+        if empty {
+            // Reserve the commit lock up front in rollback mode. In WAL this
+            // is equivalent to IMMEDIATE and still allows readers.
+            schema_budget()?;
+            let lock = rusqlite::TransactionBehavior::Exclusive;
+            match rusqlite::Transaction::new_unchecked(conn, lock) {
+                Ok(tx) => {
+                    if Self::empty_schema(&tx)? {
+                        self.migrate_schema(Some(&tx))?;
+                        schema_budget()?;
+                        tx.commit()?;
+                        created = true;
+                    } else {
+                        tx.rollback()?;
+                    }
+                }
+                Err(err) if busy(&err) => {
+                    budget()?;
+                    if Self::empty_schema(conn)? {
+                        return Err(err.into());
+                    }
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if let Some(err) = deferred {
+            budget()?;
+            if !Self::in_wal(conn)? {
+                if !was_empty && !empty {
+                    return Err(err.into());
+                }
+                // The schema creator may still be switching to WAL. Allow one
+                // switch, then only a read to verify a competing winner.
+                budget()?;
+                let attempt: rusqlite::Result<String> =
+                    conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0));
+                match attempt {
+                    Ok(mode) if mode == "wal" => {}
+                    Ok(_) => return Err(err.into()),
+                    Err(err) if busy(&err) => {
+                        budget()?;
+                        Self::confirm_peer_wal(conn, err)?;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+        Ok(created)
+    }
+
+    fn confirm_peer_wal(conn: &Connection, busy: rusqlite::Error) -> rusqlite::Result<()> {
+        // Refresh the pager in a new read transaction before trusting its mode.
+        let tx = conn.unchecked_transaction()?;
+        Self::empty_schema(&tx)?;
+        let wal = Self::in_wal(&tx)?;
+        tx.rollback()?;
+        if !wal {
+            return Err(busy);
+        }
+        Ok(())
     }
 
     fn new_fallback() -> Result<Self, GitAiError> {
@@ -381,6 +503,13 @@ impl MetricsDatabase {
 
     /// Initialize schema and handle migrations
     fn initialize_schema(&mut self) -> Result<(), GitAiError> {
+        self.migrate_schema(None)
+    }
+
+    fn migrate_schema(
+        &self,
+        creation: Option<&rusqlite::Transaction<'_>>,
+    ) -> Result<(), GitAiError> {
         // FAST PATH: Check if database is already at current version
         let read_version = |conn: &Connection| {
             let mut stmt = conn.prepare_cached(METADATA_VALUE_SQL)?;
@@ -392,7 +521,9 @@ impl MetricsDatabase {
             })
         };
 
-        if let Ok(current_version) = read_version(&self.conn) {
+        if creation.is_none()
+            && let Ok(current_version) = read_version(&self.conn)
+        {
             if current_version == SCHEMA_VERSION {
                 return Ok(());
             }
@@ -416,11 +547,15 @@ impl MetricsDatabase {
         )?;
 
         // Get current schema version (0 if brand new database)
-        let current_version = read_version(&self.conn).unwrap_or(0);
+        let current_version = if creation.is_some() {
+            0
+        } else {
+            read_version(&self.conn).unwrap_or(0)
+        };
 
         // Apply all missing migrations sequentially
         for target_version in current_version..SCHEMA_VERSION {
-            self.apply_migration(target_version)?;
+            self.apply_migration(target_version, creation)?;
 
             // Use an upsert so concurrent initializers do not race on version row creation.
             self.conn.execute(
@@ -439,7 +574,11 @@ impl MetricsDatabase {
     }
 
     /// Apply a single migration
-    fn apply_migration(&mut self, from_version: usize) -> Result<(), GitAiError> {
+    fn apply_migration(
+        &self,
+        from_version: usize,
+        creation: Option<&rusqlite::Transaction<'_>>,
+    ) -> Result<(), GitAiError> {
         if from_version >= MIGRATIONS.len() {
             return Err(GitAiError::Generic(format!(
                 "No migration defined for version {} -> {}",
@@ -456,14 +595,18 @@ impl MetricsDatabase {
         }
 
         let migration_sql = MIGRATIONS[from_version];
-        let tx = self.conn.transaction()?;
+        if let Some(tx) = creation {
+            tx.execute_batch(migration_sql)?;
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
         tx.execute_batch(migration_sql)?;
         tx.commit()?;
 
         Ok(())
     }
 
-    fn add_row_level_retry_columns(&mut self) -> Result<(), GitAiError> {
+    fn add_row_level_retry_columns(&self) -> Result<(), GitAiError> {
         for (name, sql) in [
             (
                 "delivered_ts",
@@ -495,7 +638,7 @@ impl MetricsDatabase {
         Ok(())
     }
 
-    fn add_event_metadata_columns(&mut self) -> Result<(), GitAiError> {
+    fn add_event_metadata_columns(&self) -> Result<(), GitAiError> {
         for (name, sql) in [
             (
                 "event_ts",
@@ -548,7 +691,7 @@ impl MetricsDatabase {
     }
 
     fn add_column_if_missing(
-        &mut self,
+        &self,
         table: &str,
         column: &str,
         alter_sql: &str,
@@ -2039,6 +2182,283 @@ mod tests {
         ] {
             assert_metric_index_exists(&db, index);
         }
+    }
+
+    fn assert_primary_wal(db: &MetricsDatabase) {
+        assert!(!db.is_fallback);
+        let mode: String = db
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let version: String = db
+            .conn
+            .query_row(METADATA_VALUE_SQL, ["version"], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION.to_string());
+    }
+
+    #[test]
+    fn fresh_primary_keeps_both_concurrent_first_saves() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let start = std::sync::Barrier::new(2);
+        let save = |days| {
+            start.wait();
+            let mut db = MetricsDatabase::open_primary(path.clone()).unwrap();
+            let event = event_json(days_ago(days));
+            let ids = db.insert_events(std::slice::from_ref(&event)).unwrap();
+            assert_primary_wal(&db);
+            (ids[0], event)
+        };
+        let mut saved = std::thread::scope(|scope| {
+            let peer = scope.spawn(|| save(1));
+            [save(0), peer.join().unwrap()]
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        saved.sort_unstable_by_key(|row| row.0);
+        let [(a, first), (b, second)] = saved;
+        assert_eq!([a, b], [1, 2]);
+        let db = MetricsDatabase::open_primary(path).unwrap();
+        assert_primary_wal(&db);
+        assert_eq!(prune_state(&db).2, [a, b]);
+        assert_eq!(pending_event_jsons(&db), [second, first]);
+    }
+
+    #[test]
+    fn fresh_primary_defers_a_busy_wal_upgrade() {
+        for peer_wins in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("metrics-db");
+            let conn = crate::sqlite::open_with_memory_limits(&path).unwrap();
+            conn.pragma_update(None, "user_version", 17).unwrap();
+            conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+            assert!(MetricsDatabase::empty_schema(&conn).unwrap());
+
+            let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+            peer.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let wal = conn.execute_batch("PRAGMA journal_mode=WAL;");
+            assert_eq!(
+                wal.as_ref().unwrap_err().sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            peer.execute_batch("ROLLBACK").unwrap();
+            drop(peer);
+
+            let winner = peer_wins.then(|| {
+                let mut db = MetricsDatabase::open_primary(path.clone()).unwrap();
+                assert_eq!(db.insert_events(&["{}".into()]).unwrap(), [1]);
+                db.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+                db
+            });
+            let db = MetricsDatabase::from_connection(conn);
+            let start = std::time::Instant::now();
+            let created = db.bootstrap_primary(wal, true, start).unwrap();
+            let elapsed = start.elapsed();
+            assert_eq!(created, !peer_wins);
+            assert!(db.conn.is_autocommit());
+            assert_primary_wal(&db);
+            let header: i64 = db
+                .conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(header, 17);
+            if let Some(winner) = winner {
+                eprintln!("peer_won_bootstrap_ns={}", elapsed.as_nanos());
+                assert_eq!(prune_state(&db).2, [1]);
+                assert_eq!(pending_event_jsons(&db), ["{}"]);
+                winner.conn.execute_batch("ROLLBACK").unwrap();
+            } else {
+                assert_eq!(db.count().unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_primary_finishes_wal_after_peer_commits_schema() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let conn = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=17;")
+            .unwrap();
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let was_empty = MetricsDatabase::empty_schema(&conn).unwrap();
+        assert!(was_empty);
+
+        let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        let peer = MetricsDatabase::from_connection(peer);
+        let tx = peer.conn.unchecked_transaction().unwrap();
+        peer.migrate_schema(Some(&tx)).unwrap();
+        let wal = conn.execute_batch("PRAGMA journal_mode=WAL;");
+        assert_eq!(
+            wal.as_ref().unwrap_err().sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        tx.commit().unwrap();
+
+        let mode: String = peer
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        let mut db = MetricsDatabase::from_connection(conn);
+        // Model a partially spent WAL allowance without a sleep.
+        let allowance = crate::sqlite::BUSY_TIMEOUT;
+        let started = std::time::Instant::now() - allowance / 2;
+        assert!(!db.bootstrap_primary(wal, was_empty, started).unwrap());
+        let milliseconds: u64 = db
+            .conn
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        let lower = allowance.saturating_sub(started.elapsed()).as_millis();
+        assert!((lower..=(allowance / 2).as_millis()).contains(&u128::from(milliseconds)));
+        assert_primary_wal(&db);
+        assert_eq!(db.insert_events(&["{}".into()]).unwrap(), [1]);
+        assert_eq!(pending_event_jsons(&peer), ["{}"]);
+    }
+
+    #[test]
+    fn fresh_primary_verifies_a_competing_wal_switch() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let conn = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode=DELETE;").unwrap();
+        let mut db = MetricsDatabase::from_connection(conn);
+        db.initialize_schema().unwrap();
+        let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+
+        // Force BUSY at the switch after schema creation, without racing threads.
+        peer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        db.conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let blocked = Some(rusqlite::ErrorCode::DatabaseBusy);
+        let busy = db
+            .conn
+            .execute_batch("PRAGMA journal_mode=WAL;")
+            .unwrap_err();
+        assert_eq!(busy.sqlite_error_code(), blocked);
+        peer.execute_batch("ROLLBACK;").unwrap();
+        let busy = MetricsDatabase::confirm_peer_wal(&db.conn, busy).unwrap_err();
+        assert_eq!(busy.sqlite_error_code(), blocked);
+
+        // The same error is harmless only once the peer has committed WAL.
+        peer.execute_batch("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;")
+            .unwrap();
+        MetricsDatabase::confirm_peer_wal(&db.conn, busy).unwrap();
+        assert_primary_wal(&db);
+        peer.execute_batch("ROLLBACK;").unwrap();
+        assert_eq!(db.insert_events(&["{}".into()]).unwrap(), [1]);
+        drop((peer, db));
+        let db = MetricsDatabase::open_primary(path).unwrap();
+        assert_primary_wal(&db);
+        assert_eq!(prune_state(&db).2, [1]);
+        assert_eq!(pending_event_jsons(&db), ["{}"]);
+    }
+
+    #[test]
+    fn primary_opens_while_existing_peer_holds_writer() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let mut peer = MetricsDatabase::open_primary(path.clone()).unwrap();
+        let event = event_json(days_ago(1));
+        assert_eq!(peer.insert_events(std::slice::from_ref(&event)).unwrap(), [1]);
+        peer.conn
+            .execute_batch("BEGIN IMMEDIATE; UPDATE metrics SET delivered_ts = 1 WHERE id = 1;")
+            .unwrap();
+        let start = std::time::Instant::now();
+        let db = MetricsDatabase::open_primary(path).unwrap();
+        let elapsed = start.elapsed();
+        assert_primary_wal(&db);
+        assert_eq!(prune_state(&db).2, [1]);
+        assert_eq!(pending_event_jsons(&db), [event]);
+        for conn in [&peer.conn, &db.conn] {
+            let timeout: i64 = conn
+                .pragma_query_value(None, "busy_timeout", |row| row.get(0))
+                .unwrap();
+            assert_eq!(timeout, crate::sqlite::BUSY_TIMEOUT.as_millis() as i64);
+        }
+        peer.conn.execute_batch("ROLLBACK").unwrap();
+        eprintln!("existing_locked_open_ns={}", elapsed.as_nanos());
+    }
+
+    #[test]
+    fn fresh_primary_keeps_both_saves_after_a_slow_writer() {
+        check_first_saves(
+            "PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;",
+            MetricsDatabase::open_primary,
+        );
+    }
+
+    #[test]
+    fn fresh_primary_keeps_both_saves_after_a_short_reader() {
+        // The catalog read below holds SHARED until the explicit rollback.
+        check_first_saves(
+            "PRAGMA journal_mode=DELETE; PRAGMA user_version=17; BEGIN;",
+            MetricsDatabase::open_primary,
+        );
+    }
+
+    #[test]
+    fn fresh_primary_keeps_both_saves_after_a_suspension() {
+        check_first_saves("PRAGMA journal_mode=WAL; BEGIN IMMEDIATE;", |path| {
+            let conn = crate::sqlite::open_with_memory_limits(path)?;
+            let db = MetricsDatabase::from_connection(conn);
+            let wal = db.conn.execute_batch("PRAGMA journal_mode=WAL;");
+            assert!(wal.is_ok());
+            // WAL succeeded. Model a pause before the first schema write.
+            let timeout = crate::sqlite::BUSY_TIMEOUT;
+            let started = std::time::Instant::now() - timeout;
+            assert!(db.bootstrap_primary(wal, true, started)?);
+            // Check the allowance even if this thread ran after the peer released.
+            let ms: u64 = db
+                .conn
+                .pragma_query_value(None, "busy_timeout", |r| r.get(0))?;
+            assert_eq!(u128::from(ms), timeout.as_millis());
+            Ok(db)
+        });
+    }
+
+    fn check_first_saves(setup: &str, open: fn(PathBuf) -> Result<MetricsDatabase, GitAiError>) {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        peer.execute_batch(setup).unwrap();
+        assert!(MetricsDatabase::empty_schema(&peer).unwrap());
+
+        let (opened, wait) = channel();
+        let start = std::sync::Barrier::new(2);
+        let first = event_json(days_ago(1));
+        let mut db = std::thread::scope(|scope| {
+            let save = scope.spawn(|| {
+                start.wait();
+                let primary = open(path.clone());
+                opened.send(()).unwrap();
+                let mut db = primary.unwrap();
+                assert_primary_wal(&db);
+                assert_eq!(db.insert_events(std::slice::from_ref(&first)).unwrap(), [1]);
+                db
+            });
+            start.wait();
+            let early = wait.recv_timeout(std::time::Duration::from_millis(120));
+            peer.execute_batch("ROLLBACK").unwrap();
+            assert_eq!(early, Err(RecvTimeoutError::Timeout));
+            save.join().unwrap()
+        });
+        let second = event_json(days_ago(0));
+        assert_eq!(db.insert_events(std::slice::from_ref(&second)).unwrap(), [2]);
+        drop(db);
+        drop(peer);
+
+        let conn = crate::sqlite::open_with_flags_and_memory_limits(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let db = MetricsDatabase::from_connection(conn);
+        assert_primary_wal(&db);
+        assert_eq!(prune_state(&db).2, [1, 2]);
+        assert_eq!(pending_event_jsons(&db), [second, first]);
     }
 
     #[test]
