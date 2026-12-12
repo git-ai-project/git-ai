@@ -159,7 +159,12 @@ fn handle_retention(args: &[String]) {
         }
     };
     match MetricsDatabase::usage_retention(arg) {
-        Ok(Some(days)) => println!("{days} days (saved)"),
+        Ok(Some(days)) => {
+            println!("{days} days (saved)");
+            if days.get() != DEFAULT_RETENTION_DAYS {
+                print_retention_version_notice();
+            }
+        }
         Ok(None) => println!("{DEFAULT_RETENTION_DAYS} days (default)"),
         Err(_) => {
             eprintln!("Cannot read or update retention. Check the primary metrics database.");
@@ -176,6 +181,11 @@ fn print_retention_notice() {
     eprintln!("Daily cleanup applies this limit across repositories on save or delivery.");
     eprintln!("Records older than the limit, including pending uploads, are deleted permanently.");
     eprintln!("Reset cannot restore them. SQLite can reuse space without shrinking the file.");
+}
+
+fn print_retention_version_notice() {
+    eprintln!("Update every copy of Git AI that shares this metrics file.");
+    eprintln!("Older versions ignore the saved limit and delete records older than 365 days.");
 }
 
 fn days_ago(days: u64) -> u32 {
@@ -201,6 +211,7 @@ fn print_help() {
     eprintln!("Use positive whole days. Reset restores the {DEFAULT_RETENTION_DAYS}-day default.");
     eprintln!("Age uses the event date, then the delivery date. Rows with neither are kept.");
     print_retention_notice();
+    print_retention_version_notice();
 }
 
 fn print_terminal(stats: &LocalActivityStats, repos: &[RepoActivitySummary]) {

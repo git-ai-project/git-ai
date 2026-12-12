@@ -6,6 +6,40 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 #[test]
+fn usage_retention_warns_about_older_versions_for_custom_limits() {
+    let (_dir, path) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_scope(crate::repos::test_repo::DaemonTestScope::NoDaemon);
+    let check = |args: &[&str], stdout: &str, warn: bool| {
+        let out = repo
+            .git_ai_command_without_pre_sync_for_test(
+                &["usage"],
+                &[("GIT_AI_TEST_METRICS_DB_PATH", path.as_str())],
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), stdout, "{args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        for line in [
+            "Update every copy of Git AI that shares this metrics file.",
+            "Older versions ignore the saved limit and delete records older than 365 days.",
+        ] {
+            assert_eq!(stderr.contains(line), warn, "{args:?}");
+        }
+    };
+
+    check(&["--help"], "", true);
+    check(&["retention", "7"], "7 days (saved)\n", true);
+    check(&["retention"], "7 days (saved)\n", true);
+    check(&["retention", "730"], "730 days (saved)\n", true);
+    check(&["retention", "show"], "730 days (saved)\n", true);
+    check(&["retention", "365"], "365 days (saved)\n", false);
+    check(&["retention", "reset"], "365 days (default)\n", false);
+    check(&["retention", "show"], "365 days (default)\n", false);
+}
+
+#[test]
 fn usage_retention_is_shared_and_reset_keeps_the_history_warning() {
     let (_dir, path) = isolated_metrics_db_path();
     let repo = TestRepo::new_with_daemon_scope(crate::repos::test_repo::DaemonTestScope::NoDaemon);
