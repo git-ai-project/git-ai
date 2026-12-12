@@ -223,14 +223,34 @@ impl MetricsDatabase {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Open with WAL mode and performance optimizations
-        let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
+        // Without a primary, sidecars may be the only remaining recovery data.
+        // With a primary, let SQLite handle its sidecars normally.
+        let absent = |path: &std::path::Path| {
+            path.symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        let create = absent(&db_path)
+            && ["-wal", "-shm", "-journal"].into_iter().all(|suffix| {
+                let mut name = db_path.as_os_str().to_owned();
+                name.push(suffix);
+                absent(std::path::Path::new(&name))
+            });
+        let mut flags = rusqlite::OpenFlags::default();
+        flags.set(rusqlite::OpenFlags::SQLITE_OPEN_CREATE, create);
+        let conn = crate::sqlite::open_with_flags_and_memory_limits(&db_path, flags)?;
+        Self::initialize_primary(conn, create)
+    }
+
+    fn initialize_primary(conn: Connection, create: bool) -> Result<Self, GitAiError> {
         let mut db = Self::from_connection(conn);
         // Only these optional reads are nonblocking. On an established WAL
         // file, reuse the metadata statement and skip first-writer setup.
         db.conn.busy_timeout(std::time::Duration::ZERO)?;
         let has_metadata = db.conn.prepare_cached(METADATA_VALUE_SQL).is_ok();
         let fresh = !has_metadata && matches!(Self::empty_schema(&db.conn), Ok(true));
+        if create && fresh {
+            Self::request_fresh_auto_vacuum(&mut db.conn)?;
+        }
         let ready = has_metadata && matches!(Self::in_wal(&db.conn), Ok(true));
         db.conn.busy_timeout(crate::sqlite::BUSY_TIMEOUT)?;
 
@@ -249,6 +269,24 @@ impl MetricsDatabase {
             db.initialize_schema()?;
         }
         Ok(db)
+    }
+
+    // Called with zero busy timeout, before WAL can create a database header.
+    fn request_fresh_auto_vacuum(conn: &mut Connection) -> rusqlite::Result<()> {
+        let attempt = conn.transaction().and_then(|tx| {
+            // A peer can create an INCREMENTAL header without any tables.
+            // Pin the page count until the mode request commits or rolls back.
+            let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            if pages == 0 {
+                tx.execute_batch("PRAGMA main.auto_vacuum=FULL;")?;
+            }
+            tx.commit()
+        });
+        // A failed optional request must leave no active transaction.
+        match attempt {
+            Err(err) if !conn.is_autocommit() => Err(err),
+            _ => Ok(()),
+        }
     }
 
     fn empty_schema(conn: &Connection) -> rusqlite::Result<bool> {
@@ -2181,6 +2219,149 @@ mod tests {
             "metrics_parent_session_kind_ts",
         ] {
             assert_metric_index_exists(&db, index);
+        }
+    }
+
+    fn pragma_number(conn: &Connection, name: &str) -> i64 {
+        conn.pragma_query_value(None, name, |r| r.get(0)).unwrap()
+    }
+
+    #[test]
+    fn fresh_primary_reclaims_space_after_last_close() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let closed = || {
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            path.metadata().unwrap()
+        };
+        let read = || {
+            MetricsDatabase::from_connection(
+                crate::sqlite::open_with_flags_and_memory_limits(
+                    &path,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )
+                .unwrap(),
+            )
+        };
+
+        let mut db = MetricsDatabase::open_primary(path.clone()).unwrap();
+        let live = event_json(days_ago(2));
+        assert_eq!(db.insert_events(std::slice::from_ref(&live)).unwrap(), [1]);
+        let old = event_json(42) + &" ".repeat(128 * 1024);
+        assert_eq!(db.insert_events(&[old]).unwrap(), [2]);
+        let due = prune_state(&db).0 + MetricsDatabase::METRICS_PRUNE_INTERVAL_SECS;
+        drop(db);
+        let before = closed();
+
+        let mut db = MetricsDatabase::open_primary(path.clone()).unwrap();
+        let reader = read();
+        let snapshot = reader.conn.unchecked_transaction().unwrap();
+        assert_eq!(reader.count().unwrap(), 2);
+        db.prune_old_metrics_at(due).unwrap();
+        assert_eq!(prune_state(&db), (due, Some(42), vec![1]));
+        assert_eq!(reader.count().unwrap(), 2);
+        assert_eq!(path.metadata().unwrap().len(), before.len());
+        let wal = dir.path().join("metrics-db-wal");
+        assert!(wal.metadata().unwrap().len() > 0);
+        snapshot.rollback().unwrap();
+        drop(reader);
+        drop(db);
+
+        // The WAL can retain pages while readers are active. Measure before reopening.
+        let after = closed();
+        assert!(after.len() < before.len());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert!(after.blocks() < before.blocks());
+        }
+        let db = read();
+        assert_eq!(pragma_number(&db.conn, "auto_vacuum"), 1);
+        assert_eq!(prune_state(&db), (due, Some(42), vec![1]));
+        assert_eq!(pending_event_jsons(&db), [live]);
+    }
+
+    #[test]
+    fn primary_preserves_an_existing_empty_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let conn = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        let mode = pragma_number(&conn, "auto_vacuum");
+        assert_eq!(pragma_number(&conn, "page_count"), 0);
+        drop(conn);
+        let db = MetricsDatabase::open_primary(path).unwrap();
+        assert_eq!(pragma_number(&db.conn, "auto_vacuum"), mode);
+    }
+
+    #[test]
+    fn fresh_primary_preserves_a_legacy_winner() {
+        for mode in [0_i64, 2] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("metrics-db");
+            let mut late = crate::sqlite::open_with_memory_limits(&path).unwrap();
+            let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+            peer.pragma_update(None, "auto_vacuum", mode).unwrap();
+            peer.pragma_update(None, "user_version", 1).unwrap();
+            assert!(pragma_number(&peer, "page_count") > 0);
+
+            // The peer committed a header but has not created any tables yet.
+            late.busy_timeout(std::time::Duration::ZERO).unwrap();
+            MetricsDatabase::request_fresh_auto_vacuum(&mut late).unwrap();
+            assert_eq!(pragma_number(&late, "auto_vacuum"), mode);
+            peer.execute_batch(MIGRATIONS[0]).unwrap();
+            peer.execute("INSERT INTO metrics VALUES (41, '{}')", [])
+                .unwrap();
+            drop(peer);
+
+            let mut writer = MetricsDatabase::initialize_primary(late, false).unwrap();
+            writer.prune_old_metrics_at(1).unwrap();
+            writer.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let db = MetricsDatabase::open_primary(path).unwrap();
+            assert_eq!(pragma_number(&db.conn, "auto_vacuum"), mode);
+            assert_eq!(prune_state(&db), (1, None, vec![41]));
+            assert_eq!(pending_event_jsons(&db), ["{}"]);
+            writer.conn.execute_batch("ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
+    fn fresh_primary_skips_busy_reclaim() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("metrics-db");
+        let mut conn = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        let peer = crate::sqlite::open_with_memory_limits(&path).unwrap();
+        let original_mode = pragma_number(&conn, "auto_vacuum");
+        conn.busy_timeout(std::time::Duration::ZERO).unwrap();
+        peer.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        MetricsDatabase::request_fresh_auto_vacuum(&mut conn).unwrap();
+        assert!(conn.is_autocommit());
+        peer.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(pragma_number(&conn, "busy_timeout"), 0);
+        drop(peer);
+        let mut db = MetricsDatabase::initialize_primary(conn, false).unwrap();
+        assert_eq!(
+            pragma_number(&db.conn, "busy_timeout"),
+            crate::sqlite::BUSY_TIMEOUT.as_millis() as i64
+        );
+        let event = event_json(days_ago(1));
+        assert_eq!(db.insert_events(std::slice::from_ref(&event)).unwrap(), [1]);
+        drop(db);
+        let db = MetricsDatabase::open_primary(path).unwrap();
+        assert_eq!(pragma_number(&db.conn, "auto_vacuum"), original_mode);
+        assert_eq!(pending_event_jsons(&db), [event]);
+    }
+
+    #[test]
+    fn fresh_primary_refuses_orphan_sidecars() {
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("metrics-db");
+            let orphan = dir.path().join(format!("metrics-db{suffix}"));
+            std::fs::write(&orphan, b"orphan").unwrap();
+            assert!(MetricsDatabase::open_primary(path.clone()).is_err());
+            assert!(!path.try_exists().unwrap());
+            assert_eq!(std::fs::read(orphan).unwrap().as_slice(), b"orphan");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
     }
 
