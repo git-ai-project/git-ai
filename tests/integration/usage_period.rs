@@ -64,6 +64,56 @@ fn assert_window(value: &Value, expected_label: &str, expected_days: i64) {
 }
 
 #[test]
+fn usage_default_cleanup_records_the_deleted_event_time() {
+    use git_ai::sqlite::open_with_flags_and_memory_limits as open_db;
+    use rusqlite::OpenFlags;
+
+    let (_dir, path) = isolated_metrics_db_path();
+    // Keep the event time distinct from the five-minute cost bucket.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() / 300 * 300 + 1;
+    let old_ts = now - 370 * 86_400;
+    let cost = |ts: u64, micros: u32| {
+        serde_json::json!({"t": ts, "e": 9, "v": {"0": ts / 300 * 300, "7": micros}, "a": {}})
+            .to_string()
+    };
+    let events = [cost(old_ts, 2_000_000), cost(now - 2 * 86_400, 1_000_000)];
+    let mut db = git_ai::metrics::db::MetricsDatabase::open_at_path(path.as_ref()).unwrap();
+    let ids = db.insert_events(&events).unwrap();
+    assert_eq!(ids, [1, 2]);
+    drop(db);
+
+    let latest: Option<String> = {
+        let conn = open_db(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let sql = "SELECT id, event_json, delivered_ts,
+                   (SELECT value FROM schema_metadata WHERE key = 'metrics_latest_pruned_event_ts')
+                   FROM metrics";
+        let mut stmt = conn.prepare(sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let row = rows.next().unwrap().expect("recent cost record");
+        assert_eq!(row.get::<_, i64>(0).unwrap(), ids[1]);
+        assert_eq!(row.get::<_, String>(1).unwrap(), events[1]);
+        assert_eq!(row.get::<_, Option<i64>>(2).unwrap(), None);
+        let date = row.get(3).unwrap();
+        assert!(rows.next().unwrap().is_none());
+        date
+    };
+
+    let repo = TestRepo::new_with_daemon_scope(crate::repos::test_repo::DaemonTestScope::NoDaemon);
+    let out = repo
+        .git_ai_command_without_pre_sync_for_test(
+            &["usage"],
+            &[("GIT_AI_TEST_METRICS_DB_PATH", path.as_str())],
+        )
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["tokens"]["estimated_cost_usd"], 1.0);
+    assert_eq!(latest, Some(old_ts.to_string()));
+}
+
+#[test]
 fn usage_period_valid_tokens_report_their_label_and_window() {
     let (_metrics_db_dir, metrics_db_path) = isolated_metrics_db_path();
     let repo =
