@@ -5,6 +5,57 @@ use chrono::NaiveDate;
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
+#[test]
+fn usage_retention_is_shared_and_reset_keeps_the_history_warning() {
+    let (_dir, path) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_scope(crate::repos::test_repo::DaemonTestScope::NoDaemon);
+    let run = |args: &[&str]| {
+        repo.git_ai_command_without_pre_sync_for_test(
+            &["usage"],
+            &[("GIT_AI_TEST_METRICS_DB_PATH", path.as_str())],
+        )
+        .args(args)
+        .output()
+        .unwrap()
+    };
+    let check = |arg: &str, expected: &str| {
+        let out = run(&["retention", arg]);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), expected);
+        String::from_utf8(out.stderr).unwrap()
+    };
+
+    for value in ["0", "-7", "+7", "7.5", "4294967296"] {
+        assert!(!run(&["retention", value]).status.success());
+    }
+    assert!(!run(&["retention", "7", "reset"]).status.success());
+    check("show", "365 days (default)");
+    check("reset", "365 days (default)");
+    assert!(!std::path::Path::new(&path).exists());
+
+    let mut live = git_ai::metrics::db::MetricsDatabase::open_at_path(path.as_ref()).unwrap();
+    assert!(check("7", "7 days (saved)").contains("pending uploads"));
+    check("show", "7 days (saved)");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let dollar = |days: u64| {
+        let ts = now - days * 86_400;
+        serde_json::json!({"t": ts, "e": 9, "v": {"0": ts / 300 * 300, "7": 1_000_000}, "a": {}})
+            .to_string()
+    };
+    live.insert_events(&[dollar(10), dollar(2)]).unwrap();
+    assert_eq!(live.count().unwrap(), 1);
+    check("reset", "365 days (default)");
+    let out = run(&["--json"]);
+    assert!(out.status.success());
+    let month: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(month["tokens"]["estimated_cost_usd"], 1.0);
+    assert!(month["history_warning"].is_string());
+    assert_eq!(month["tokens"].get("wow_spend"), Some(&Value::Null));
+}
+
 fn seed_ai_commit(repo: &TestRepo) {
     let mut file = repo.filename("app.rs");
     file.set_contents(crate::lines!["fn main() {}", "let answer = 42;".ai()]);
