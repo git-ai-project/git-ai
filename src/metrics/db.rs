@@ -2360,7 +2360,10 @@ mod tests {
         let path = dir.path().join("metrics-db");
         let mut peer = MetricsDatabase::open_primary(path.clone()).unwrap();
         let event = event_json(days_ago(1));
-        assert_eq!(peer.insert_events(std::slice::from_ref(&event)).unwrap(), [1]);
+        assert_eq!(
+            peer.insert_events(std::slice::from_ref(&event)).unwrap(),
+            [1]
+        );
         peer.conn
             .execute_batch("BEGIN IMMEDIATE; UPDATE metrics SET delivered_ts = 1 WHERE id = 1;")
             .unwrap();
@@ -2446,7 +2449,10 @@ mod tests {
             save.join().unwrap()
         });
         let second = event_json(days_ago(0));
-        assert_eq!(db.insert_events(std::slice::from_ref(&second)).unwrap(), [2]);
+        assert_eq!(
+            db.insert_events(std::slice::from_ref(&second)).unwrap(),
+            [2]
+        );
         drop(db);
         drop(peer);
 
