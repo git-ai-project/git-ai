@@ -35,7 +35,7 @@ fn usage_warns_only_for_windows_with_pruned_history() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     let mut db = git_ai::metrics::db::MetricsDatabase::open_at_path(path.as_ref()).unwrap();
-    let peer = rusqlite::Connection::open(&path).unwrap();
+    let peer = git_ai::sqlite::open_with_memory_limits(&path).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -132,7 +132,8 @@ fn assert_window(value: &Value, expected_label: &str, expected_days: i64) {
 
 #[test]
 fn usage_default_cleanup_records_the_deleted_event_time() {
-    use rusqlite::{Connection, OpenFlags};
+    use git_ai::sqlite::open_with_flags_and_memory_limits as open_db;
+    use rusqlite::OpenFlags;
 
     let (_dir, path) = isolated_metrics_db_path();
     // Keep the event time distinct from the five-minute cost bucket.
@@ -149,7 +150,7 @@ fn usage_default_cleanup_records_the_deleted_event_time() {
     drop(db);
 
     let latest: Option<String> = {
-        let conn = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let conn = open_db(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
         let sql = "SELECT id, event_json, delivered_ts,
                    (SELECT value FROM schema_metadata WHERE key = 'metrics_latest_pruned_event_ts')
                    FROM metrics";
