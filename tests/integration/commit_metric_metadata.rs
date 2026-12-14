@@ -4,7 +4,7 @@ use crate::test_utils::{
     codex_checkpoint, committed_metric_for_commit, isolated_metrics_db_path, sparse_str, sparse_u64,
 };
 use git_ai::metrics::events::committed_pos;
-use rusqlite::Connection;
+use git_ai::sqlite::open_with_memory_limits;
 use std::fs;
 
 fn looks_like_patch_id(value: &str) -> bool {
@@ -23,7 +23,7 @@ fn new_metrics_db_vacuums_and_prunes_delivered_and_pending_rows_after_seven_days
     repo.stage_all_and_commit("Initial metric").unwrap();
     file.assert_committed_lines(lines!["initial".unattributed_human()]);
 
-    let db = Connection::open(&source).unwrap();
+    let db = open_with_memory_limits(&source).unwrap();
     assert_eq!(
         db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
             .unwrap(),
@@ -86,7 +86,7 @@ fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
     drop(
         git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
     );
-    let db = Connection::open(&source).unwrap();
+    let db = open_with_memory_limits(&source).unwrap();
     db.execute_batch(
         "INSERT INTO metrics (event_json, event_ts) VALUES ('{}', unixepoch() - 400*86400);",
     )
@@ -116,7 +116,7 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     let commit = repo.stage_all_and_commit("Tracked").unwrap();
     let note = repo.read_authorship_note(&commit.commit_sha).unwrap();
     file.assert_committed_lines(lines!["already attributed".ai()]);
-    let db = Connection::open(&source).unwrap();
+    let db = open_with_memory_limits(&source).unwrap();
     db.execute_batch(
         "PRAGMA auto_vacuum=NONE; CREATE TABLE legacy (id INTEGER); DROP TABLE legacy; VACUUM;",
     )
@@ -125,7 +125,7 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     drop(
         git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
     );
-    let db = Connection::open(&source).unwrap();
+    let db = open_with_memory_limits(&source).unwrap();
     assert_eq!(
         db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
             .unwrap(),
@@ -149,7 +149,7 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     )
     .unwrap();
     assert!(fs::metadata(&source).unwrap().len() < before / 2);
-    let db = Connection::open(&source).unwrap();
+    let db = open_with_memory_limits(&source).unwrap();
     assert_eq!(
         db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
             .unwrap(),
