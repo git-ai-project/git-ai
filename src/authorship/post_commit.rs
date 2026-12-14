@@ -304,10 +304,11 @@ where
 
     let parent_working_log = working_log.read_all_checkpoints()?;
 
-    let observed_snapshot = working_log.observed_file_snapshot()?;
-    let working_va = VirtualAttributions::from_persisted_working_log(
+    let observed_snapshot = working_log.observed_file_snapshot_from(&parent_working_log)?;
+    let working_va = VirtualAttributions::from_saved_checkpoints(
         repo.clone(),
-        parent_sha.clone(),
+        &working_log,
+        &parent_working_log,
         Some(human_author.clone()),
     )?;
 
