@@ -2031,36 +2031,57 @@ fn build_carryover_snapshot(
     commit_sha: &str,
     pathspecs: Option<&HashSet<String>>,
     observed_snapshot: &HashMap<String, String>,
+    rename_map: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, GitAiError> {
-    let file_paths: HashSet<String> = match pathspecs {
-        Some(paths) => paths.iter().cloned().collect(),
-        None => observed_snapshot.keys().cloned().collect(),
+    let mut parent_paths: HashMap<&str, &str> = match pathspecs {
+        Some(paths) => paths
+            .iter()
+            .map(|path| (path.as_str(), path.as_str()))
+            .collect(),
+        None => observed_snapshot
+            .keys()
+            .map(|path| (path.as_str(), path.as_str()))
+            .collect(),
+    };
+    for (source, destination) in rename_map {
+        let source_requested = parent_paths.remove(source.as_str()).is_some();
+        if source_requested || parent_paths.contains_key(destination.as_str()) {
+            parent_paths.insert(destination, source);
+        }
+    }
+
+    // A rename can have observations under either path, but the parent blob
+    // lives at the source and the committed blob lives at the destination.
+    let observed_content = |commit_path, parent_path| {
+        observed_snapshot
+            .get(commit_path)
+            .or_else(|| observed_snapshot.get(parent_path))
     };
 
     // Batch-read committed (commit_sha) content for every file, plus parent
     // (parent_sha) content for the files we may need to 3-way reconcile. Two
     // git spawns total instead of up to ~2 per file.
     let mut requests: Vec<(String, String)> = Vec::new();
-    for file_path in &file_paths {
-        requests.push((commit_sha.to_string(), file_path.clone()));
-        if parent_sha != "initial" && observed_snapshot.contains_key(file_path) {
-            requests.push((parent_sha.to_string(), file_path.clone()));
+    for (&commit_path, &parent_path) in &parent_paths {
+        requests.push((commit_sha.to_string(), commit_path.to_string()));
+        if parent_sha != "initial" && observed_content(commit_path, parent_path).is_some() {
+            requests.push((parent_sha.to_string(), parent_path.to_string()));
         }
     }
     let contents = batch_file_contents(repo, &requests)?;
 
     let mut carryover_snapshot = HashMap::new();
-    for file_path in file_paths {
+    for (commit_path, parent_path) in parent_paths {
         let committed_content = contents
-            .get(&(commit_sha.to_string(), file_path.clone()))
+            .get(&(commit_sha.to_string(), commit_path.to_string()))
             .cloned()
             .unwrap_or_default();
-        let content = if let Some(observed_content) = observed_snapshot.get(&file_path) {
+        let content = if let Some(observed_content) = observed_content(commit_path, parent_path) {
             let parent_content = if parent_sha == "initial" {
                 String::new()
             } else {
                 contents
-                    .get(&(parent_sha.to_string(), file_path.clone()))
+                    .get(&(parent_sha.to_string(), parent_path.to_string()))
                     .cloned()
                     .unwrap_or_default()
             };
@@ -2068,7 +2089,7 @@ fn build_carryover_snapshot(
         } else {
             committed_content
         };
-        carryover_snapshot.insert(file_path, content);
+        carryover_snapshot.insert(commit_path.to_string(), content);
     }
 
     Ok(carryover_snapshot)
@@ -2207,6 +2228,7 @@ impl VirtualAttributions {
                 commit_sha,
                 effective_pathspecs,
                 snapshot,
+                &rename_map,
             )?)
         } else {
             None
@@ -2276,12 +2298,15 @@ impl VirtualAttributions {
             // Diff output keys are NFC-normalised, but working-log paths may be
             // NFD.  Compute the NFC form once for all lookups in this iteration.
             let nfc_file_path: String = file_path.nfc().collect();
+            let rename_destination = rename_map.get(&nfc_file_path);
+            let commit_path = rename_destination.unwrap_or(&nfc_file_path);
+            let initial_path = rename_destination.unwrap_or(file_path);
 
             let rebased_line_attrs;
             let line_attrs = if let Some(snapshot) = &carryover_snapshot {
                 let carryover_content = snapshot
-                    .get(&nfc_file_path)
-                    .or_else(|| snapshot.get(file_path))
+                    .get(commit_path)
+                    .or_else(|| snapshot.get(initial_path))
                     .ok_or_else(|| {
                         GitAiError::Generic(format!(
                             "carryover snapshot missing content for {}",
@@ -2308,11 +2333,7 @@ impl VirtualAttributions {
 
             // Get unstaged lines for this file (in working directory coordinates).
             let mut unstaged_lines: Vec<u32> = Vec::new();
-            let unstaged_lookup = unstaged_hunks.get(&nfc_file_path).or_else(|| {
-                rename_map
-                    .get(&nfc_file_path)
-                    .and_then(|np| unstaged_hunks.get(np))
-            });
+            let unstaged_lookup = unstaged_hunks.get(commit_path);
             if let Some(unstaged_ranges) = unstaged_lookup {
                 for range in unstaged_ranges {
                     unstaged_lines.extend(range.expand());
@@ -2328,11 +2349,7 @@ impl VirtualAttributions {
 
             // Get the committed hunks for this file (if any) - these are in commit coordinates.
             // If the file was renamed, committed_hunks is keyed by the new path.
-            let file_committed_hunks = committed_hunks.get(&nfc_file_path).or_else(|| {
-                rename_map
-                    .get(&nfc_file_path)
-                    .and_then(|np| committed_hunks.get(np))
-            });
+            let file_committed_hunks = committed_hunks.get(commit_path);
 
             for line_attr in line_attrs {
                 // Check each line individually
@@ -2363,15 +2380,13 @@ impl VirtualAttributions {
                             false
                         };
 
-                        let is_renamed_file = rename_map.contains_key(&nfc_file_path);
-
                         if is_committed {
                             // Line was committed in this commit (use commit coordinates)
                             committed_lines_map
                                 .entry(line_attr.author_id.clone())
                                 .or_default()
                                 .push(commit_line_num);
-                        } else if is_renamed_file
+                        } else if rename_destination.is_some()
                             && line_attr.author_id != CheckpointKind::Human.to_str()
                             && !line_attr.author_id.starts_with("h_")
                         {
@@ -2531,8 +2546,7 @@ impl VirtualAttributions {
                             author_id, ranges,
                         );
 
-                    let attestation_path = rename_map.get(&nfc_file_path).unwrap_or(&nfc_file_path);
-                    let file_attestation = authorship_log.get_or_create_file(attestation_path);
+                    let file_attestation = authorship_log.get_or_create_file(commit_path);
                     file_attestation.add_entry(entry);
                 }
             }
@@ -2605,12 +2619,11 @@ impl VirtualAttributions {
                     });
                 }
 
-                let initial_path = rename_map.get(file_path).unwrap_or(file_path);
                 initial_files.insert(initial_path.clone(), uncommitted_line_attrs);
                 if let Some(snapshot) = &carryover_snapshot {
                     if let Some(content) = snapshot
                         .get(initial_path)
-                        .or_else(|| snapshot.get(file_path))
+                        .or_else(|| snapshot.get(commit_path))
                     {
                         initial_file_contents.insert(initial_path.clone(), content.clone());
                     }

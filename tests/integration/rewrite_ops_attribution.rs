@@ -1820,6 +1820,55 @@ fn test_rename_and_edit_same_commit() {
     renamed.assert_committed_lines(crate::lines!["ai-1".ai(), "ai-2".ai(), "new-ai".ai(),]);
 }
 
+#[test]
+fn test_checkpointed_ai_edit_follows_pre_commit_rename() {
+    let repo = TestRepo::new();
+    let source = "changes/live/design.txt";
+    let destination = "changes/archive/design.txt";
+    let source_path = repo.path().join(source);
+    let destination_path = repo.path().join(destination);
+    fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(destination_path.parent().unwrap()).unwrap();
+
+    let baseline = (1..=10)
+        .map(|n| format!("tracked design line {n}"))
+        .collect::<Vec<_>>();
+    let baseline_text = format!("{}\n", baseline.join("\n"));
+    let mut expected = baseline
+        .iter()
+        .map(|line| line.as_str().unattributed_human())
+        .collect::<Vec<_>>();
+    fs::write(&source_path, &baseline_text).unwrap();
+    repo.stage_all_and_commit("Track design").unwrap();
+    repo.filename(source)
+        .assert_committed_lines(expected.clone());
+
+    let ai_line = "AI design recommendation";
+    repo.git_ai(&["checkpoint", "human", source]).unwrap();
+    fs::write(&source_path, format!("{baseline_text}{ai_line}\n")).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", source]).unwrap();
+    fs::rename(&source_path, &destination_path).unwrap();
+    repo.stage_all_and_commit("Move edited design").unwrap();
+
+    let diff = repo
+        .git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "HEAD",
+        ])
+        .unwrap();
+    assert!(diff.starts_with('R'), "Git must detect the rename: {diff}");
+    assert!(
+        diff.trim_end()
+            .ends_with(&format!("\t{source}\t{destination}"))
+    );
+    expected.push(ai_line.ai());
+    repo.filename(destination).assert_committed_lines(expected);
+}
+
 // =============================================================================
 // Category F: Secondary file missing from multi-file commit note
 //
