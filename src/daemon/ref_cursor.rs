@@ -262,23 +262,24 @@ impl RefCursor {
         &mut self,
         cmd: &mut NormalizedCommand,
         state: &FamilyState,
-    ) -> Result<HashMap<String, String>, GitAiError> {
+    ) -> Result<(HashMap<String, String>, bool), GitAiError> {
         cmd.ref_changes.clear();
         self.initialize_from_command_reflog_start_offsets(cmd)?;
         let command_start_refs =
             refs_at_reflog_start_offsets(&self.family, &cmd.reflog_start_offsets)?;
 
         if cmd.exit_code != 0 && !command_can_move_refs_on_nonzero(cmd.primary_command.as_deref()) {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         }
 
         let Some(primary) = cmd.primary_command.as_deref() else {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         };
         if !command_uses_ref_cursor(primary) {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         }
 
+        let mut merge_fast_forward = false;
         match primary {
             "commit" => self.enrich_commit(cmd, state),
             "revert" => self.enrich_revert(cmd, state),
@@ -311,12 +312,21 @@ impl RefCursor {
                 &["checkout:", "switch:"],
                 self.head_expected_transition(cmd, state),
             ),
-            "merge" => self.consume_head_transition_for_command(
-                cmd,
-                state,
-                &["merge"],
-                self.head_expected_transition(cmd, state),
-            ),
+            "merge" => {
+                if let Some(entry) = self.find_head_entry(
+                    cmd.worktree.as_deref(),
+                    &["merge"],
+                    self.head_expected_transition(cmd, state),
+                )? {
+                    // A new merge commit also descends from the old HEAD.
+                    merge_fast_forward = entry.message.ends_with(": Fast-forward")
+                        || entry
+                            .message
+                            .ends_with(": Fast-forward (no commit created; -m option ignored)");
+                    self.consume_head_entry_for_command(cmd, entry)?;
+                }
+                Ok(())
+            }
             "cherry-pick" => self.enrich_cherry_pick(cmd, state),
             "rebase" => self.consume_rebase_transition(cmd, state),
             "pull" => self.consume_pull_transition(cmd, state),
@@ -329,7 +339,7 @@ impl RefCursor {
         if !cmd.ref_changes.is_empty() {
             cmd.confidence = Confidence::High;
         }
-        Ok(command_start_refs)
+        Ok((command_start_refs, merge_fast_forward))
     }
 
     fn initialize_from_command_reflog_start_offsets(
