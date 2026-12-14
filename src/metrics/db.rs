@@ -268,6 +268,8 @@ impl MetricsDatabase {
     }
 
     pub(crate) fn compact() -> Result<usize, GitAiError> {
+        let retention_days =
+            Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
         let conn = crate::sqlite::open_with_flags_and_memory_limits(
             Self::database_path()?,
             OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -275,7 +277,7 @@ impl MetricsDatabase {
         let mut db = Self { conn };
         db.conn.prepare("SELECT id FROM metrics LIMIT 0")?;
         db.initialize_schema()?;
-        let pruned = db.prune_old_metrics(current_unix_ts())?;
+        let pruned = db.prune_old_metrics(current_unix_ts(), retention_days)?;
         db.conn.pragma_update(None, "auto_vacuum", "FULL")?;
         db.conn.execute_batch("VACUUM")?;
         let busy: i64 = db
@@ -933,13 +935,17 @@ impl MetricsDatabase {
             return Ok(());
         }
 
-        self.prune_old_metrics(now)?;
+        match Config::metrics_retention_days_for_prune() {
+            Ok(days) => {
+                self.prune_old_metrics(now, days)?;
+            }
+            Err(error) => tracing::warn!("Skipping metrics retention: {error}"),
+        }
         Ok(())
     }
 
-    fn prune_old_metrics(&mut self, now: u64) -> Result<usize, GitAiError> {
-        let cutoff =
-            now.saturating_sub(u64::from(Config::fresh().metrics_retention_days()) * 24 * 3600);
+    fn prune_old_metrics(&mut self, now: u64, retention_days: u32) -> Result<usize, GitAiError> {
+        let cutoff = now.saturating_sub(u64::from(retention_days) * 24 * 3600);
         let rows_to_prune = self.old_metric_row_ids(cutoff)?;
         let tx = self.conn.transaction()?;
         tx.execute(

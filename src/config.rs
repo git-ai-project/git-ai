@@ -678,6 +678,20 @@ impl Config {
         self.metrics_retention_days
     }
 
+    pub(crate) fn metrics_retention_days_for_prune() -> Result<u32, String> {
+        let config = load_file_config_public()?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Ok(patch_json) = env::var("GIT_AI_TEST_CONFIG_PATCH")
+            && let Ok(patch) = serde_json::from_str::<ConfigPatch>(&patch_json)
+            && let Some(days) = patch.metrics_retention_days.filter(|&days| days > 0)
+        {
+            return Ok(days);
+        }
+        Ok(resolve_metrics_retention_days(
+            config.metrics_retention_days,
+        ))
+    }
+
     /// Returns the per-file size limit for checkpoint content reads.
     pub fn max_checkpoint_file_size_bytes(&self) -> usize {
         self.max_checkpoint_file_size_bytes
@@ -1240,17 +1254,8 @@ fn build_config() -> Config {
         .or(Some(7))
         .and_then(|v| if v == 0 { None } else { Some(v) });
 
-    let metrics_retention_days = env::var("GIT_AI_METRICS_RETENTION_DAYS")
-        .ok()
-        .and_then(|value| value.parse::<u32>().ok())
-        .filter(|&days| days > 0)
-        .or_else(|| {
-            file_cfg
-                .as_ref()
-                .and_then(|c| c.metrics_retention_days)
-                .filter(|&days| days > 0)
-        })
-        .unwrap_or(Config::DEFAULT_METRICS_RETENTION_DAYS);
+    let metrics_retention_days =
+        resolve_metrics_retention_days(file_cfg.as_ref().and_then(|c| c.metrics_retention_days));
 
     // Checkpoint content limits: env > file > defaults.
     let max_checkpoint_file_size_bytes = env::var("GIT_AI_MAX_CHECKPOINT_FILE_SIZE_BYTES")
@@ -1353,6 +1358,15 @@ fn build_config() -> Config {
         max_checkpoint_total_lines,
         daemon_memory_limit_mb,
     }
+}
+
+fn resolve_metrics_retention_days(configured_days: Option<u32>) -> u32 {
+    env::var("GIT_AI_METRICS_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&days| days > 0)
+        .or_else(|| configured_days.filter(|&days| days > 0))
+        .unwrap_or(Config::DEFAULT_METRICS_RETENTION_DAYS)
 }
 
 fn resolve_notes_backend_url(
@@ -1638,12 +1652,13 @@ pub fn load_file_config_public() -> Result<FileConfig, String> {
     let path =
         config_file_path().ok_or_else(|| "Could not determine config file path".to_string())?;
 
-    if !path.exists() {
-        // Return empty config if file doesn't exist
-        return Ok(FileConfig::default());
-    }
-
-    let data = fs::read(&path).map_err(|e| format!("Failed to read config file: {}", e))?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileConfig::default());
+        }
+        Err(error) => return Err(format!("Failed to read config file: {error}")),
+    };
 
     parse_file_config_bytes(&data).map_err(|e| format!("Failed to parse config file: {}", e))
 }

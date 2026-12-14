@@ -80,6 +80,34 @@ fn new_metrics_db_vacuums_and_prunes_delivered_and_pending_rows_after_seven_days
 }
 
 #[test]
+fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
+    let (_dir, source) = isolated_metrics_db_path();
+    let repo = TestRepo::new();
+    drop(
+        git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
+    );
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts) VALUES ('{}', unixepoch() - 400*86400);",
+    )
+    .unwrap();
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    fs::write(config, r#"{"metrics_retention_days": 730"#).unwrap();
+
+    let result = repo.git_ai_with_env_without_pre_sync_for_test(
+        &["metrics-db", "compact"],
+        &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM metrics", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(result.unwrap_err().contains("Failed to parse config file"));
+}
+
+#[test]
 fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     let (_dir, source) = isolated_metrics_db_path();
     let repo = TestRepo::new();
