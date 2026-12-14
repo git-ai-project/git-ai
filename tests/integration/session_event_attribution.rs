@@ -7,61 +7,11 @@ use git_ai::authorship::working_log::AgentId;
 use git_ai::daemon::bash_history_db::{BashCallEnd, BashCallStart, BashHistoryDatabase};
 use git_ai::metrics::db::MetricsDatabase;
 use git_ai::metrics::{EventAttributes, MetricEvent, PosEncoded, SessionEventValues};
-use rusqlite::Connection;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
-
-#[cfg(unix)]
-#[test]
-fn test_metrics_db_compact_recovers_wal_when_source_shm_is_unavailable() {
-    let (dir, source) = isolated_metrics_db_path();
-    let live = dir.path().join("live");
-    let db = Connection::open(&live).unwrap();
-    db.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         PRAGMA wal_autocheckpoint=0;
-         CREATE TABLE metrics (id INTEGER PRIMARY KEY, event_json TEXT NOT NULL);
-         PRAGMA wal_checkpoint(TRUNCATE);
-         INSERT INTO metrics VALUES (1, '{}');",
-    )
-    .unwrap();
-    let wal_path = format!("{source}-wal");
-    fs::copy(&live, &source).unwrap();
-    fs::copy(dir.path().join("live-wal"), &wal_path).unwrap();
-    drop(db);
-
-    let original_main = fs::read(&source).unwrap();
-    let original_wal = fs::read(&wal_path).unwrap();
-    let shm_path = format!("{source}-shm");
-    let unavailable = dir.path().join("missing").join("shm");
-    std::os::unix::fs::symlink(&unavailable, &shm_path).unwrap();
-    let output = dir.path().join("external");
-    TestRepo::new()
-        .git_ai_with_env(
-            &[
-                "metrics-db",
-                "compact",
-                "--output",
-                output.to_str().unwrap(),
-            ],
-            &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
-        )
-        .expect("compact should recover the committed WAL row without source shared memory");
-    let db = Connection::open(output).unwrap();
-    assert_eq!(
-        db.query_row("SELECT event_json FROM metrics WHERE id = 1", [], |row| {
-            row.get::<_, String>(0)
-        })
-        .unwrap(),
-        "{}"
-    );
-    assert_eq!(fs::read(&source).unwrap(), original_main);
-    assert_eq!(fs::read(wal_path).unwrap(), original_wal);
-    assert_eq!(fs::read_link(shm_path).unwrap(), unavailable);
-}
 
 fn file_mtime_secs(path: &Path) -> u32 {
     fs::metadata(path)
@@ -127,123 +77,6 @@ fn insert_session_event_for_tool(
         .expect("session event should insert");
 
     session_id
-}
-
-#[test]
-fn test_metrics_db_compact_preserves_commit_attribution() {
-    let (dir, source) = isolated_metrics_db_path();
-    let output = dir.path().join("compact");
-    let archive = dir.path().join("archive");
-    let original_repo = TestRepo::new();
-    let mut tracked = original_repo.filename("tracked.txt");
-    tracked.set_contents(lines!["already attributed".ai()]);
-    let committed = original_repo.stage_all_and_commit("Tracked").unwrap();
-    let original_note = original_repo
-        .read_authorship_note(&committed.commit_sha)
-        .unwrap();
-    tracked.assert_committed_lines(lines!["already attributed".ai()]);
-
-    let event_ts = file_mtime_secs(&original_repo.path().join("tracked.txt")) - 20;
-    let repo_url = "https://github.com/acme/compact-recovery";
-    let nearest = insert_session_event(&source, event_ts, "nearby", "nearby-tool", Some(repo_url));
-    let latest = insert_session_event_for_tool(
-        &source,
-        event_ts - 100,
-        "claude",
-        "latest",
-        "latest-tool",
-        Some(repo_url),
-    );
-    insert_session_event(&source, event_ts, "pending", "pending-tool", None);
-    let db = Connection::open(&source).unwrap();
-    db.execute(
-        "UPDATE metrics SET event_json = json_set(event_json, '$.v.\"0\".large', ?1), \
-         delivered_ts = CASE WHEN id <= 2 THEN event_ts END",
-        ["x".repeat(512 * 1024)],
-    )
-    .unwrap();
-    let payloads = |path: &Path| {
-        let conn = Connection::open(path).unwrap();
-        conn.prepare("SELECT event_json FROM metrics ORDER BY id")
-            .unwrap()
-            .query_map([], |row| row.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap()
-    };
-    drop(db);
-    let original_rows = payloads(Path::new(&source));
-    let original_size = fs::metadata(&source).unwrap().len();
-    let compact_path = output.to_str().unwrap();
-    let exact = dir.path().join("exact");
-    original_repo
-        .git_ai_with_env(
-            &["metrics-db", "compact", "--output", exact.to_str().unwrap()],
-            &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
-        )
-        .unwrap();
-    assert_eq!(payloads(&exact), original_rows);
-    original_repo
-        .git_ai_with_env(
-            &[
-                "metrics-db",
-                "compact",
-                "--output",
-                compact_path,
-                "--archive",
-                archive.to_str().unwrap(),
-            ],
-            &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
-        )
-        .expect("offline archive and compact command should succeed");
-
-    assert_eq!(payloads(Path::new(&source)), original_rows);
-    assert_eq!(payloads(&archive), original_rows);
-    let compact_rows = payloads(&output);
-    assert_eq!(compact_rows.len(), original_rows.len());
-    assert!(compact_rows[..2].iter().all(|row| row.len() < 1024));
-    assert_eq!(compact_rows[2], original_rows[2]);
-    assert!(fs::metadata(&output).unwrap().len() < original_size / 2);
-    let db = Connection::open(&output).unwrap();
-    assert_eq!(
-        db.query_row("PRAGMA quick_check", [], |row| row.get::<_, String>(0))
-            .unwrap(),
-        "ok"
-    );
-    drop(db);
-    let mut db = MetricsDatabase::open_at_path(&output).unwrap();
-    assert_eq!(db.reingest_metrics(None, None).unwrap(), 1);
-    assert_eq!(db.count().unwrap(), 1);
-    drop(db);
-    assert_eq!(
-        original_repo.read_authorship_note(&committed.commit_sha),
-        Some(original_note),
-    );
-
-    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", compact_path)]);
-    repo.git(&["remote", "add", "origin", repo_url]).unwrap();
-    let generated = repo.path().join("generated.txt");
-    fs::write(&generated, "recover by file mtime\n").unwrap();
-    filetime::set_file_mtime(
-        &generated,
-        filetime::FileTime::from_unix_time(event_ts.into(), 0),
-    )
-    .unwrap();
-    let commit = repo.stage_all_and_commit("Recover by mtime").unwrap();
-    repo.filename("generated.txt")
-        .assert_committed_lines(lines!["recover by file mtime".ai()]);
-    assert_session_attests_lines(&commit.authorship_log, "generated.txt", &nearest, &[1]);
-
-    let generated = repo.path().join("fallback.txt");
-    fs::write(&generated, "recover by session fallback\n").unwrap();
-    let commit = repo
-        .stage_all_and_commit(
-            "Recover from Claude trailer\n\nCo-authored-by: Claude Opus 4.8 <noreply@anthropic.com>",
-        )
-        .unwrap();
-    repo.filename("fallback.txt")
-        .assert_committed_lines(lines!["recover by session fallback".ai()]);
-    assert_session_attests_lines(&commit.authorship_log, "fallback.txt", &latest, &[1]);
 }
 
 fn codex_checkpoint(

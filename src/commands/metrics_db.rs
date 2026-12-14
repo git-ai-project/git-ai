@@ -1,7 +1,6 @@
 use crate::error::GitAiError;
 use crate::metrics::db::MetricsDatabase;
 use clap::{Parser, Subcommand};
-use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
@@ -15,23 +14,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Build a verified compact copy without replacing the original
+    /// Apply configured retention and reclaim disk space in place
     #[command(
-        after_help = "Run with the background service stopped and no other Git AI commands running.\n\
-        Use a volume with free space for the output and optional archive.\n\
-        If SQLite cannot open shared memory on the source volume, WAL recovery also needs\n\
-        room for a temporary copy of the source database and WAL beside the archive (or output).\n\
-        After success, while still offline, move the original database and its sidecars together\n\
-        to a backup location before installing the compact copy at the original path."
+        after_help = "Stop the background service (git-ai bg shutdown) and other Git AI processes first.\n\
+        Events older than metrics_retention_days are deleted even if not uploaded.\n\
+        VACUUM may need up to twice the database size in free disk space."
     )]
-    Compact {
-        /// New database path; can be on another volume
-        #[arg(long)]
-        output: PathBuf,
-        /// Save an unmodified snapshot here, then strip raw transcript payloads from delivered rows in the output
-        #[arg(long)]
-        archive: Option<PathBuf>,
-    },
+    Compact,
 }
 
 pub fn handle(args: &[String]) -> Result<(), GitAiError> {
@@ -40,14 +29,18 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     )
     .unwrap_or_else(|error| error.exit());
     match args.command {
-        Command::Compact { output, archive } => {
-            let stripped = MetricsDatabase::compact(&output, archive.as_deref())?;
-            println!("Verified compact metrics database: {}", output.display());
-            if let Some(archive) = archive {
-                println!("Archived original metrics: {}", archive.display());
-                println!("Archived raw payloads from {stripped} session event(s).");
-            }
-            println!("The original database was not replaced.");
+        Command::Compact => {
+            let pruned = MetricsDatabase::compact().map_err(|error| match &error {
+                GitAiError::SqliteError(sqlite)
+                    if sqlite.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) =>
+                {
+                    GitAiError::Generic(format!("{error}. Free disk space and retry; retention deletions may already have been applied."))
+                }
+                _ => error,
+            })?;
+            println!(
+                "Compacted metrics database and enabled auto-vacuum. Deleted {pruned} expired event(s)."
+            );
         }
     }
     Ok(())

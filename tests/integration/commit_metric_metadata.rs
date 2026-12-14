@@ -4,10 +4,147 @@ use crate::test_utils::{
     codex_checkpoint, committed_metric_for_commit, isolated_metrics_db_path, sparse_str, sparse_u64,
 };
 use git_ai::metrics::events::committed_pos;
+use rusqlite::Connection;
 use std::fs;
 
 fn looks_like_patch_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+#[test]
+fn new_metrics_db_vacuums_and_prunes_delivered_and_pending_rows_after_seven_days() {
+    let (_dir, source) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &source),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "7"),
+    ]);
+    let mut file = repo.filename("metrics.txt");
+    file.set_contents(lines!["initial".unattributed_human()]);
+    repo.stage_all_and_commit("Initial metric").unwrap();
+    file.assert_committed_lines(lines!["initial".unattributed_human()]);
+
+    let db = Connection::open(&source).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts, delivered_ts, external_event_id) VALUES
+          ('{}', unixepoch() - 8*86400, unixepoch(), 'old-delivered'),
+          ('{}', unixepoch() - 8*86400, NULL, 'old-pending'),
+          ('{}', unixepoch() - 6*86400, NULL, 'recent-pending');
+         DELETE FROM schema_metadata WHERE key = 'metrics_last_prune_ts';",
+    )
+    .unwrap();
+    let file_path = repo.path().join("generated.txt");
+    codex_checkpoint(
+        &repo,
+        &file_path,
+        "retention",
+        "PreToolUse",
+        "retention-tool",
+    );
+    fs::write(&file_path, "AI change\n").unwrap();
+    codex_checkpoint(
+        &repo,
+        &file_path,
+        "retention",
+        "PostToolUse",
+        "retention-tool",
+    );
+    let commit = repo
+        .stage_all_and_commit("Trigger metrics pruning")
+        .unwrap();
+    repo.filename("generated.txt")
+        .assert_committed_lines(lines!["AI change".ai()]);
+    committed_metric_for_commit(&source, &commit.commit_sha);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM metrics WHERE external_event_id LIKE 'old-%'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM metrics WHERE external_event_id = 'recent-pending'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
+    let (_dir, source) = isolated_metrics_db_path();
+    let repo = TestRepo::new();
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["already attributed".ai()]);
+    let commit = repo.stage_all_and_commit("Tracked").unwrap();
+    let note = repo.read_authorship_note(&commit.commit_sha).unwrap();
+    file.assert_committed_lines(lines!["already attributed".ai()]);
+    let db = Connection::open(&source).unwrap();
+    db.execute_batch(
+        "PRAGMA auto_vacuum=NONE; CREATE TABLE legacy (id INTEGER); DROP TABLE legacy; VACUUM;",
+    )
+    .unwrap();
+    drop(db);
+    drop(
+        git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
+    );
+    let db = Connection::open(&source).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts, delivered_ts) VALUES
+          (hex(zeroblob(524288)), unixepoch() - 8*86400, unixepoch()),
+          (hex(zeroblob(524288)), unixepoch() - 8*86400, NULL),
+          ('{}', unixepoch() - 6*86400, NULL);
+         INSERT OR REPLACE INTO schema_metadata VALUES ('metrics_last_prune_ts', unixepoch());",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::metadata(&source).unwrap().len();
+    repo.git_ai(&["config", "set", "metrics_retention_days", "7"])
+        .unwrap();
+    repo.git_ai_with_env(
+        &["metrics-db", "compact"],
+        &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
+    )
+    .unwrap();
+    assert!(fs::metadata(&source).unwrap().len() < before / 2);
+    let db = Connection::open(&source).unwrap();
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
+    assert_eq!(
+        db.query_row("SELECT event_json FROM metrics", [], |row| row
+            .get::<_, String>(0))
+            .unwrap(),
+        "{}"
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM metrics", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(repo.read_authorship_note(&commit.commit_sha), Some(note));
 }
 
 #[test]

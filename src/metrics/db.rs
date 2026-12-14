@@ -4,6 +4,7 @@
 //! still pending upload; delivered rows are retained as the local history.
 //! Server handles idempotency.
 
+use crate::config::Config;
 use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
@@ -11,12 +12,11 @@ use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::{MetricEvent, MetricEventId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
-use std::fs::{self, OpenOptions};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must match MIGRATIONS.len())
-const SCHEMA_VERSION: usize = 6;
+const SCHEMA_VERSION: usize = 5;
 
 // This value is part of the metrics retry index schema. Changing it requires a
 // migration that rebuilds `metrics_retryable` with the same literal used by
@@ -90,11 +90,6 @@ const MIGRATIONS: &[&str] = &[
             AND attempts < 6;
 
     DROP INDEX IF EXISTS metrics_pending_retry;
-    "#,
-    r#"
-    CREATE TABLE IF NOT EXISTS archived_metric_payloads (
-        metric_id INTEGER PRIMARY KEY
-    );
     "#,
 ];
 
@@ -174,8 +169,8 @@ pub struct MetricsDatabase {
 }
 
 impl MetricsDatabase {
-    /// How long metric rows are retained for local history/offline retry (365 days).
-    const METRICS_RETENTION_SECS: u64 = 365 * 24 * 3600;
+    #[cfg(test)]
+    const METRICS_RETENTION_SECS: u64 = Config::DEFAULT_METRICS_RETENTION_DAYS as u64 * 24 * 3600;
     /// Minimum interval between prune passes (24 hours).
     const METRICS_PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
 
@@ -196,15 +191,23 @@ impl MetricsDatabase {
 
     /// Create a new database connection
     fn new() -> Result<Self, GitAiError> {
-        let db_path = Self::database_path()?;
+        Self::open_or_create(&Self::database_path()?)
+    }
 
-        // Ensure parent directory exists
+    fn open_or_create(db_path: &std::path::Path) -> Result<Self, GitAiError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Open with WAL mode and performance optimizations
-        let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
+        let new_db = match db_path.metadata() {
+            Ok(metadata) => metadata.len() == 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        let conn = crate::sqlite::open_with_memory_limits(db_path)?;
+        if new_db {
+            conn.pragma_update(None, "auto_vacuum", "FULL")?;
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode=WAL;
@@ -225,18 +228,7 @@ impl MetricsDatabase {
     }
 
     fn new_fallback_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
-        let conn = crate::sqlite::open_with_memory_limits(path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-        Ok(db)
+        Self::open_or_create(path)
     }
 
     #[cfg(test)]
@@ -259,22 +251,7 @@ impl MetricsDatabase {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = crate::sqlite::open_with_memory_limits(path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-
-        Ok(db)
+        Self::open_or_create(path)
     }
 
     /// Get database path: ~/.git-ai/internal/metrics-db
@@ -290,102 +267,26 @@ impl MetricsDatabase {
         Ok(home.join(".git-ai").join("internal").join("metrics-db"))
     }
 
-    pub(crate) fn compact(output: &Path, archive: Option<&Path>) -> Result<usize, GitAiError> {
-        let source = Self::database_path()?.canonicalize()?;
-        let output = compact_destination(output)?;
-        let archive = archive.map(compact_destination).transpose()?;
-        check_compact_destination(&source, &output)?;
-        if let Some(archive) = &archive {
-            check_compact_destination(&source, archive)?;
-            check_compact_destination(archive, &output)?;
-            check_compact_destination(&output, archive)?;
+    pub(crate) fn compact() -> Result<usize, GitAiError> {
+        let conn = crate::sqlite::open_with_flags_and_memory_limits(
+            Self::database_path()?,
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        let mut db = Self { conn };
+        db.conn.prepare("SELECT id FROM metrics LIMIT 0")?;
+        db.initialize_schema()?;
+        let pruned = db.prune_old_metrics(current_unix_ts())?;
+        db.conn.pragma_update(None, "auto_vacuum", "FULL")?;
+        db.conn.execute_batch("VACUUM")?;
+        let busy: i64 = db
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(GitAiError::Generic(
+                "Could not truncate the metrics WAL. Stop all Git AI processes and retry.".into(),
+            ));
         }
-
-        let destination = archive.as_deref().unwrap_or(&output);
-        let wal = sqlite_sidecar_path(&source, "-wal");
-        let has_wal = wal.is_file();
-        let direct = if has_wal && !sqlite_sidecar_path(&source, "-shm").exists() {
-            None
-        } else {
-            match open_compaction_source(&source) {
-                Ok(db) => Some(db),
-                Err(error) if has_wal && is_wal_shared_memory_error(&error) => None,
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let scratch;
-        let source_db = if let Some(db) = direct {
-            db
-        } else {
-            // Offline only: recover the WAL from private copies without writing to the source volume.
-            scratch = tempfile::Builder::new()
-                .prefix(".metrics-db-compact-")
-                .tempdir_in(
-                    destination
-                        .parent()
-                        .expect("resolved destination has a parent"),
-                )?;
-            let copy = scratch.path().join("metrics-db");
-            fs::copy(&source, &copy)?;
-            fs::copy(wal, sqlite_sidecar_path(&copy, "-wal"))?;
-            open_compaction_source(&copy)?
-        };
-        with_new_compact_file(&output, || {
-            if let Some(archive) = &archive {
-                with_new_compact_file(archive, || {
-                    vacuum_into(&source_db, archive)?;
-                    verify_compact_file(archive)
-                })?;
-                let archive_db = crate::sqlite::open_with_flags_and_memory_limits(
-                    archive,
-                    OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )?;
-                archive_db.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-                vacuum_into(&archive_db, &output)?;
-                let mut db = Self {
-                    conn: crate::sqlite::open_with_memory_limits(&output)?,
-                };
-                db.initialize_schema()?;
-                let stripped = db.strip_archived_session_payloads()?;
-                {
-                    let mut stmt = db.conn.prepare("PRAGMA incremental_vacuum")?;
-                    let mut pages = stmt.query([])?;
-                    while pages.next()?.is_some() {}
-                }
-                drop(db);
-                verify_compact_file(&output)?;
-                Ok(stripped)
-            } else {
-                vacuum_into(&source_db, &output)?;
-                verify_compact_file(&output)?;
-                Ok(0)
-            }
-        })
-    }
-
-    fn strip_archived_session_payloads(&mut self) -> Result<usize, GitAiError> {
-        let tx = self.conn.transaction()?;
-        let raw_path = format!(r#"$.v."{}""#, session_event_pos::RAW_JSON);
-        let ids_added = tx.execute(
-            r#"
-            INSERT OR IGNORE INTO archived_metric_payloads (metric_id)
-            SELECT id FROM metrics
-            WHERE delivered_ts IS NOT NULL AND processing_started_at IS NULL
-              AND (event_kind IS NULL OR event_kind = ?1)
-              AND CASE WHEN json_valid(event_json) THEN
-                  json_extract(event_json, '$.e') = ?1 AND json_type(event_json, ?2) IS NOT NULL
-              ELSE 0 END
-            "#,
-            params![MetricEventId::SessionEvent as u16, raw_path],
-        )?;
-        tx.execute(
-            "UPDATE metrics SET event_json = json_remove(event_json, ?1)
-             WHERE id IN (SELECT metric_id FROM archived_metric_payloads)
-               AND json_type(event_json, ?1) IS NOT NULL",
-            [&raw_path],
-        )?;
-        tx.commit()?;
-        Ok(ids_added)
+        Ok(pruned)
     }
 
     /// Initialize schema and handle migrations
@@ -900,7 +801,6 @@ impl MetricsDatabase {
                     next_retry_at = 0,
                     processing_started_at = NULL
                 WHERE processing_started_at IS NULL
-                  AND id NOT IN (SELECT metric_id FROM archived_metric_payloads)
                   AND (
                     (?1 IS NULL AND ?2 IS NULL)
                     OR (event_ts >= ?1 AND event_ts < ?2 AND event_kind IS NOT NULL)
@@ -1033,7 +933,13 @@ impl MetricsDatabase {
             return Ok(());
         }
 
-        let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
+        self.prune_old_metrics(now)?;
+        Ok(())
+    }
+
+    fn prune_old_metrics(&mut self, now: u64) -> Result<usize, GitAiError> {
+        let cutoff =
+            now.saturating_sub(u64::from(Config::fresh().metrics_retention_days()) * 24 * 3600);
         let rows_to_prune = self.old_metric_row_ids(cutoff)?;
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -1042,16 +948,13 @@ impl MetricsDatabase {
         )?;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM metrics WHERE id = ?1")?;
-            let mut delete_archive_marker =
-                tx.prepare_cached("DELETE FROM archived_metric_payloads WHERE metric_id = ?1")?;
-            for id in rows_to_prune {
+            for id in &rows_to_prune {
                 stmt.execute(params![id])?;
-                delete_archive_marker.execute(params![id])?;
             }
         }
         tx.commit()?;
 
-        Ok(())
+        Ok(rows_to_prune.len())
     }
 
     fn old_metric_row_ids(&self, cutoff: u64) -> Result<Vec<i64>, GitAiError> {
@@ -1529,109 +1432,6 @@ impl MetricsDatabase {
     }
 }
 
-fn compact_destination(path: &Path) -> Result<PathBuf, GitAiError> {
-    let name = path
-        .file_name()
-        .ok_or_else(|| GitAiError::Generic("Expected a new database file path".into()))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    Ok(parent.canonicalize()?.join(name))
-}
-
-fn open_compaction_source(path: &Path) -> rusqlite::Result<Connection> {
-    let db =
-        crate::sqlite::open_with_flags_and_memory_limits(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.prepare("SELECT id, event_json FROM metrics LIMIT 0")?;
-    Ok(db)
-}
-
-fn is_wal_shared_memory_error(error: &rusqlite::Error) -> bool {
-    error.sqlite_error().is_some_and(|error| {
-        matches!(
-            error.extended_code,
-            rusqlite::ffi::SQLITE_CANTOPEN
-                | rusqlite::ffi::SQLITE_IOERR_SHMOPEN
-                | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
-                | rusqlite::ffi::SQLITE_IOERR_SHMMAP
-                | rusqlite::ffi::SQLITE_READONLY_CANTINIT
-        )
-    })
-}
-
-fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut path = path.as_os_str().to_os_string();
-    path.push(suffix);
-    PathBuf::from(path)
-}
-
-fn check_compact_destination(source: &Path, destination: &Path) -> Result<(), GitAiError> {
-    for suffix in ["", "-wal", "-shm", "-journal"] {
-        if destination == sqlite_sidecar_path(source, suffix) {
-            return Err(GitAiError::Generic(format!(
-                "Database paths and their sidecars must not overlap: {}",
-                destination.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn with_new_compact_file<T>(
-    path: &Path,
-    operation: impl FnOnce() -> Result<T, GitAiError>,
-) -> Result<T, GitAiError> {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = sqlite_sidecar_path(path, suffix);
-        match fs::symlink_metadata(&sidecar) {
-            Ok(_) => {
-                return Err(GitAiError::Generic(format!(
-                    "Database sidecar already exists: {}",
-                    sidecar.display()
-                )));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    drop(options.open(path).map_err(|error| {
-        GitAiError::Generic(format!("Cannot create {}: {error}", path.display()))
-    })?);
-    let result = operation();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
-}
-
-fn vacuum_into(db: &Connection, output: &Path) -> Result<(), GitAiError> {
-    let output = output
-        .to_str()
-        .ok_or_else(|| GitAiError::Generic("Expected a UTF-8 database path".into()))?;
-    db.execute("VACUUM INTO ?1", [output])?;
-    Ok(())
-}
-
-fn verify_compact_file(path: &Path) -> Result<(), GitAiError> {
-    let db =
-        crate::sqlite::open_with_flags_and_memory_limits(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let result: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-    if result != "ok" {
-        return Err(GitAiError::Generic(format!("SQLite quick_check: {result}")));
-    }
-    drop(db);
-    OpenOptions::new().write(true).open(path)?.sync_all()?;
-    Ok(())
-}
-
 fn current_unix_ts() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1963,7 +1763,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
 
         for column in [
             "delivered_ts",
@@ -2059,7 +1859,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
     }
 
     #[test]
@@ -2098,7 +1898,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
         assert_eq!(db.count().unwrap(), 1);
         assert_eq!(db.count_retryable().unwrap(), 1);
     }
@@ -2141,7 +1941,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
 
         for column in [
             "delivered_ts",
@@ -2210,7 +2010,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
         assert!(db.column_exists("metrics", "event_ts").unwrap());
         assert!(db.column_exists("metrics", "event_kind").unwrap());
         for index in [
@@ -2269,7 +2069,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version, SCHEMA_VERSION.to_string());
+        assert_eq!(version, "5");
         assert_metric_index_exists(&db, "metrics_retryable");
         assert_metric_index_missing(&db, "metrics_pending_retry");
         assert_eq!(db.count().unwrap(), 1);
