@@ -2295,10 +2295,12 @@ impl VirtualAttributions {
                 continue;
             }
 
-            // Diff output keys are NFC-normalised, but working-log paths may be
-            // NFD.  Compute the NFC form once for all lookups in this iteration.
+            // Hunk keys are NFC-normalised, but the rename map and working log
+            // may use the raw, decomposed source path.
             let nfc_file_path: String = file_path.nfc().collect();
-            let rename_destination = rename_map.get(&nfc_file_path);
+            let rename_destination = rename_map
+                .get(file_path)
+                .or_else(|| rename_map.get(&nfc_file_path));
             let commit_path = rename_destination.unwrap_or(&nfc_file_path);
             let initial_path = rename_destination.unwrap_or(file_path);
 
