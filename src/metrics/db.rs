@@ -301,11 +301,35 @@ impl MetricsDatabase {
             check_compact_destination(&output, archive)?;
         }
 
-        let source_db = crate::sqlite::open_with_flags_and_memory_limits(
-            &source,
-            OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
-        source_db.prepare("SELECT id, event_json FROM metrics LIMIT 0")?;
+        let destination = archive.as_deref().unwrap_or(&output);
+        let wal = sqlite_sidecar_path(&source, "-wal");
+        let has_wal = wal.is_file();
+        let direct = if has_wal && !sqlite_sidecar_path(&source, "-shm").exists() {
+            None
+        } else {
+            match open_compaction_source(&source) {
+                Ok(db) => Some(db),
+                Err(error) if has_wal && is_wal_shared_memory_error(&error) => None,
+                Err(error) => return Err(error.into()),
+            }
+        };
+        let scratch;
+        let source_db = if let Some(db) = direct {
+            db
+        } else {
+            // Offline only: recover the WAL from private copies without writing to the source volume.
+            scratch = tempfile::Builder::new()
+                .prefix(".metrics-db-compact-")
+                .tempdir_in(
+                    destination
+                        .parent()
+                        .expect("resolved destination has a parent"),
+                )?;
+            let copy = scratch.path().join("metrics-db");
+            fs::copy(&source, &copy)?;
+            fs::copy(wal, sqlite_sidecar_path(&copy, "-wal"))?;
+            open_compaction_source(&copy)?
+        };
         with_new_compact_file(&output, || {
             if let Some(archive) = &archive {
                 with_new_compact_file(archive, || {
@@ -1516,11 +1540,35 @@ fn compact_destination(path: &Path) -> Result<PathBuf, GitAiError> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+fn open_compaction_source(path: &Path) -> rusqlite::Result<Connection> {
+    let db =
+        crate::sqlite::open_with_flags_and_memory_limits(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.prepare("SELECT id, event_json FROM metrics LIMIT 0")?;
+    Ok(db)
+}
+
+fn is_wal_shared_memory_error(error: &rusqlite::Error) -> bool {
+    error.sqlite_error().is_some_and(|error| {
+        matches!(
+            error.extended_code,
+            rusqlite::ffi::SQLITE_CANTOPEN
+                | rusqlite::ffi::SQLITE_IOERR_SHMOPEN
+                | rusqlite::ffi::SQLITE_IOERR_SHMSIZE
+                | rusqlite::ffi::SQLITE_IOERR_SHMMAP
+                | rusqlite::ffi::SQLITE_READONLY_CANTINIT
+        )
+    })
+}
+
+fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut path = path.as_os_str().to_os_string();
+    path.push(suffix);
+    PathBuf::from(path)
+}
+
 fn check_compact_destination(source: &Path, destination: &Path) -> Result<(), GitAiError> {
     for suffix in ["", "-wal", "-shm", "-journal"] {
-        let mut path = source.as_os_str().to_os_string();
-        path.push(suffix);
-        if destination == Path::new(&path) {
+        if destination == sqlite_sidecar_path(source, suffix) {
             return Err(GitAiError::Generic(format!(
                 "Database paths and their sidecars must not overlap: {}",
                 destination.display()
@@ -1535,13 +1583,12 @@ fn with_new_compact_file<T>(
     operation: impl FnOnce() -> Result<T, GitAiError>,
 ) -> Result<T, GitAiError> {
     for suffix in ["-wal", "-shm", "-journal"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
+        let sidecar = sqlite_sidecar_path(path, suffix);
         match fs::symlink_metadata(&sidecar) {
             Ok(_) => {
                 return Err(GitAiError::Generic(format!(
                     "Database sidecar already exists: {}",
-                    Path::new(&sidecar).display()
+                    sidecar.display()
                 )));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

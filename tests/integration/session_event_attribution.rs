@@ -14,6 +14,55 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+#[cfg(unix)]
+#[test]
+fn test_metrics_db_compact_recovers_wal_when_source_shm_is_unavailable() {
+    let (dir, source) = isolated_metrics_db_path();
+    let live = dir.path().join("live");
+    let db = Connection::open(&live).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE metrics (id INTEGER PRIMARY KEY, event_json TEXT NOT NULL);
+         PRAGMA wal_checkpoint(TRUNCATE);
+         INSERT INTO metrics VALUES (1, '{}');",
+    )
+    .unwrap();
+    let wal_path = format!("{source}-wal");
+    fs::copy(&live, &source).unwrap();
+    fs::copy(dir.path().join("live-wal"), &wal_path).unwrap();
+    drop(db);
+
+    let original_main = fs::read(&source).unwrap();
+    let original_wal = fs::read(&wal_path).unwrap();
+    let shm_path = format!("{source}-shm");
+    let unavailable = dir.path().join("missing").join("shm");
+    std::os::unix::fs::symlink(&unavailable, &shm_path).unwrap();
+    let output = dir.path().join("external");
+    TestRepo::new()
+        .git_ai_with_env(
+            &[
+                "metrics-db",
+                "compact",
+                "--output",
+                output.to_str().unwrap(),
+            ],
+            &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
+        )
+        .expect("compact should recover the committed WAL row without source shared memory");
+    let db = Connection::open(output).unwrap();
+    assert_eq!(
+        db.query_row("SELECT event_json FROM metrics WHERE id = 1", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap(),
+        "{}"
+    );
+    assert_eq!(fs::read(&source).unwrap(), original_main);
+    assert_eq!(fs::read(wal_path).unwrap(), original_wal);
+    assert_eq!(fs::read_link(shm_path).unwrap(), unavailable);
+}
+
 fn file_mtime_secs(path: &Path) -> u32 {
     fs::metadata(path)
         .expect("file metadata should be readable")

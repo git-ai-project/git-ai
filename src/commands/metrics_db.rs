@@ -19,6 +19,8 @@ enum Command {
     #[command(
         after_help = "Run with the background service stopped and no other Git AI commands running.\n\
         Use a volume with free space for the output and optional archive.\n\
+        If SQLite cannot open shared memory on the source volume, WAL recovery also needs\n\
+        room for a temporary copy of the source database and WAL beside the archive (or output).\n\
         After success, while still offline, move the original database and its sidecars together\n\
         to a backup location before installing the compact copy at the original path."
     )]
