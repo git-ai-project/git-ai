@@ -313,11 +313,17 @@ impl RefCursor {
                 self.head_expected_transition(cmd, state),
             ),
             "merge" => {
-                if let Some(entry) = self.find_head_entry(
+                if worktree_head_reflog_grew_since(
+                    &cmd.reflog_start_offsets,
                     cmd.worktree.as_deref(),
-                    &["merge"],
-                    self.head_expected_transition(cmd, state),
-                )? {
+                    Some(cmd.started_at_ns),
+                ) != Some(false)
+                    && let Some(entry) = self.find_head_entry(
+                        cmd.worktree.as_deref(),
+                        &["merge"],
+                        self.head_expected_transition(cmd, state),
+                    )?
+                {
                     // A new merge commit also descends from the old HEAD.
                     merge_fast_forward = entry.message.ends_with(": Fast-forward")
                         || entry
