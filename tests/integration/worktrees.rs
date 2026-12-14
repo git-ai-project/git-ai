@@ -516,13 +516,10 @@ fn cross_worktree_update_ref_migrates_pending_working_log() {
     repo.git_from_working_dir(&linked_wt, &["commit", "-qm", "result"])
         .unwrap();
 
-    let stats = repo
-        .git_ai_from_working_dir(&linked_wt, &["stats", "HEAD", "--json"])
-        .unwrap();
-    let start = stats.find('{').unwrap();
-    let end = stats.rfind('}').unwrap();
-    let stats: CommitStats = serde_json::from_str(&stats[start..=end]).unwrap();
-    assert_eq!((stats.ai_additions, stats.human_additions), (1, 0));
+    let linked_repo = crate::repos::test_repo::TestRepo::new_at_path(&linked_wt);
+    linked_repo
+        .filename("ai.txt")
+        .assert_committed_lines(crate::lines!["AI line".ai()]);
 }
 
 // ── Linked-worktree checkpoint routing ──────────────────────────────────────
