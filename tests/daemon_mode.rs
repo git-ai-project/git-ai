@@ -2739,7 +2739,7 @@ fn daemon_checkpoint_initial_base_does_not_fall_back_to_processing_time_head() {
     let mut file = repo.filename("captured-before-initial-commit.txt");
     file.assert_committed_lines(lines!["existing after capture".unattributed_human(),]);
     let processing_time_working_log = repo.current_working_logs();
-    fs::remove_dir_all(&processing_time_working_log.dir).unwrap();
+    assert!(!processing_time_working_log.dir.exists());
 
     fs::write(
         &file_path,
@@ -2781,6 +2781,7 @@ fn daemon_checkpoint_initial_base_does_not_fall_back_to_processing_time_head() {
     .expect("sync.family should wait for checkpoint processing");
     assert!(sync.ok, "sync.family failed: {sync:?}");
 
+    assert!(!processing_time_working_log.dir.exists());
     let repository = find_repository_in_path(repo.path().to_str().unwrap()).unwrap();
     let initial_working_log = repository
         .storage
