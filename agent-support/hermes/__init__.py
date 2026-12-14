@@ -126,10 +126,19 @@ def _terminal_keys_child_by_task_id():
 
 
 def _terminal_record(task_id):
-    """The directory that `terminal` recorded, under the key that the installed
-    `terminal` tool uses: the session key of the call, which a gateway session
-    binds and the CLI does not, else the task id. A Hermes that keys a delegated
-    child by its own task id gets that key for the child."""
+    """The directory that `terminal` recorded for this call. A Hermes with
+    `tool_session_cwd` looks the record up under its own key rule. For an older
+    Hermes the plugin applies the rule of the installed `terminal` tool: the
+    session key of the call, which a gateway session binds and the CLI does
+    not, else the task id. A Hermes that keys a delegated child by its own task
+    id gets that key for the child."""
+    try:
+        from tools.terminal_tool import tool_session_cwd
+    except ImportError:
+        pass
+    else:
+        return tool_session_cwd(task_id)
+
     from tools.approval_context import get_current_session_key
     from tools.terminal_tool import get_session_cwd
 

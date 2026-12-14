@@ -764,6 +764,12 @@ mod plugin_cwd {
         assert_delegated_child_terminal_call_is_ai("session_key", SESSION_KEY, SESSION_KEY);
     }
 
+    #[test]
+    fn test_hermes_plugin_sends_the_task_id_directory_of_a_delegated_child_terminal_call_where_hermes_looks_up_the_record()
+     {
+        assert_delegated_child_terminal_call_is_ai("tool_session_cwd", SESSION_KEY, TASK_ID);
+    }
+
     /// One `terminal` call of a top-level agent in a gateway session, where the
     /// delegation helper of Hermes is `delegation_helper`. The record under the
     /// session key holds the repository and the record under the task id holds

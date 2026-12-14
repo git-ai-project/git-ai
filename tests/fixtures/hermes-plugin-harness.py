@@ -14,7 +14,8 @@ The spec holds:
            and `tools.approval_context` raise
   terminal_rule  optional: the key rule of the stubbed `terminal` tool.
            "per_child" (default) is `terminal_tool_of_v0_23`, "session_key"
-           is `terminal_tool_of_v0_22`
+           is `terminal_tool_of_v0_22`, "tool_session_cwd" is
+           `terminal_tool_of_v1_0` with the `tool_session_cwd` lookup
   delegated_child  optional: true marks the calls as those of a delegated
            child, which inherits the session key of its parent
   delegation_helper  optional: how `agent.delegation_context` behaves.
@@ -87,6 +88,27 @@ def terminal_tool_of_v0_22(task_id=None):
     return get_current_session_key(default="") or (task_id or "")
 
 
+def session_cwd_key_of_v1_0(task_id):
+    """The key rule at Hermes v1.0.4, in `session_cwd_key` outside the tool: a
+    delegated child keys its cwd record by its own task id."""
+    session_key = get_current_session_key(default="")
+    from agent.delegation_context import is_delegated_child_context
+
+    if is_delegated_child_context():
+        return task_id or session_key
+    return session_key or task_id or ""
+
+
+def tool_session_cwd(task_id):
+    return get_session_cwd(session_cwd_key_of_v1_0(task_id))
+
+
+def terminal_tool_of_v1_0(task_id=None):
+    """The `terminal` tool at Hermes v1.0.4 calls `session_cwd_key`, so its own
+    code names no delegation helper."""
+    return session_cwd_key_of_v1_0(task_id)
+
+
 def authoritative_workspace_root(task_id="default"):
     if spec["helper"] == "raises":
         raise RuntimeError("helper failed")
@@ -104,11 +126,16 @@ def stub_module(name, **members):
 
 
 stub_module("tools", __path__=[])
+terminal_rule = spec.get("terminal_rule", "per_child")
 terminal_tool = {
     "per_child": terminal_tool_of_v0_23,
     "session_key": terminal_tool_of_v0_22,
-}[spec.get("terminal_rule", "per_child")]
-stub_module("tools.terminal_tool", get_session_cwd=get_session_cwd, terminal_tool=terminal_tool)
+    "tool_session_cwd": terminal_tool_of_v1_0,
+}[terminal_rule]
+terminal_members = {"get_session_cwd": get_session_cwd, "terminal_tool": terminal_tool}
+if terminal_rule == "tool_session_cwd":
+    terminal_members["tool_session_cwd"] = tool_session_cwd
+stub_module("tools.terminal_tool", **terminal_members)
 stub_module("tools.approval_context", get_current_session_key=get_current_session_key)
 stub_module("agent", __path__=[])
 if spec.get("delegation_helper") == "missing":
