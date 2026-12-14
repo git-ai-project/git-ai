@@ -189,15 +189,21 @@ fn ensure_daemon_running_attached(timeout: Duration) -> Result<DaemonConfig, Str
 
     #[cfg(windows)]
     {
-        spawn_daemon_run_detached(&config)?;
+        let mut launcher = spawn_daemon_run_detached(&config)?;
         if wait_for_daemon_up(&config, timeout) {
             return Ok(config);
         }
+        let launcher_outcome = match launcher.try_wait() {
+            Ok(Some(status)) => status.to_string(),
+            Ok(None) => "still running".to_string(),
+            Err(error) => format!("could not read exit status: {error}"),
+        };
         Err(format!(
-            "timed out after {:?} waiting for daemon sockets {} and {}",
+            "timed out after {:?} waiting for daemon sockets {} and {}; PowerShell launcher: {}",
             timeout,
             config.control_socket_path.display(),
-            config.trace_socket_path.display()
+            config.trace_socket_path.display(),
+            launcher_outcome,
         ))
     }
 }
@@ -382,7 +388,7 @@ fn powershell_single_quote_literal(value: &OsStr) -> String {
 }
 
 #[cfg(any(windows, not(any(test, feature = "test-support"))))]
-fn spawn_daemon_run_detached(config: &DaemonConfig) -> Result<(), String> {
+fn spawn_daemon_run_detached(config: &DaemonConfig) -> Result<std::process::Child, String> {
     // Use current_git_ai_exe() instead of current_exe() to resolve through
     // symlinks. When the current exe is the git shim (e.g. ~/.local/bin/git),
     // current_exe() would spawn `git daemon run` which re-enters handle_git()
@@ -393,7 +399,7 @@ fn spawn_daemon_run_detached(config: &DaemonConfig) -> Result<(), String> {
     #[cfg(windows)]
     {
         let script = format!(
-            "Start-Process -FilePath {} -ArgumentList @('bg','run') -WorkingDirectory {} -WindowStyle Hidden",
+            "Start-Process -FilePath {} -ArgumentList @('bg','run') -WorkingDirectory {} -WindowStyle Hidden -ErrorAction Stop",
             powershell_single_quote_literal(exe.as_os_str()),
             powershell_single_quote_literal(Path::new(&runtime_dir).as_os_str())
         );
@@ -418,14 +424,14 @@ fn spawn_daemon_run_detached(config: &DaemonConfig) -> Result<(), String> {
             CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
         child.creation_flags(preferred_flags);
         match child.spawn() {
-            Ok(_) => Ok(()),
+            Ok(launcher) => Ok(launcher),
             Err(preferred_err) => {
                 tracing::debug!(
                     "detached daemon spawn with CREATE_BREAKAWAY_FROM_JOB failed, retrying without it: {}",
                     preferred_err
                 );
                 child.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
-                child.spawn().map(|_| ()).map_err(|fallback_err| {
+                child.spawn().map_err(|fallback_err| {
                     format!(
                         "failed to spawn detached daemon with flags {:#x}: {}; retry without CREATE_BREAKAWAY_FROM_JOB also failed: {}",
                         preferred_flags, preferred_err, fallback_err
@@ -455,7 +461,7 @@ fn spawn_daemon_run_detached(config: &DaemonConfig) -> Result<(), String> {
         // A daemon that inherits this would route "bg run" to the git proxy instead
         // of starting as a daemon.
         child.env_remove("GIT_AI");
-        child.spawn().map(|_| ()).map_err(|e| e.to_string())
+        child.spawn().map_err(|e| e.to_string())
     }
 }
 
