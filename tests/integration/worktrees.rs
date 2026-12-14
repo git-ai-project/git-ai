@@ -477,6 +477,54 @@ crate::worktree_test_wrappers! {
     }
 }
 
+#[test]
+fn cross_worktree_update_ref_migrates_pending_working_log() {
+    let repo = crate::repos::test_repo::TestRepo::new();
+    let mut seed = repo.filename("seed.txt");
+    seed.set_contents(crate::lines!["seed".human()]);
+    repo.stage_all_and_commit("initial").unwrap();
+
+    seed.assert_committed_lines(crate::lines!["seed".human()]);
+
+    let worktrees = tempfile::tempdir().unwrap();
+    let linked_wt = worktrees.path().join("linked");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feature",
+        linked_wt.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    let file_path = linked_wt.join("ai.txt");
+    fs::write(&file_path, "AI line\n").unwrap();
+    repo.git_ai_from_working_dir(&linked_wt, &["checkpoint", "mock_ai", "ai.txt"])
+        .unwrap();
+    repo.sync_daemon();
+
+    repo.git(&["commit", "--allow-empty", "-m", "destination"])
+        .unwrap();
+    seed.assert_committed_lines(crate::lines!["seed".human()]);
+    let destination = repo.git(&["rev-parse", "HEAD"]).unwrap().trim().to_string();
+    repo.git(&["update-ref", "refs/heads/feature", &destination])
+        .unwrap();
+    repo.sync_daemon();
+
+    repo.git_from_working_dir(&linked_wt, &["add", "ai.txt"])
+        .unwrap();
+    repo.git_from_working_dir(&linked_wt, &["commit", "-qm", "result"])
+        .unwrap();
+
+    let stats = repo
+        .git_ai_from_working_dir(&linked_wt, &["stats", "HEAD", "--json"])
+        .unwrap();
+    let start = stats.find('{').unwrap();
+    let end = stats.rfind('}').unwrap();
+    let stats: CommitStats = serde_json::from_str(&stats[start..=end]).unwrap();
+    assert_eq!((stats.ai_additions, stats.human_additions), (1, 0));
+}
+
 // ── Linked-worktree checkpoint routing ──────────────────────────────────────
 //
 // These tests reproduce the bug where an agent whose CWD is the *main* repo
