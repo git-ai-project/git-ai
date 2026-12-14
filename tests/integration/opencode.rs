@@ -28,7 +28,7 @@ fn test_replayed_claude_hook_does_not_override_opencode_attribution() {
     fs::copy(opencode_sqlite_fixture_path().join("opencode.db"), &db_path).unwrap();
     let session_id = "ses_fixture_oc_1";
     {
-        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let conn = git_ai::sqlite::open_with_memory_limits(&db_path).unwrap();
         conn.execute(
             "UPDATE message SET session_id = ?1, data = replace(data, 'gpt-5', 'claude-opus-5.5')",
             [session_id],
