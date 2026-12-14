@@ -33,17 +33,50 @@ impl GitHubCopilotInstaller {
     }
 
     fn is_github_copilot_checkpoint_command(cmd: &str) -> bool {
-        cmd.contains("git-ai checkpoint github-copilot")
-            || (cmd.contains("git-ai")
-                && cmd.contains("checkpoint")
-                && cmd.contains("github-copilot"))
+        let suffix = format!(" {GITHUB_COPILOT_CHECKPOINT_CMD}");
+        let Some(executable) = cmd.trim().strip_suffix(&suffix) else {
+            return false;
+        };
+        let executable = executable.strip_prefix("& ").unwrap_or(executable);
+        let is_git_ai = |path: &str| {
+            matches!(
+                path.rsplit(['/', '\\']).next(),
+                Some("git-ai" | "git-ai.exe")
+            )
+        };
+        if let Some(quoted) = executable
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+        {
+            let shell_path = quoted.replace("'\\''", "'");
+            let powershell_path = quoted.replace("''", "'");
+            return (is_git_ai(&shell_path) && executable == Self::shell_quote_path(&shell_path))
+                || (is_git_ai(&powershell_path)
+                    && executable == format!("'{}'", powershell_path.replace('\'', "''")));
+        }
+        is_git_ai(executable)
+            && (executable == Self::shell_quote_path(executable)
+                || (executable.as_bytes().get(1) == Some(&b':')
+                    && executable
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_./:\\ ".contains(c))))
     }
 
     fn is_github_copilot_checkpoint_hook(hook: &Value) -> bool {
-        ["command", "powershell"]
+        let mut commands = ["command", "powershell"]
             .iter()
-            .filter_map(|field| hook.get(*field).and_then(|value| value.as_str()))
-            .any(Self::is_github_copilot_checkpoint_command)
+            .filter_map(|field| hook.get(*field));
+        hook.get("bash").is_none()
+            && hook.get("exec").is_none()
+            && commands.next().is_some_and(|first| {
+                first
+                    .as_str()
+                    .is_some_and(Self::is_github_copilot_checkpoint_command)
+            })
+            && commands.all(|cmd| {
+                cmd.as_str()
+                    .is_some_and(Self::is_github_copilot_checkpoint_command)
+            })
     }
 
     fn shell_quote_path(path: &str) -> String {

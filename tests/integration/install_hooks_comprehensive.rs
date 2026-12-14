@@ -247,6 +247,10 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     fs::create_dir_all(&dir).unwrap();
     let path = dir.join("git-ai.json");
     let custom_hook = json!({"type": "command", "command": "echo keep-me"});
+    let chained_hook = json!({
+        "type": "command",
+        "command": "git-ai checkpoint github-copilot --hook-input stdin && echo keep-me"
+    });
     let managed_hook = json!({
         "type": "command",
         "command": "git-ai checkpoint github-copilot --hook-input stdin",
@@ -257,7 +261,7 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     let original = json!({"hooks": {
         "PreToolUse": [legacy_managed_hook, custom_hook],
         "PostToolUse": [managed_hook],
-        "postToolUse": [managed_hook, managed_hook]
+        "postToolUse": [managed_hook, managed_hook, chained_hook]
     }});
     fs::write(&path, original.to_string()).unwrap();
 
@@ -269,10 +273,11 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     assert!(!hooks.contains_key("PostToolUse"));
     for event in ["preToolUse", "postToolUse"] {
         let entries = hooks[event].as_array().unwrap();
-        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.len(), if event == "preToolUse" { 1 } else { 2 });
         assert_eq!(entries[0]["timeoutSec"], 15);
     }
     assert!(hooks["preToolUse"][0].get("matcher").is_none());
+    assert_eq!(hooks["postToolUse"][1], chained_hook);
 
     let stdout = repo.git_ai(&["install-hooks"]).unwrap();
     assert!(stdout.contains("GitHub Copilot: Hooks already up to date"));
@@ -284,9 +289,8 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     repo.git_ai(&["uninstall-hooks"]).unwrap();
     let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(config["hooks"]["PreToolUse"], json!([custom_hook]));
-    for event in ["preToolUse", "postToolUse"] {
-        assert_eq!(config["hooks"][event], json!([]));
-    }
+    assert_eq!(config["hooks"]["preToolUse"], json!([]));
+    assert_eq!(config["hooks"]["postToolUse"], json!([chained_hook]));
 }
 
 #[test]
