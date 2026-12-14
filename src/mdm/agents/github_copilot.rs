@@ -10,8 +10,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const GITHUB_COPILOT_PRE_TOOL_CMD: &str = "checkpoint github-copilot --hook-input stdin";
-const GITHUB_COPILOT_POST_TOOL_CMD: &str = "checkpoint github-copilot --hook-input stdin";
+const GITHUB_COPILOT_CHECKPOINT_CMD: &str = "checkpoint github-copilot --hook-input stdin";
+const TOOL_EVENTS: [(&str, &str); 2] =
+    [("preToolUse", "PreToolUse"), ("postToolUse", "PostToolUse")];
 
 pub struct GitHubCopilotInstaller;
 
@@ -159,47 +160,33 @@ impl HookInstaller for GitHubCopilotInstaller {
         let content = fs::read_to_string(&hooks_path)?;
         let existing: Value = serde_json::from_str(&content).unwrap_or_else(|_| json!({}));
 
-        let pre_desired = Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_PRE_TOOL_CMD);
-        let post_desired = Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_POST_TOOL_CMD);
+        let desired_hook =
+            Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_CHECKPOINT_CMD);
+        let managed_hooks = |name: &str| {
+            existing["hooks"][name]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|hook| Self::is_github_copilot_checkpoint_hook(hook))
+        };
 
-        let has_pre_installed = existing
-            .get("hooks")
-            .and_then(|h| h.get("PreToolUse"))
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().any(Self::is_github_copilot_checkpoint_hook))
-            .unwrap_or(false);
-
-        let has_post_installed = existing
-            .get("hooks")
-            .and_then(|h| h.get("PostToolUse"))
-            .and_then(|v| v.as_array())
-            .map(|arr| arr.iter().any(Self::is_github_copilot_checkpoint_hook))
-            .unwrap_or(false);
-
-        let has_pre_up_to_date = existing
-            .get("hooks")
-            .and_then(|h| h.get("PreToolUse"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .any(|hook| Self::hook_has_desired_command(hook, &pre_desired))
-            })
-            .unwrap_or(false);
-
-        let has_post_up_to_date = existing
-            .get("hooks")
-            .and_then(|h| h.get("PostToolUse"))
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .any(|hook| Self::hook_has_desired_command(hook, &post_desired))
-            })
-            .unwrap_or(false);
+        let hooks_installed = TOOL_EVENTS.iter().any(|(event, legacy)| {
+            managed_hooks(event).next().is_some() || managed_hooks(legacy).next().is_some()
+        });
+        let hooks_up_to_date = existing.get("version").is_some()
+            && TOOL_EVENTS.iter().all(|(event, legacy)| {
+                let mut current = managed_hooks(event);
+                current
+                    .next()
+                    .is_some_and(|hook| Self::hook_has_desired_command(hook, &desired_hook))
+                    && current.next().is_none()
+                    && managed_hooks(legacy).next().is_none()
+            });
 
         Ok(HookCheckResult {
             tool_installed: true,
-            hooks_installed: has_pre_installed || has_post_installed,
-            hooks_up_to_date: has_pre_up_to_date && has_post_up_to_date,
+            hooks_installed,
+            hooks_up_to_date,
         })
     }
 
@@ -226,89 +213,59 @@ impl HookInstaller for GitHubCopilotInstaller {
             serde_json::from_str(&existing_content)?
         };
 
-        let desired: Value = json!({
-            "hooks": {
-                "PreToolUse": [
-                    Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_PRE_TOOL_CMD)
-                ],
-                "PostToolUse": [
-                    Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_POST_TOOL_CMD)
-                ]
-            }
-        });
+        let desired_hook =
+            Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_CHECKPOINT_CMD);
 
         let mut merged = existing.clone();
         if !merged.is_object() {
             merged = json!({});
         }
 
-        let mut hooks_obj = match merged.get("hooks") {
-            Some(v) if v.is_object() => v.clone(),
-            Some(_) => json!({}),
-            None => json!({}),
-        };
+        let mut hooks = merged["hooks"].as_object().cloned().unwrap_or_default();
+        for (event, legacy) in TOOL_EVENTS {
+            let mut migrated_hook = None;
+            if let Some(legacy_hooks) = hooks.get_mut(legacy).and_then(Value::as_array_mut) {
+                legacy_hooks.retain(|hook| {
+                    if Self::is_github_copilot_checkpoint_hook(hook) {
+                        migrated_hook.get_or_insert_with(|| hook.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if migrated_hook.is_some() && legacy_hooks.is_empty() {
+                    hooks.remove(legacy);
+                }
+            }
 
-        for hook_name in &["PreToolUse", "PostToolUse"] {
-            let desired_hook = desired
-                .get("hooks")
-                .and_then(|h| h.get(*hook_name))
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .cloned();
-            let Some(desired_hook) = desired_hook else {
-                continue;
-            };
-
-            let mut existing_hooks = hooks_obj
-                .get(*hook_name)
-                .and_then(|v| v.as_array())
+            let mut current = hooks
+                .get(event)
+                .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-
-            let mut found_idx = None;
-            let mut needs_update = false;
-
-            for (idx, existing_hook) in existing_hooks.iter().enumerate() {
-                if Self::is_github_copilot_checkpoint_hook(existing_hook) && found_idx.is_none() {
-                    found_idx = Some(idx);
-                    if !Self::hook_has_desired_command(existing_hook, &desired_hook) {
-                        needs_update = true;
-                    }
+            let mut found = false;
+            current.retain_mut(|hook| {
+                if !Self::is_github_copilot_checkpoint_hook(hook) {
+                    return true;
                 }
-            }
-
-            match found_idx {
-                Some(idx) => {
-                    if needs_update {
-                        existing_hooks[idx] =
-                            Self::merge_checkpoint_hook(&existing_hooks[idx], &desired_hook);
-                    }
-
-                    let keep_idx = idx;
-                    let mut current_idx = 0;
-                    existing_hooks.retain(|hook| {
-                        if current_idx == keep_idx {
-                            current_idx += 1;
-                            true
-                        } else if Self::is_github_copilot_checkpoint_hook(hook) {
-                            current_idx += 1;
-                            false
-                        } else {
-                            current_idx += 1;
-                            true
-                        }
-                    });
+                if found {
+                    return false;
                 }
-                None => existing_hooks.push(desired_hook.clone()),
+                found = true;
+                *hook = Self::merge_checkpoint_hook(hook, &desired_hook);
+                true
+            });
+            if !found {
+                current.push(match migrated_hook {
+                    Some(hook) => Self::merge_checkpoint_hook(&hook, &desired_hook),
+                    None => desired_hook.clone(),
+                });
             }
-
-            if let Some(obj) = hooks_obj.as_object_mut() {
-                obj.insert(hook_name.to_string(), Value::Array(existing_hooks));
-            }
+            hooks.insert(event.to_string(), Value::Array(current));
         }
-
-        if let Some(root) = merged.as_object_mut() {
-            root.insert("hooks".to_string(), hooks_obj);
+        merged["hooks"] = Value::Object(hooks);
+        if merged.get("version").is_none() {
+            merged["version"] = json!(1);
         }
 
         if !dry_run {
@@ -361,9 +318,11 @@ impl HookInstaller for GitHubCopilotInstaller {
 
         let mut changed = false;
 
-        for hook_name in &["PreToolUse", "PostToolUse"] {
-            if let Some(hooks_array) = hooks_obj.get_mut(*hook_name).and_then(|v| v.as_array_mut())
-            {
+        for hook_name in TOOL_EVENTS
+            .into_iter()
+            .flat_map(|(event, legacy)| [event, legacy])
+        {
+            if let Some(hooks_array) = hooks_obj.get_mut(hook_name).and_then(|v| v.as_array_mut()) {
                 let original_len = hooks_array.len();
                 hooks_array.retain(|hook| !Self::is_github_copilot_checkpoint_hook(hook));
                 if hooks_array.len() != original_len {
@@ -463,12 +422,12 @@ mod tests {
 
             let pre = content
                 .get("hooks")
-                .and_then(|h| h.get("PreToolUse"))
+                .and_then(|h| h.get("preToolUse"))
                 .and_then(|v| v.as_array())
                 .unwrap();
             let post = content
                 .get("hooks")
-                .and_then(|h| h.get("PostToolUse"))
+                .and_then(|h| h.get("postToolUse"))
                 .and_then(|v| v.as_array())
                 .unwrap();
 
@@ -499,7 +458,7 @@ mod tests {
             let hooks_path = home.join(".copilot").join("hooks").join("git-ai.json");
             let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
                 .expect("valid json");
-            let pre_hook = &content["hooks"]["PreToolUse"][0];
+            let pre_hook = &content["hooks"]["preToolUse"][0];
 
             assert_eq!(
                 pre_hook.get("command").and_then(|v| v.as_str()),
@@ -556,13 +515,15 @@ mod tests {
 
             let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
                 .expect("valid json");
-            let pre = content["hooks"]["PreToolUse"].as_array().unwrap();
-            let post = content["hooks"]["PostToolUse"].as_array().unwrap();
+            let legacy_pre = content["hooks"]["PreToolUse"].as_array().unwrap();
+            let pre = content["hooks"]["preToolUse"].as_array().unwrap();
+            let post = content["hooks"]["postToolUse"].as_array().unwrap();
 
-            assert_eq!(pre.len(), 2);
-            assert_eq!(pre[0]["command"], "echo keep-me");
+            assert_eq!(legacy_pre.len(), 1);
+            assert_eq!(legacy_pre[0]["command"], "echo keep-me");
+            assert_eq!(pre.len(), 1);
             assert_eq!(post.len(), 1);
-            for hook in [&pre[1], &post[0]] {
+            for hook in [&pre[0], &post[0]] {
                 assert_eq!(hook["matcher"], "Edit|Write");
                 assert_eq!(hook["timeoutSec"], 15);
                 assert_eq!(
@@ -676,12 +637,12 @@ mod tests {
 
             let pre = content
                 .get("hooks")
-                .and_then(|h| h.get("PreToolUse"))
+                .and_then(|h| h.get("preToolUse"))
                 .and_then(|v| v.as_array())
                 .unwrap();
             let post = content
                 .get("hooks")
-                .and_then(|h| h.get("PostToolUse"))
+                .and_then(|h| h.get("postToolUse"))
                 .and_then(|v| v.as_array())
                 .unwrap();
 
@@ -710,8 +671,8 @@ mod tests {
                 .expect("valid json");
             let hooks = content.get("hooks").and_then(|v| v.as_object());
             assert!(hooks.is_some());
-            assert!(hooks.unwrap().contains_key("PreToolUse"));
-            assert!(hooks.unwrap().contains_key("PostToolUse"));
+            assert!(hooks.unwrap().contains_key("preToolUse"));
+            assert!(hooks.unwrap().contains_key("postToolUse"));
         });
     }
 

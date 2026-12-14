@@ -7,6 +7,7 @@ use crate::repos::test_repo::{DaemonTestScope, TestRepo, get_binary_path};
 use git_ai::commands::install_hooks::{
     InstallResult, InstallStatus, run, run_uninstall, to_hashmap,
 };
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
@@ -220,6 +221,70 @@ fn test_to_hashmap_all_statuses() {
 // ==============================================================================
 // Argument Parsing Tests
 // ==============================================================================
+
+#[test]
+fn copilot_camelcase_install_hooks_creates_current_events() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = repo.test_home_path().join(".copilot/hooks");
+    fs::create_dir_all(&dir).unwrap();
+
+    repo.git_ai(&["install-hooks"]).unwrap();
+
+    let config: Value =
+        serde_json::from_str(&fs::read_to_string(dir.join("git-ai.json")).unwrap()).unwrap();
+    let hooks = config["hooks"].as_object().unwrap();
+    assert_eq!(
+        hooks.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["postToolUse", "preToolUse"]
+    );
+    assert_eq!(config["version"], 1);
+}
+
+#[test]
+fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = repo.test_home_path().join(".copilot/hooks");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("git-ai.json");
+    let custom_hook = json!({"type": "command", "command": "echo keep-me"});
+    let managed_hook = json!({
+        "type": "command",
+        "command": "git-ai checkpoint github-copilot --hook-input stdin",
+        "timeoutSec": 15
+    });
+    let original = json!({"hooks": {
+        "PreToolUse": [managed_hook, custom_hook],
+        "PostToolUse": [managed_hook],
+        "postToolUse": [managed_hook, managed_hook]
+    }});
+    fs::write(&path, original.to_string()).unwrap();
+
+    repo.git_ai(&["install-hooks"]).unwrap();
+    let migrated = fs::read_to_string(&path).unwrap();
+    let config: Value = serde_json::from_str(&migrated).unwrap();
+    let hooks = config["hooks"].as_object().unwrap();
+    assert_eq!(hooks["PreToolUse"], json!([custom_hook]));
+    assert!(!hooks.contains_key("PostToolUse"));
+    for event in ["preToolUse", "postToolUse"] {
+        let entries = hooks[event].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["timeoutSec"], 15);
+    }
+
+    let stdout = repo.git_ai(&["install-hooks"]).unwrap();
+    assert!(stdout.contains("GitHub Copilot: Hooks already up to date"));
+    assert_eq!(fs::read_to_string(&path).unwrap(), migrated);
+
+    let mut mixed = config;
+    mixed["hooks"]["PreToolUse"] = json!([custom_hook, managed_hook]);
+    fs::write(&path, mixed.to_string()).unwrap();
+    repo.git_ai(&["uninstall-hooks"]).unwrap();
+    let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(config["hooks"]["PreToolUse"], json!([custom_hook]));
+    for event in ["preToolUse", "postToolUse"] {
+        assert_eq!(config["hooks"][event], json!([]));
+    }
+}
 
 #[test]
 fn plain_install_hooks_preserves_the_invoking_user_home() {
