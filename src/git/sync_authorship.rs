@@ -67,41 +67,166 @@ pub fn fetch_remote_from_args(
     })
 }
 
+/// The daemon only sees saved Git configuration. If the triggering push
+/// changed routing, its destination (or repository policy) may be different.
+pub(crate) fn overrides_push_destination(parsed: &ParsedGitInvocation) -> bool {
+    let mut args = parsed.global_args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let option = match arg {
+            "-c" | "--config-env" => args.next(),
+            _ => arg
+                .strip_prefix("-c")
+                .or_else(|| arg.strip_prefix("--config-env=")),
+        };
+        let Some(option) = option else { continue };
+        // --config-env splits on the last '=' (the key can contain '=').
+        let key = if arg.starts_with("--config-env") {
+            option.rsplit_once('=')
+        } else {
+            option.split_once('=')
+        }
+        .map_or(option, |(key, _)| key)
+        .trim();
+        let Some((section, rest)) = key.split_once('.') else {
+            continue;
+        };
+        let field = rest.rsplit('.').next().unwrap_or_default();
+        let selector = key.eq_ignore_ascii_case("remote.pushdefault")
+            || (section.eq_ignore_ascii_case("branch")
+                && (field.eq_ignore_ascii_case("pushremote")
+                    || field.eq_ignore_ascii_case("remote")));
+        if selector && !explicit_push_remote(&parsed.command_args).is_some_and(is_remote_name) {
+            return true;
+        }
+        if ["url", "alias", "include", "includeif"]
+            .iter()
+            .any(|s| section.eq_ignore_ascii_case(s))
+            || (section.eq_ignore_ascii_case("remote")
+                && ["url", "pushurl", "vcs", "mirror", "push"]
+                    .iter()
+                    .any(|s| field.eq_ignore_ascii_case(s)))
+            || key.eq_ignore_ascii_case("core.worktree")
+            || key.eq_ignore_ascii_case("extensions.worktreeconfig")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_remote_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['-', '.', '/'])
+        && !name.contains([':', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
+// In a successful push the first positional is the repository, even when
+// it looks like a refspec or an unknown insteadOf alias. It overrides --repo.
+// Never substitute the upstream for an explicit (possibly excluded) target.
+fn explicit_push_remote(args: &[String]) -> Option<&str> {
+    let mut args = args.iter().map(String::as_str);
+    let mut remote = None;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().or(remote);
+        } else if let Some(flag) = arg.strip_prefix("--") {
+            // Git accepts unambiguous long-option prefixes.
+            let (name, value) = flag
+                .split_once('=')
+                .map_or((flag, None), |(k, v)| (k, Some(v)));
+            if "repo".starts_with(name) {
+                remote = value.or_else(|| args.next());
+            } else if "no-repo".starts_with(name) && name.starts_with("no-") {
+                remote = None;
+            } else if value.is_none()
+                && ["push-option", "receive-pack", "exec", "recurse-submodules"]
+                    .iter()
+                    .any(|option| option.starts_with(name))
+            {
+                args.next();
+            }
+        } else if arg.starts_with('-') {
+            if arg.split_once('o').is_some_and(|(_, v)| v.is_empty()) {
+                args.next(); // -o or a short-option group ending in -o
+            }
+        } else {
+            return Some(arg);
+        }
+    }
+    remote
+}
+
+// An unborn HEAD has no %(push:remotename), but e.g. --all can
+// still push other branches. Ask Git so onbranch includes take effect.
+fn unborn_push_remote(repository: &Repository, branch: &str) -> Option<String> {
+    let mut args = repository.global_args_for_exec();
+    args.extend(["config", "--includes", "--null", "--get-regexp"].map(String::from));
+    args.push(format!(
+        r"^(branch\.{}\.(pushremote|remote)|remote\.(pushdefault|.+\.url))$",
+        regex::escape(branch)
+    ));
+    let output = exec_git(&args).ok()?;
+    let config = std::str::from_utf8(&output.stdout).ok()?;
+    // Git uses the last value of each key. An empty value must not
+    // authorize falling back to a lower-priority destination.
+    let value = |key: &str| {
+        config.rsplit_terminator('\0').find_map(|record| {
+            let (name, value) = record.split_once('\n').unwrap_or((record, ""));
+            (name == key).then_some(value)
+        })
+    };
+    let name = value(&format!("branch.{branch}.pushremote"))
+        .or_else(|| value("remote.pushdefault"))
+        .or_else(|| value(&format!("branch.{branch}.remote")))?;
+    // Only a configured name, never a literal destination or guessed origin.
+    if !is_remote_name(name) || value(&format!("remote.{name}.url"))?.trim().is_empty() {
+        return None;
+    }
+    Some(name.to_owned())
+}
+
 pub fn push_remote_from_args(
     repository: &Repository,
     parsed_args: &ParsedGitInvocation,
 ) -> Result<String, GitAiError> {
-    let remotes = repository.remotes().ok();
-    let remote_names: Vec<String> = remotes
-        .as_ref()
-        .map(|r| {
-            (0..r.len())
-                .filter_map(|i| r.get(i).map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let specified_remote =
-        extract_repository_arg_from_args(&parsed_args.command_args).or_else(|| {
-            parsed_args
-                .command_args
-                .iter()
-                .find(|a| remote_names.iter().any(|r| r == *a))
-                .cloned()
-        });
-
-    let remote = specified_remote
-        .or_else(|| repository.upstream_remote().ok().flatten())
-        .or_else(|| repository.get_default_remote().ok().flatten());
-
-    remote.map(|r| r.to_string()).ok_or_else(|| {
-        GitAiError::Generic(
-            "Could not determine a remote for push operation. \
-                 No remote was specified in args, no upstream is configured, \
-                 and no default remote was found."
-                .to_string(),
-        )
-    })
+    let remote = if let Some(remote) = explicit_push_remote(&parsed_args.command_args) {
+        Some(remote.to_owned())
+    } else {
+        // Ask Git for the branch's actual push remote, including pushRemote,
+        // remote.pushDefault and conditional includes, not just the upstream.
+        match repository.policy_branch()?.as_deref() {
+            Some(branch) if branch.starts_with("refs/heads/") => {
+                let mut args = repository.global_args_for_exec();
+                args.extend(
+                    [
+                        "for-each-ref",
+                        "--count=1",
+                        "--format=%(refname)%00%(push:remotename)",
+                        "--",
+                        branch,
+                    ]
+                    .map(str::to_owned),
+                );
+                let output = String::from_utf8(exec_git(&args)?.stdout)?;
+                // A prefix can match an unborn branch's descendant.
+                let Some(name) = output
+                    .trim_end_matches(['\r', '\n'])
+                    .strip_prefix(branch)
+                    .and_then(|s| s.strip_prefix('\0'))
+                else {
+                    return unborn_push_remote(repository, &branch["refs/heads/".len()..])
+                        .ok_or_else(|| GitAiError::Generic("Unknown notes push branch".into()));
+                };
+                (!name.is_empty()).then(|| name.to_owned())
+            }
+            _ => repository.config_get_str("remote.pushDefault")?,
+        }
+    };
+    remote
+        .or_else(|| repository.get_default_remote().ok().flatten())
+        .filter(|remote| !remote.is_empty() && !remote.starts_with('-'))
+        .ok_or_else(|| GitAiError::Generic("Could not determine the notes push destination".into()))
 }
 
 /// Try to fetch authorship notes from all remotes for source commits that are missing
@@ -325,13 +450,72 @@ fn is_missing_remote_notes_ref_error(error: &GitAiError) -> bool {
 /// even after a successful merge, so we retry the full cycle.
 const PUSH_NOTES_MAX_ATTEMPTS: usize = 3;
 
+// A matching origin must not authorize another remote or an alternate push URL.
+fn notes_push_allowed(repo: &Repository, remote: &str, before_fetch: bool) -> bool {
+    let config = crate::config::Config::fresh();
+    if !config.has_repository_filters() {
+        return true;
+    }
+    if config.invalid_repository_policy {
+        return false;
+    }
+    let Ok(git_config) = repo.policy_git_config() else {
+        return false;
+    };
+    let remotes = Repository::configured_remote_urls(&git_config, true);
+    let allowed = |url: &str| !url.trim().is_empty() && config.allows_url(url);
+    if !config.is_allowed_repository_with_remotes(Some(&remotes))
+        || !remotes.iter().any(|(name, _)| name == remote)
+        || remotes
+            .iter()
+            .any(|(name, url)| name == remote && !allowed(url))
+    {
+        return false;
+    }
+    if let Some(urls) = git_config.strings(format!("remote.{remote}.pushurl").as_str())
+        && !urls.iter().all(|url| allowed(&url.to_string()))
+    {
+        return false;
+    }
+
+    // With no configured rewrite, defer Git's lookup to the push boundary.
+    if before_fetch
+        && !git_config
+            .sections()
+            .any(|section| section.header().name().eq_ignore_ascii_case(b"url"))
+    {
+        return true;
+    }
+
+    // Let Git expand insteadOf/pushInsteadOf and include every destination.
+    // Fail closed when Git cannot resolve a configured remote (including literals).
+    let mut args = repo.global_args_for_exec();
+    args.extend(["remote", "get-url", "--push", "--all", "--", remote].map(String::from));
+    exec_git(&args).is_ok_and(|output| {
+        std::str::from_utf8(&output.stdout)
+            .is_ok_and(|urls| !urls.is_empty() && urls.lines().all(allowed))
+    })
+}
+
 // for use with post-push hook
 pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Result<(), GitAiError> {
+    push_notes(repository, remote_name).map(|_| ())
+}
+
+pub(crate) enum NotesPush {
+    Pushed,
+    Skipped(&'static str),
+}
+
+pub(crate) fn push_notes(
+    repository: &Repository,
+    remote_name: &str,
+) -> Result<NotesPush, GitAiError> {
     // Belt-and-suspenders: when the HTTP backend is active, notes are not stored
     // in refs/notes/ai so there is nothing to push.
     if crate::config::Config::get().notes_backend_kind() == crate::config::NotesBackendKind::Http {
         tracing::debug!("push_authorship_notes: skipping refs/notes/ai push (Http backend active)");
-        return Ok(());
+        return Ok(NotesPush::Skipped("HTTP notes backend"));
     }
 
     let mut last_error = None;
@@ -345,15 +529,23 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
             );
         }
 
+        if !notes_push_allowed(repository, remote_name, true) {
+            return Ok(NotesPush::Skipped("repository policy"));
+        }
         fetch_and_merge_tracking_notes(repository, remote_name);
 
+        // Both the policy and Git destinations can change during a slow
+        // fetch or retry. Never reuse the pre-fetch authorization to publish.
+        if !notes_push_allowed(repository, remote_name, false) {
+            return Ok(NotesPush::Skipped("repository policy"));
+        }
         // Push notes without force (requires fast-forward)
         let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
 
         tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
 
         match exec_git(&push_args) {
-            Ok(_) => return Ok(()),
+            Ok(_) => return Ok(NotesPush::Pushed),
             Err(e) => {
                 tracing::debug!("authorship push failed: {}", e);
                 if is_non_fast_forward_error(&e) && attempt + 1 < PUSH_NOTES_MAX_ATTEMPTS {
@@ -671,6 +863,118 @@ mod tests {
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
         assert!(args.contains(&"push".to_string()));
+    }
+
+    #[test]
+    fn implicit_push_on_unborn_head_never_guesses_origin() {
+        use crate::git::{cli_parser::parse_git_cli_args, test_utils::TmpRepo};
+        let repo = TmpRepo::new().unwrap();
+        repo.write_file("a", "local", false).unwrap();
+        repo.commit_all("existing branch").unwrap();
+        for name in ["origin", "other"] {
+            repo.git_command(&["config", &format!("remote.{name}.url"), name])
+                .unwrap();
+        }
+        let args = parse_git_cli_args(&["push".into(), "--all".into()]);
+        let remote = || push_remote_from_args(repo.gitai_repo(), &args);
+        assert_eq!(remote().unwrap(), "origin");
+        repo.git_command(&["config", "remote.pushDefault", "other"])
+            .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+        repo.git_command(&["symbolic-ref", "HEAD", "refs/heads/unborn"])
+            .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+        repo.git_command(&["config", "--unset", "remote.pushDefault"])
+            .unwrap();
+        assert!(remote().is_err());
+        // for-each-ref can also return a descendant of the missing branch.
+        repo.git_command(&["update-ref", "refs/heads/unborn/child", "main"])
+            .unwrap();
+        repo.git_command(&["config", "branch.unborn/child.pushRemote", "origin"])
+            .unwrap();
+        assert!(remote().is_err());
+        repo.git_command(&["config", "branch.unborn.remote", "other"])
+            .unwrap();
+        assert_eq!(remote().unwrap(), "other");
+    }
+
+    #[test]
+    fn implicit_push_on_unborn_head_uses_exact_branch_config_in_git_order() {
+        use crate::git::{cli_parser::parse_git_cli_args, test_utils::TmpRepo};
+        let repo = TmpRepo::new().unwrap();
+        repo.write_file("a", "local", false).unwrap();
+        repo.commit_all("existing branch").unwrap();
+        let config = |key: &str, value: &str| {
+            repo.git_command(&["config", key, value]).unwrap();
+        };
+        for name in ["upstream", "default", "preferred"] {
+            config(&format!("remote.{name}.url"), name);
+        }
+        let branch = "Topic.1+(a)/next";
+        repo.git_command(&["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")])
+            .unwrap();
+        let args = parse_git_cli_args(&["push".into(), "--all".into()]);
+        let remote = || push_remote_from_args(repo.gitai_repo(), &args);
+        config("branch.TopicX1a/next.pushRemote", "preferred");
+        config(&format!("branch.{branch}.remote"), "upstream");
+        assert_eq!(remote().unwrap(), "upstream");
+        config("remote.pushDefault", "default");
+        assert_eq!(remote().unwrap(), "default");
+        let key = format!("branch.{branch}.pushRemote");
+        config(&key, "upstream");
+        assert_eq!(remote().unwrap(), "upstream");
+        // The last value wins, even when set in an onbranch include.
+        config(&format!("includeIf.onbranch:{branch}.path"), "selected");
+        let include = |value: &str| {
+            repo.git_command(&["config", "--file", ".git/selected", &key, value])
+                .unwrap();
+        };
+        include("preferred");
+        assert_eq!(remote().unwrap(), "preferred");
+        for uncertain in ["", "-option", ".", "not-a-remote"] {
+            include(uncertain);
+            assert!(remote().is_err());
+        }
+    }
+
+    #[test]
+    fn push_destination_overrides_do_not_replay_caller_configuration() {
+        for (global, changes_routing) in [
+            ("-c Remote.PushDefault=backup", true),
+            ("-cbranch.feature.a.pushRemote=backup", true),
+            ("--config-env=branch.main.remote=DEST", true),
+            ("--config-env remote.backup.url=DEST", true),
+            ("--config-env=remote.name=x.pushurl=DEST", true),
+            ("-c url.other.pushInsteadOf=origin", true),
+            ("-c includeIf.onbranch:main.path=other", true),
+            ("-c alias.publish=push", true),
+            ("-C repo -c color.ui=false -c push.default=current", false),
+            (
+                "-c remote.origin.prune=true -c branch.main.rebase=true",
+                false,
+            ),
+        ] {
+            let mut args: Vec<_> = global.split_whitespace().map(String::from).collect();
+            args.push("push".into());
+            let parsed = crate::git::cli_parser::parse_git_cli_args(&args);
+            assert_eq!(overrides_push_destination(&parsed), changes_routing);
+        }
+    }
+
+    #[test]
+    fn push_destination_is_not_an_option_value_or_a_later_refspec() {
+        for (args, expected) in [
+            ("--repo=alias", Some("alias")),
+            ("--rep origin host:p HEAD:main", Some("host:p")),
+            ("-uo origin --push-option=q -- dest", Some("dest")),
+            ("--exec foo --recurse-submodules no u v", Some("u")),
+            ("--force-with-lease --signed -oopt a", Some("a")),
+            ("-o origin --tags", None),
+            ("--repo origin --no-repo", None),
+        ] {
+            let args: Vec<_> = args.split_whitespace().map(String::from).collect();
+            assert_eq!(explicit_push_remote(&args), expected);
+        }
     }
 
     #[test]

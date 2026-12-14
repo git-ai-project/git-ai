@@ -8426,25 +8426,477 @@ fn daemon_debug_logging_does_not_reupload_ureq_logs() {
 }
 
 #[test]
+fn config_updates_preserve_in_flight_daemon_reads() {
+    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    let reader = fs::File::open(&config).unwrap();
+    repo.patch_git_ai_config(|patch| patch.prompt_storage = Some("local".into()));
+    let old: serde_json::Value = serde_json::from_reader(reader).unwrap();
+    let new: serde_json::Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+    assert_eq!(old["prompt_storage"], "notes");
+    assert_eq!(new["prompt_storage"], "local");
+}
+
+#[test]
+fn repository_filter_blocks_new_notes_and_commit_metrics_after_config_change() {
+    let mut mock_api = MockApiServer::start();
+    let metrics_db = tempfile::tempdir().unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_API_BASE_URL", mock_api.base_url()),
+        ("GIT_AI_API_KEY", "test-api-key"),
+        ("GIT_AI_NOTES_BACKEND_KIND", "git_notes"),
+        (
+            "GIT_AI_TEST_METRICS_DB_PATH",
+            metrics_db.path().join("metrics").to_str().unwrap(),
+        ),
+    ]);
+    let public = "https://github.com/acme/public.git";
+    repo.git(&["remote", "add", "origin", public]).unwrap();
+    repo.git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://github.com/acme/private.git",
+    ])
+    .unwrap();
+    repo.git(&["config", "--add", "remote.upstream.url", public])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        r#"{"exclude_repositories":["git@github.com:acme/private"]}"#,
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "private\n").unwrap();
+    // One Codex hook edits two independent repos. Keep credit in the allowed one.
+    let allowed = TestRepo::new_with_daemon_env(&[]);
+    allowed.git(&["remote", "add", "origin", public]).unwrap();
+    fs::copy(
+        repo.test_home_path().join(".git-ai/config.json"),
+        allowed.test_home_path().join(".git-ai/config.json"),
+    )
+    .unwrap();
+    fs::write(allowed.path().join("file"), "public\n").unwrap();
+    let hook = json!({
+        "cwd": allowed.path(), "session_id": "mixed", "tool_use_id": "edit",
+        "hook_event_name": "PostToolUse", "tool_name": "apply_patch",
+        "tool_input": {"patch": format!("*** Add File: file\n+public\n*** Add File: {}\n+private\n", repo.path().join("file").display())}
+    });
+    let output = allowed
+        .git_ai_with_stdin(
+            &["checkpoint", "codex", "--hook-input", "stdin"],
+            hook.to_string().as_bytes(),
+        )
+        .unwrap();
+    assert!(output.lines().any(|line| line == "checkpoint_requests=1"));
+    allowed.stage_all_and_commit("public").unwrap();
+    allowed
+        .filename("file")
+        .assert_committed_lines(lines!["public".ai()]);
+    repo.git(&["add", "file"]).unwrap();
+    repo.git(&["commit", "-m", "private-commit-subject"])
+        .unwrap();
+    repo.sync_daemon();
+    repo.git_ai(&["await", "--timeout", "30"]).unwrap();
+    let uploads = serde_json::to_string(&mock_api.collect_requests()).unwrap();
+    assert!(!uploads.contains("private-commit-subject"));
+    assert!(repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).is_err());
+    repo.filename("file")
+        .assert_committed_lines(lines!["private".unattributed_human()]);
+}
+
+#[test]
+fn push_overrides_never_send_notes_to_the_saved_destination() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let backup = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(backup.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &origin]).unwrap();
+    repo.git_og(&["remote", "add", "backup", &other]).unwrap();
+    repo.git_og(&["config", "remote.pushDefault", "origin"])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"allow_repositories":[origin]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "test\n").unwrap();
+    repo.stage_all_and_commit("initial").unwrap();
+    let branch = repo.git_og(&["symbolic-ref", "HEAD"]).unwrap();
+    let branch = branch.trim();
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    let local = repo.git_og(&notes).unwrap();
+    for head in [branch, "refs/heads/unborn"] {
+        repo.git_og(&["symbolic-ref", "HEAD", head]).unwrap();
+        repo.git(&["-c", "remote.pushDefault=backup", "push", "--all"])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(
+            backup.git_og(&["rev-parse", branch]).unwrap(),
+            repo.git_og(&["rev-parse", branch]).unwrap()
+        );
+        assert!(backup.git_og(&notes).is_err());
+        assert!(
+            allowed.git_og(&notes).is_err(),
+            "sent notes to the wrong remote"
+        );
+    }
+    repo.git_with_env(
+        &[
+            "--config-env=remote.origin.pushurl=BACKUP",
+            "push",
+            "--all",
+            "origin",
+        ],
+        &[("BACKUP", &other)],
+        None,
+    )
+    .unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err());
+    assert!(backup.git_og(&notes).is_err());
+    repo.git_og(&["config", "alias.publish", "push --all"])
+        .unwrap();
+    repo.git(&["-c", "alias.publish=push --all backup", "publish"])
+        .unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err());
+    assert!(backup.git_og(&notes).is_err());
+    // Alias expansion hides global arguments from normalized command args.
+    repo.git_og(&[
+        "config",
+        "alias.publish",
+        "-c remote.pushDefault=backup push --all",
+    ])
+    .unwrap();
+    repo.git(&["publish"]).unwrap();
+    repo.sync_daemon();
+    assert!(allowed.git_og(&notes).is_err(), "alias redirected the push");
+    assert!(backup.git_og(&notes).is_err());
+    repo.git_og(&["config", "alias.publish", "push --all"])
+        .unwrap();
+    // An explicit remote beats a default selector, but not a URL override.
+    repo.git(&["-c", "remote.pushDefault=backup", "push", "--all", "origin"])
+        .unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+    allowed
+        .git_og(&["update-ref", "-d", "refs/notes/ai"])
+        .unwrap();
+    repo.git(&[
+        "-c",
+        "color.ui=false",
+        "-c",
+        "push.default=current",
+        "publish",
+    ])
+    .unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+}
+
+#[test]
+fn repository_exclusions_follow_nested_onbranch_fetch_urls() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let denied = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(denied.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &origin]).unwrap();
+    repo.git_og(&["config", "remote.origin.pushurl", &origin])
+        .unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"exclude_repositories":[other]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "test\n").unwrap();
+    repo.stage_all_and_commit("initial").unwrap();
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    let local = repo.git_og(&notes).unwrap();
+    let branch = repo.git_og(&["branch", "--show-current"]).unwrap();
+    let branch = branch.trim();
+    repo.git_og(&["config", "include.path", "outer"]).unwrap();
+    repo.git_og(&[
+        "config",
+        "--file",
+        ".git/outer",
+        &format!("includeIf.onbranch:{branch}.path"),
+        "inner",
+    ])
+    .unwrap();
+    for alias in ["origin", "secondary"] {
+        fs::write(repo.path().join(".git/inner"), "").unwrap();
+        repo.git_og(&[
+            "config",
+            "--file",
+            ".git/inner",
+            &format!("remote.{alias}.url"),
+            &other,
+        ])
+        .unwrap();
+        repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+        repo.sync_daemon();
+        assert!(
+            allowed.git_og(&notes).is_err(),
+            "ignored an excluded {alias} URL"
+        );
+        assert!(denied.git_og(&notes).is_err());
+    }
+    // The same policy applies to local recording, not just note exports.
+    fs::write(repo.path().join("file"), "next\n").unwrap();
+    repo.git(&["add", "file"]).unwrap();
+    repo.git(&["commit", "-m", "excluded branch"]).unwrap();
+    repo.sync_daemon();
+    assert_eq!(repo.git_og(&notes).unwrap(), local);
+    repo.git_og(&["checkout", "-b", "different"]).unwrap();
+    repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+    repo.sync_daemon();
+    assert_eq!(allowed.git_og(&notes).unwrap(), local);
+}
+
+#[test]
+fn repository_filter_checks_each_notes_push_destination() {
+    let repo = TestRepo::new_with_daemon_env(&[]);
+    let allowed = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let denied = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let origin = git_ai::utils::normalize_to_posix(allowed.path().to_str().unwrap());
+    let other = git_ai::utils::normalize_to_posix(denied.path().to_str().unwrap());
+    let (origin, other) = (origin.as_str(), other.as_str());
+    repo.git(&["remote", "add", "origin", origin]).unwrap();
+    repo.git(&["remote", "add", "upstream", other]).unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({"allow_repositories":[origin]}).to_string(),
+    )
+    .unwrap();
+    fs::write(repo.path().join("file"), "public\n").unwrap();
+    repo.stage_all_and_commit("public").unwrap();
+    repo.filename("file")
+        .assert_committed_lines(lines!["public".unattributed_human()]);
+    let notes = ["rev-parse", "--verify", "refs/notes/ai"];
+    // An implicit push need not target origin, even if the branch tracks it.
+    let branch = repo.git_og(&["branch", "--show-current"]).unwrap();
+    let branch = branch.trim();
+    repo.git_og(&["config", "push.default", "current"]).unwrap();
+    repo.git_og(&["config", &format!("branch.{branch}.remote"), "origin"])
+        .unwrap();
+    repo.git_og(&["config", "remote.pushDefault", "upstream"])
+        .unwrap();
+    repo.git(&["push"]).unwrap();
+    repo.sync_daemon();
+    denied
+        .git_og(&["rev-parse", "--verify", &format!("refs/heads/{branch}")])
+        .unwrap();
+    assert!(allowed.git_og(&notes).is_err(), "sent to wrong remote");
+    assert!(denied.git_og(&notes).is_err());
+    repo.git_og(&["config", &format!("branch.{branch}.pushRemote"), "origin"])
+        .unwrap();
+    repo.git(&["push"]).unwrap();
+    repo.sync_daemon();
+    allowed.git_og(&notes).unwrap();
+    repo.git(&["push", "origin", "HEAD:main"]).unwrap();
+    repo.sync_daemon();
+    allowed.git_og(&notes).unwrap();
+
+    repo.git(&["remote", "set-url", "--push", "origin", other])
+        .unwrap();
+    repo.git(&["remote", "add", "rewritten", origin]).unwrap();
+    repo.git(&["config", &format!("url.{other}.pushInsteadOf"), origin])
+        .unwrap();
+    for (i, target) in ["upstream", other, "origin", "rewritten"]
+        .into_iter()
+        .enumerate()
+    {
+        repo.git(&["push", target, &format!("HEAD:refs/heads/branch-{i}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert!(denied.git_og(&notes).is_err(), "notes leaked via {target}");
+    }
+
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    for (i, invalid) in ["{", "[]", r#"{"allow_repositories":["["]}"#]
+        .into_iter()
+        .enumerate()
+    {
+        fs::write(&config, invalid).unwrap();
+        repo.git(&["push", "upstream", &format!("HEAD:refs/heads/bad-{i}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert!(denied.git_og(&notes).is_err());
+    }
+    fs::remove_file(&config).unwrap();
+    fs::create_dir(&config).unwrap(); // Unreadable as a file, not missing.
+    fs::write(repo.path().join("file"), "changed\n").unwrap();
+    repo.git(&["commit", "-am", "unreadable"]).unwrap();
+    repo.sync_daemon();
+    assert!(repo.git_og(&["notes", "--ref=ai", "show", "HEAD"]).is_err());
+    fs::remove_dir(&config).unwrap();
+    repo.filename("file")
+        .assert_committed_lines(lines!["changed".unattributed_human()]);
+    repo.git(&["push", "upstream", "HEAD:main"]).unwrap();
+    repo.sync_daemon();
+    denied.git_og(&notes).unwrap(); // No config means no filters.
+}
+
+#[test]
+#[cfg(unix)]
+fn repository_filter_rechecks_policy_and_destinations_after_notes_fetch() {
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_ALLOW_PROTOCOL", "file")]);
+    let target = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let other = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let url = target.path().to_str().unwrap();
+    repo.git_og(&["remote", "add", "origin", url]).unwrap();
+    let mut file = repo.filename("file");
+    file.set_contents(lines!["content".ai()]);
+    let sha = repo.stage_all_and_commit("tracked").unwrap().commit_sha;
+    file.assert_committed_lines(lines!["content".ai()]);
+
+    // upload-pack runs during the daemon's fetch, after the user's branch push.
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    let policy = json!({"allow_repositories": [url]}).to_string();
+    let quote = |p: &Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
+    for (i, command) in [
+        format!(
+            r#"echo '{{"exclude_repositories":["*"]}}' > {}"#,
+            quote(&config)
+        ),
+        format!(
+            "git config --file {} --add remote.origin.pushurl {}",
+            quote(&repo.path().join(".git/config")),
+            quote(other.path()),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        if i == 1 {
+            fs::write(&config, &policy).unwrap();
+            repo.git_og(&["config", "remote.origin.pushurl", url])
+                .unwrap();
+        }
+        repo.git_og(&[
+            "config",
+            "remote.origin.uploadpack",
+            &format!("{command}; git-upload-pack"),
+        ])
+        .unwrap();
+        let branch = format!("refs/heads/check-{i}");
+        repo.git(&["push", "origin", &format!("HEAD:{branch}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(target.git_og(&["rev-parse", &branch]).unwrap().trim(), sha);
+        if i == 0 {
+            assert!(
+                fs::read_to_string(&config)
+                    .unwrap()
+                    .contains("exclude_repositories")
+            );
+        } else {
+            let urls = repo
+                .git_og(&["remote", "get-url", "--push", "--all", "origin"])
+                .unwrap();
+            assert_eq!(urls.lines().count(), 2);
+        }
+        for dest in [&target, &other] {
+            assert!(dest.git_og(&["notes", "--ref=ai", "show", &sha]).is_err());
+        }
+    }
+}
+
+#[test]
+fn repository_filter_checks_ssh_push_aliases_before_git_rewrites_them() {
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_ALLOW_PROTOCOL", "file")]);
+    let target = TestRepo::new_bare_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let local = git_ai::utils::normalize_to_posix(target.path().to_str().unwrap());
+    repo.git_og(&["remote", "add", "origin", &local]).unwrap();
+    fs::write(
+        repo.test_home_path().join(".git-ai/config.json"),
+        json!({
+            "allow_repositories": [local, "https://[2001:db8::1]/org/*", "mirror:org/*"],
+            "exclude_repositories": ["org/private"]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut file = repo.filename("file");
+    file.set_contents(lines!["content".ai()]);
+    let sha = repo.stage_all_and_commit("content").unwrap().commit_sha;
+    file.assert_committed_lines(lines!["content".ai()]);
+
+    // A literal without a username or .git must not fall back to origin.
+    let alias = "mirror:org/private";
+    repo.git_og(&["config", &format!("url.{local}.insteadOf"), alias])
+        .unwrap();
+    repo.git(&["push", alias, "HEAD:refs/heads/literal"])
+        .unwrap();
+    repo.sync_daemon();
+    let pushed = target.git_og(&["rev-parse", "refs/heads/literal"]).unwrap();
+    assert_eq!(pushed.trim(), sha);
+    assert!(target.git_og(&["notes", "--ref=ai", "show", &sha]).is_err());
+
+    // Every branch reaches the same local repo. Only the final alias may send notes.
+    for (i, (alias, allowed)) in [
+        ("git@[2001:db8::1]:org/private.git", false),
+        ("mirror:org/private.git", false),
+        ("ssh://git@[2001:db8::2]/org/public.git", false),
+        ("ssh://git@[2001:db8:0:0:0:0:0:1]:2222/org/public.git", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        repo.git_og(&["config", &format!("url.{local}.insteadOf"), alias])
+            .unwrap();
+        repo.git_og(&["config", "remote.origin.pushurl", alias])
+            .unwrap();
+        let branch = format!("refs/heads/branch-{i}");
+        repo.git(&["push", "origin", &format!("HEAD:{branch}")])
+            .unwrap();
+        repo.sync_daemon();
+        assert_eq!(target.git_og(&["rev-parse", &branch]).unwrap().trim(), sha);
+        let notes = target.git_og(&["notes", "--ref=ai", "show", &sha]);
+        assert_eq!(notes.is_ok(), allowed, "notes push through {alias}");
+    }
+}
+
+#[test]
 fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_them() {
+    check_filtered_metrics(false);
+}
+
+#[test]
+fn manual_flush_honors_repository_filters() {
+    check_filtered_metrics(true);
+}
+
+fn check_filtered_metrics(manual: bool) {
     let mut mock_api = MockApiServer::start();
     let metrics_db_path = std::env::temp_dir().join(format!(
         "git-ai-filtered-session-events-{}.db",
         git_ai::uuid::generate_v4()
     ));
-    let repo = TestRepo::new_with_daemon_env(&[
+    let env = [
         ("GIT_AI_API_BASE_URL", mock_api.base_url()),
         ("GIT_AI_API_KEY", "test-api-key"),
         (
             "GIT_AI_TEST_METRICS_DB_PATH",
             metrics_db_path.to_str().unwrap(),
         ),
-    ]);
-    fs::write(
-        repo.test_home_path().join(".git-ai/config.json"),
-        r#"{"allow_repositories":["https://github.com/acme/*"],"exclude_repositories":["git@github.com:acme/private"]}"#,
-    )
-    .unwrap();
+    ];
+    let repo = if manual {
+        TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon)
+    } else {
+        TestRepo::new_with_daemon_env(&env)
+    };
+    let flush = || {
+        if manual {
+            repo.git_ai_with_env(&["flush-metrics-db"], &env)
+        } else {
+            repo.git_ai(&["await", "--timeout", "30"])
+        }
+    };
+    let config = repo.test_home_path().join(".git-ai/config.json");
+    fs::write(&config, r#"{"exclude_repositories":["["]}"#).unwrap();
 
     let session_event = |trace_id: &str, repo_url: &str| {
         MetricEvent::from_values(
@@ -8459,6 +8911,50 @@ fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_t
     let events = [
         session_event("allowed-session", "https://github.com/acme/public"),
         session_event("excluded-session", "https://github.com/acme/private"),
+        session_event("allowed-again", "https://github.com/acme/public"),
+        session_event("wrong-host", "https://other.invalid/github.com/acme/public"),
+        MetricEvent::from_values(
+            git_ai::metrics::CommittedValues::new(),
+            EventAttributes::with_version("excluded-commit")
+                .repo_url("https://github.com/acme/private")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::CommittedValues::new(),
+            EventAttributes::with_version("untagged-commit").to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::OtelTraceValues::new(json!({})),
+            EventAttributes::with_version("untagged-trace").to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::InstallHooksValues::new(),
+            EventAttributes::with_version("install-hooks").to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::AgentUsageValues::new(),
+            EventAttributes::with_version("test")
+                .branch("untagged-agent-branch")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::AgentUsageValues::new(),
+            EventAttributes::with_version("test")
+                .repo_url("https://github.com/acme/public")
+                .branch("allowed-agent-branch")
+                .to_sparse(),
+        ),
+        MetricEvent::from_values(
+            git_ai::metrics::events::DaemonIngestAnomalyValues::new(0, 0, 1, 0),
+            EventAttributes::with_version("ingest-counts").to_sparse(),
+        ),
+        MetricEvent {
+            event_id: u16::MAX,
+            ..MetricEvent::from_values(
+                git_ai::metrics::AgentUsageValues::new(),
+                EventAttributes::with_version("untagged-future").to_sparse(),
+            )
+        },
     ];
     let serialized_events = events
         .iter()
@@ -8470,16 +8966,41 @@ fn daemon_marks_repository_filtered_session_events_delivered_without_uploading_t
         .insert_events(&serialized_events)
         .unwrap();
 
-    repo.git_ai(&["await", "--timeout", "30"])
-        .expect("await should flush metrics");
+    if manual {
+        flush().unwrap();
+    } else {
+        assert!(flush().is_err_and(|e| e.contains("12 metrics, 0 notes remaining")));
+    }
+    let mut metrics_db = MetricsDatabase::open_at_path(&metrics_db_path).unwrap();
+    assert_eq!(metrics_db.status().unwrap().pending_retryable, events.len());
+    let policy = r#"{"allow_repositories":["https://github.com/acme/*"],"exclude_repositories":["git@github.com:acme/private"]}"#;
+    fs::write(&config, format!("\u{feff}{policy}")).unwrap();
+    flush().expect("should flush metrics after repair");
+
+    fs::write(&config, r#"{"exclude_repositories":["*"]}"#).unwrap();
+    let blocked = session_event("now-blocked", "https://github.com/acme/public");
+    metrics_db
+        .insert_events(&[serde_json::to_string(&blocked).unwrap()])
+        .unwrap();
+    flush().unwrap();
 
     let uploaded_requests = serde_json::to_string(&mock_api.collect_requests()).unwrap();
     assert!(uploaded_requests.contains("allowed-session"));
+    assert!(uploaded_requests.contains("allowed-again"));
+    assert!(!uploaded_requests.contains("now-blocked"));
+    assert!(!uploaded_requests.contains("wrong-host"));
     assert!(!uploaded_requests.contains("excluded-session"));
 
-    let metrics_db = MetricsDatabase::open_at_path(&metrics_db_path).unwrap();
     let status = metrics_db.status().unwrap();
-    assert_eq!(status.delivered, 2);
+    assert!(uploaded_requests.contains("install-hooks"));
+    assert!(!uploaded_requests.contains("untagged-commit"));
+    assert!(!uploaded_requests.contains("excluded-commit"));
+    assert!(!uploaded_requests.contains("untagged-trace"));
+    assert!(!uploaded_requests.contains("untagged-agent-branch"));
+    assert!(uploaded_requests.contains("allowed-agent-branch"));
+    assert!(uploaded_requests.contains("ingest-counts"));
+    assert!(!uploaded_requests.contains("untagged-future"));
+    assert_eq!(status.delivered, 13);
 }
 
 /// TokenUsage events are transcript-derived like SessionEvents and get the

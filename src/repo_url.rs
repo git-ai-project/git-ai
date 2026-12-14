@@ -1,16 +1,21 @@
 use url::Url;
 
+pub(crate) fn native_git_scheme(scheme: &str) -> bool {
+    ["ssh", "git", "git+ssh", "ssh+git"]
+        .iter()
+        .any(|s| scheme.eq_ignore_ascii_case(s))
+}
+
 /// Normalize repo URL to canonical HTTPS format
 /// Accepts: HTTPS, HTTP, SSH (scp-like user@host:path or ssh://), git:// URLs
 /// Returns: Canonical HTTPS URL without credentials, .git suffix, or trailing slash
 pub fn normalize_repo_url(url_str: &str) -> Result<String, String> {
     let url_str = url_str.trim();
 
-    // Handle SSH scp-like format: user@host:path
     if !url_str.contains("://")
-        && let Some((user_host, path)) = url_str.split_once(':')
-        && let Some((_, host)) = user_host.rsplit_once('@')
+        && let Some((authority, path)) = split_scp_remote(url_str)
     {
+        let host = authority.rsplit('@').next().unwrap_or(authority);
         return normalize_ssh_url(host, path);
     }
 
@@ -19,12 +24,17 @@ pub fn normalize_repo_url(url_str: &str) -> Result<String, String> {
 
     // Validate scheme
     let scheme = url.scheme();
-    if !["https", "http", "git", "ssh"].contains(&scheme) {
+    let native = native_git_scheme(scheme);
+    if !native && !matches!(scheme, "https" | "http") {
         return Err(format!("Unsupported URL scheme: {}", scheme));
     }
 
     // Extract host
     let host = url.host_str().ok_or("URL must have a host")?;
+
+    if native && (url.query().is_some() || url.fragment().is_some()) {
+        return normalize_ssh_url(host, &url[url::Position::BeforePath..]);
+    }
 
     // Normalize path: remove .git suffix and trailing slash
     let path = url.path().trim_end_matches('/').trim_end_matches(".git");
@@ -58,6 +68,29 @@ fn validate_normalized_url(url_str: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Parse Git's [user@]host:path form, including bracketed IPv6 hosts.
+pub(crate) fn split_scp_remote(value: &str) -> Option<(&str, &str)> {
+    let (authority, path) = value.split_once(':')?;
+    if authority.is_empty() || authority.contains(['/', '\\']) {
+        return None;
+    }
+    let host = authority.rsplit('@').next()?;
+    if host.starts_with('[') && !host.contains(']') {
+        let end = value.find("]:")?;
+        return Some((&value[..=end], &value[end + 2..]));
+    }
+    // Git accepts host:path without a username. Drive paths and remote
+    // helpers must still match their original spelling.
+    if path.starts_with(':')
+        || (authority.len() == 1
+            && authority.as_bytes()[0].is_ascii_alphabetic()
+            && (cfg!(windows) || path.starts_with(['/', '\\'])))
+    {
+        return None;
+    }
+    Some((authority, path))
+}
+
 /// Normalize SSH scp-like URL (user@host:path) to HTTPS
 fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
     if host.is_empty() || path.is_empty() {
@@ -70,7 +103,14 @@ fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
         .trim_end_matches('/')
         .trim_end_matches(".git");
 
-    let canonical = format!("https://{}/{}", host, path);
+    // Preserve literal native delimiters in the metric tag rather than
+    // turning part of the path into a URL query or fragment.
+    let canonical = if path.contains(['?', '#']) {
+        let escaped = path.replace('?', "%3F").replace('#', "%23");
+        format!("https://{host}/{escaped}")
+    } else {
+        format!("https://{host}/{path}")
+    };
 
     // Validate the normalized URL
     validate_normalized_url(&canonical)?;
@@ -83,10 +123,12 @@ fn normalize_ssh_url(host: &str, path: &str) -> Result<String, String> {
 /// Finds the default remote and normalizes its URL to canonical HTTPS format.
 /// Returns None if there is no remote or the URL cannot be normalized.
 pub fn resolve_repo_url_from_repo(repo: &crate::git::repository::Repository) -> Option<String> {
-    let remote_name = repo.get_default_remote().ok()??;
     let remotes = repo.remotes_with_urls().ok()?;
-    let (_, url) = remotes.into_iter().find(|(n, _)| n == &remote_name)?;
-    normalize_repo_url(&url).ok()
+    let (_, url) = remotes
+        .iter()
+        .find(|(name, _)| name == "origin")
+        .or_else(|| remotes.first())?;
+    normalize_repo_url(url).ok()
 }
 
 /// Resolve a normalized repo URL from a filesystem path.
@@ -174,6 +216,20 @@ mod tests {
         assert!(normalize_repo_url("https://").is_err());
         assert!(normalize_repo_url("ftp://example.com/repo").is_err());
         assert!(normalize_repo_url("git@github.com").is_err()); // missing :path
+    }
+
+    #[test]
+    fn scp_repository_policy_urls_survive_metric_normalization() {
+        for (raw, normalized) in [
+            ("mirror:org/private.git", "https://mirror/org/private"),
+            ("[2001:db8::1]:org/r.git", "https://[2001:db8::1]/org/r"),
+            ("git@[2001:db8::1]:org/r.git", "https://[2001:db8::1]/org/r"),
+        ] {
+            assert_eq!(normalize_repo_url(raw).unwrap(), normalized);
+        }
+        for local in ["C:/repos/local", "./mirror:local", "helper::local"] {
+            assert!(normalize_repo_url(local).is_err());
+        }
     }
 
     #[test]

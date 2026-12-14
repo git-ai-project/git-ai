@@ -891,19 +891,8 @@ fn worktree_from_def_repo_repo(repo: &Path) -> Option<PathBuf> {
     None
 }
 
-fn trace_argv_has_executable_prefix(argv: &[String]) -> bool {
-    let Some(first) = argv.first() else {
-        return false;
-    };
-    let file_name = std::path::Path::new(first)
-        .file_name()
-        .and_then(|value| value.to_str())
-        .unwrap_or(first);
-    file_name.eq_ignore_ascii_case("git") || file_name.eq_ignore_ascii_case("git.exe")
-}
-
-fn trace_argv_invocation_tokens(argv: &[String]) -> &[String] {
-    if trace_argv_has_executable_prefix(argv) {
+pub(super) fn trace_argv_invocation_tokens(argv: &[String]) -> &[String] {
+    if argv.first().is_some_and(|arg| is_git_binary(arg)) {
         &argv[1..]
     } else {
         argv
@@ -956,11 +945,9 @@ fn worktree_from_argv(argv: &[String]) -> Option<PathBuf> {
     None
 }
 
-fn argv_primary_command(argv: &[String]) -> Option<String> {
+pub(super) fn argv_primary_command(argv: &[String]) -> Option<String> {
+    let argv = trace_argv_invocation_tokens(argv);
     let mut idx = 0;
-    if argv.first().map(|v| is_git_binary(v)).unwrap_or(false) {
-        idx = 1;
-    }
     while idx < argv.len() {
         let token = argv[idx].as_str();
         if token == "-C" {
@@ -991,8 +978,9 @@ fn is_git_binary(token: &str) -> bool {
     std::path::Path::new(token)
         .file_name()
         .and_then(|name| name.to_str())
-        .map(|name| name == "git" || name == "git.exe")
-        .unwrap_or(false)
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("git") || name.eq_ignore_ascii_case("git.exe")
+        })
 }
 
 fn takes_value_option(token: &str) -> bool {

@@ -3,6 +3,7 @@
 //! Uploads pending metrics database rows to the API.
 
 use crate::api::{ApiClient, ApiContext, metrics_upload_allowed, upload_metrics_with_retry};
+use crate::daemon::telemetry_worker::metric_filter;
 use crate::metrics::db::MetricsDatabase;
 use crate::metrics::{MetricEvent, MetricsBatch};
 
@@ -11,6 +12,11 @@ const MAX_BATCH_SIZE: usize = 1000;
 
 /// Handle the flush-metrics-db command
 pub fn handle_flush_metrics_db(_args: &[String]) {
+    let config = crate::config::Config::get();
+    if config.invalid_repository_policy {
+        eprintln!("flush-metrics-db: invalid repository policy; leaving metrics pending");
+        return;
+    }
     let context = ApiContext::new(None);
     let api_base_url = context.base_url.clone();
     let client = ApiClient::new(context);
@@ -33,6 +39,7 @@ pub fn handle_flush_metrics_db(_args: &[String]) {
     let mut total_batches = 0usize;
     let mut total_invalid = 0usize;
     let mut total_undeliverable = 0usize;
+    let mut should_deliver = metric_filter(config);
 
     loop {
         // Get batch from DB
@@ -61,19 +68,30 @@ pub fn handle_flush_metrics_db(_args: &[String]) {
         // Parse events and build MetricsBatch
         let mut events = Vec::new();
         let mut record_ids = Vec::new();
+        let mut skipped_ids = Vec::new();
 
-        for record in &batch {
-            if let Ok(event) = serde_json::from_str::<MetricEvent>(&record.event_json) {
-                events.push(event);
-                record_ids.push(record.id);
-            } else {
-                total_invalid += 1;
-                // Invalid JSON cannot upload successfully. Mark it delivered so
-                // future flushes can continue past the malformed historical row.
-                if let Ok(mut db_lock) = db.lock() {
-                    let _ = db_lock.mark_records_delivered(&[record.id], current_unix_ts());
+        for record in batch {
+            match serde_json::from_str::<MetricEvent>(&record.event_json) {
+                Ok(event) if should_deliver(&event) => {
+                    events.push(event);
+                    record_ids.push(record.id);
+                }
+                Ok(_) => skipped_ids.push(record.id),
+                Err(_) => {
+                    total_invalid += 1;
+                    skipped_ids.push(record.id);
                 }
             }
+        }
+
+        if !skipped_ids.is_empty()
+            && !db.lock().is_ok_and(|mut db| {
+                db.mark_records_delivered(&skipped_ids, current_unix_ts())
+                    .is_ok()
+            })
+        {
+            eprintln!("flush-metrics-db: failed to mark skipped records delivered");
+            break;
         }
 
         if events.is_empty() {
