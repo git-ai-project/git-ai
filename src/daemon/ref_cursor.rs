@@ -313,22 +313,18 @@ impl RefCursor {
                 self.head_expected_transition(cmd, state),
             ),
             "merge" => {
-                if worktree_head_reflog_grew_since(
-                    &cmd.reflog_start_offsets,
+                if let Some(entry) = self.find_head_entry(
                     cmd.worktree.as_deref(),
-                    Some(cmd.started_at_ns),
-                ) != Some(false)
-                    && let Some(entry) = self.find_head_entry(
-                        cmd.worktree.as_deref(),
-                        &["merge"],
-                        self.head_expected_transition(cmd, state),
-                    )?
-                {
+                    &["merge"],
+                    self.head_expected_transition(cmd, state),
+                )? {
                     // A new merge commit also descends from the old HEAD.
-                    merge_fast_forward = entry.message.ends_with(": Fast-forward")
+                    let fast_forward = entry.message.ends_with(": Fast-forward")
                         || entry
                             .message
                             .ends_with(": Fast-forward (no commit created; -m option ignored)");
+                    merge_fast_forward =
+                        fast_forward && merge_entry_at_command_boundary(cmd, &entry);
                     self.consume_head_entry_for_command(cmd, entry)?;
                 }
                 Ok(())
@@ -4489,6 +4485,23 @@ fn reflog_timestamp_window(cmd: &NormalizedCommand) -> ReflogTimestampWindow {
         start_secs: start.min(end),
         end_secs: start.max(end),
     }
+}
+
+fn merge_entry_at_command_boundary(cmd: &NormalizedCommand, entry: &CursorEntry) -> bool {
+    let Some(&start) = cmd.reflog_start_offsets.get(&entry.key) else {
+        return true;
+    };
+    if entry.start_offset >= start {
+        return true;
+    }
+
+    // If ingress captured the reflog late, the merge itself can be the record
+    // ending at the captured offset. A still-earlier record is not evidence
+    // that a no-op merge moved HEAD.
+    entry.end_offset == start
+        && entry
+            .timestamp_secs
+            .is_some_and(|timestamp| reflog_timestamp_window(cmd).contains(timestamp))
 }
 
 fn unix_nanos_to_reflog_secs(value: u128) -> i64 {
