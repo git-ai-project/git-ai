@@ -11,7 +11,10 @@ use git_ai::daemon::{
 use git_ai::utils::LockFile;
 #[cfg(not(windows))]
 use interprocess::local_socket::traits::Stream;
-use repos::test_repo::{DaemonTestScope, TestRepo, get_binary_path, real_git_executable};
+use repos::test_repo::{
+    DaemonReadyError, DaemonTestScope, TestRepo, get_binary_path, real_git_executable,
+    retry_daemon_loader_init,
+};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -144,7 +147,7 @@ fn startup_log(path: &Path) -> String {
 fn wait_for_daemon_sockets(
     repo: &TestRepo,
     mut direct_child: Option<(&mut Child, &Path)>,
-) -> Result<(), String> {
+) -> Result<(), DaemonReadyError> {
     let control = daemon_control_socket_path(repo);
     let trace = daemon_trace_socket_path(repo);
     let request = ControlRequest::StatusFamily {
@@ -153,11 +156,13 @@ fn wait_for_daemon_sockets(
     let mut last_control_error = None;
     let mut last_trace_error = None;
     let mut failure = "daemon sockets did not become ready".to_string();
+    let mut exit_status = None;
     for _ in 0..200 {
         if let Some((child, _)) = direct_child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     failure = format!("daemon exited before becoming ready: {status}");
+                    exit_status = Some(status);
                     break;
                 }
                 Ok(None) => {}
@@ -184,14 +189,18 @@ fn wait_for_daemon_sockets(
         }
         None => (None, "not captured".to_string()),
     };
-    Err(format!(
+    let message = format!(
         "{failure}: control={}, trace={}, last control error={:?}, last trace error={:?}\nchild stderr: {stderr}\ndaemon log: {}",
         control.display(),
         trace.display(),
         last_control_error,
         last_trace_error,
         daemon_log(repo, pid),
-    ))
+    );
+    Err(match exit_status {
+        Some(status) => DaemonReadyError::from_exit_status(&status, message),
+        None => DaemonReadyError::Fatal(message),
+    })
 }
 
 fn wait_for_daemon_latest_seq(repo: &TestRepo, min_seq: u64) {
@@ -264,19 +273,24 @@ fn assert_daemon_status_ok_after_launch_repo_removed(home_repo: &TestRepo, targe
 fn start_daemon(repo: &TestRepo) -> Result<Child, String> {
     let stderr_path = repo.test_home_path().join("async-mode-daemon.stderr");
     fs::create_dir_all(repo.test_home_path()).expect("failed to create test HOME directory");
-    let stderr = fs::File::create(&stderr_path).expect("failed to create daemon stderr log");
     let mut daemon_cmd = Command::new(get_binary_path());
     daemon_cmd
         .arg("bg")
         .arg("run")
         .current_dir(repo.path())
-        .stdout(Stdio::null())
-        .stderr(stderr);
+        .stdout(Stdio::null());
     configure_test_home_env(&mut daemon_cmd, repo);
     configure_test_daemon_env(&mut daemon_cmd, repo);
-    let mut child = daemon_cmd.spawn().expect("failed to start daemon");
-    wait_for_daemon_sockets(repo, Some((&mut child, &stderr_path)))?;
-    Ok(child)
+    retry_daemon_loader_init(|| {
+        let stderr = fs::File::create(&stderr_path).expect("failed to create daemon stderr log");
+        let mut child = daemon_cmd
+            .stderr(stderr)
+            .spawn()
+            .expect("failed to start daemon");
+        wait_for_daemon_sockets(repo, Some((&mut child, &stderr_path)))?;
+        Ok(child)
+    })
+    .map_err(|error| error.message().to_owned())
 }
 
 fn start_detached_daemon(repo: &TestRepo, args: &[&str], cwd: &Path) {
@@ -306,12 +320,39 @@ fn daemon_readiness_reports_early_exit_and_stderr() {
     let mut child = command.spawn().expect("failed to spawn daemon");
     let error = wait_for_daemon_sockets(&repo, Some((&mut child, stderr.path())))
         .expect_err("invalid daemon invocation must fail before readiness");
+    let DaemonReadyError::Fatal(error) = error else {
+        panic!(
+            "invalid daemon invocation must not be retried: {}",
+            error.message()
+        );
+    };
 
     assert!(
         error.contains("daemon exited before becoming ready"),
         "{error}"
     );
     assert!(error.contains("--mode is no longer supported"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_daemon_start_retries_loader_failure_only_within_attempt_limit() {
+    use repos::test_repo::DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    for (status, expected_attempts) in [(0xC000_0142, DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS), (1, 1)] {
+        let mut attempts = 0;
+        let result = retry_daemon_loader_init(|| {
+            attempts += 1;
+            Err::<(), _>(DaemonReadyError::from_exit_status(
+                &ExitStatus::from_raw(status),
+                "startup diagnostic".to_owned(),
+            ))
+        });
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(result.unwrap_err().message(), "startup diagnostic");
+    }
 }
 
 fn shutdown_daemon(home_repo: &TestRepo) {

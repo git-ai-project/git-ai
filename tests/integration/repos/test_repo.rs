@@ -273,11 +273,7 @@ impl DaemonProcess {
                 .expect("failed to spawn git-ai subprocess for test mode")
         };
 
-        // Respawn loop: a `STATUS_DLL_INIT_FAILED` exit means the OS loader
-        // never started the daemon (a hosted-Windows-runner hiccup), so retry.
-        // Any other failure panics immediately.
-        let mut attempt = 0;
-        loop {
+        retry_daemon_loader_init(|| {
             let mut child = spawn_daemon();
             let pid = child.id();
             assign_daemon_to_test_job(pid);
@@ -296,27 +292,16 @@ impl DaemonProcess {
                     daemon.stderr_log_path =
                         running_daemon_log_path(test_home, pid, &stderr_log_path);
                     *daemon.child.lock().unwrap() = Some(child);
-                    return daemon;
+                    Ok(daemon)
                 }
                 Err(error) => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    attempt += 1;
-                    if matches!(error, DaemonReadyError::LoaderInitFailure(_))
-                        && attempt < DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS
-                    {
-                        eprintln!(
-                            "[test-harness] daemon loader init failed (attempt {}/{}), respawning: {}",
-                            attempt,
-                            DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS,
-                            error.message()
-                        );
-                        continue;
-                    }
-                    panic!("{}", error.message());
+                    Err(error)
                 }
             }
-        }
+        })
+        .unwrap_or_else(|error| panic!("{}", error.message()))
     }
 
     fn wait_until_ready(
@@ -340,10 +325,7 @@ impl DaemonProcess {
                     self.trace_socket_path.display(),
                     stderr_tail
                 );
-                if is_windows_loader_init_failure(&status) {
-                    return Err(DaemonReadyError::LoaderInitFailure(message));
-                }
-                return Err(DaemonReadyError::Fatal(message));
+                return Err(DaemonReadyError::from_exit_status(&status, message));
             }
 
             #[cfg(unix)]
@@ -751,7 +733,8 @@ pub(crate) const DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS: usize = 5;
 
 /// Outcome of a failed daemon-readiness wait, distinguishing a transient
 /// Windows loader hiccup (respawn) from a genuine failure (fail loudly).
-enum DaemonReadyError {
+#[derive(Debug)]
+pub(crate) enum DaemonReadyError {
     /// The Windows loader aborted process startup; safe to respawn.
     LoaderInitFailure(String),
     /// Any other failure — the daemon started and misbehaved, or timed out.
@@ -759,9 +742,37 @@ enum DaemonReadyError {
 }
 
 impl DaemonReadyError {
-    fn message(&self) -> &str {
+    pub(crate) fn from_exit_status(status: &std::process::ExitStatus, message: String) -> Self {
+        if is_windows_loader_init_failure(status) {
+            Self::LoaderInitFailure(message)
+        } else {
+            Self::Fatal(message)
+        }
+    }
+
+    pub(crate) fn message(&self) -> &str {
         match self {
             DaemonReadyError::LoaderInitFailure(m) | DaemonReadyError::Fatal(m) => m,
+        }
+    }
+}
+
+pub(crate) fn retry_daemon_loader_init<T>(
+    mut start: impl FnMut() -> Result<T, DaemonReadyError>,
+) -> Result<T, DaemonReadyError> {
+    let mut attempt = 1;
+    loop {
+        match start() {
+            Err(DaemonReadyError::LoaderInitFailure(message))
+                if attempt < DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS =>
+            {
+                eprintln!(
+                    "[test-harness] daemon loader init failed (attempt {}/{}), respawning: {}",
+                    attempt, DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS, message
+                );
+                attempt += 1;
+            }
+            result => return result,
         }
     }
 }
