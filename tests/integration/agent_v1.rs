@@ -292,6 +292,142 @@ fn test_agent_v1_relative_dirty_files_e2e_attribution() {
 }
 
 #[test]
+fn test_agent_v1_reclaims_same_content_from_known_human_without_pre_edit() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("f");
+    fs::write(repo.path().join("f"), "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    file.assert_committed_lines(crate::lines!["base".unattributed_human()]);
+
+    let content = "base\nagent line\n";
+    fs::write(repo.path().join("f"), content).unwrap();
+    let payload = json!({
+        "cwd": repo.path(),
+        "edited_filepaths": ["f"],
+        "dirty_files": {"f": content},
+    })
+    .to_string();
+    repo.git_ai(&["checkpoint", "known_human", "--hook-input", &payload])
+        .unwrap();
+    checkpoint_agent_v1_fixture(&repo, "f", content);
+
+    repo.stage_all_and_commit("result").unwrap();
+    repo.git_ai(&["await"]).unwrap();
+    let raw_stats = repo.git_ai(&["stats", "HEAD", "--json"]).unwrap();
+    println!("{raw_stats}");
+    file.assert_committed_lines(crate::lines![
+        "base".unattributed_human(),
+        "agent line".ai(),
+    ]);
+    let stats: serde_json::Value = serde_json::from_str(&raw_stats).unwrap();
+    assert_eq!(stats["human_additions"], 0);
+    assert_eq!(stats["ai_additions"], 1);
+    assert_eq!(
+        stats["tool_model_breakdown"]["codebuddy::fixture"]["ai_additions"],
+        1
+    );
+}
+
+fn checkpoint_agent_v1_fixture(repo: &TestRepo, file: &str, content: &str) {
+    let payload = json!({
+        "type": "ai_agent",
+        "repo_working_dir": repo.path(),
+        "edited_filepaths": [file],
+        "agent_name": "codebuddy",
+        "model": "fixture",
+        "conversation_id": "same-content-race",
+        "dirty_files": {file: content},
+    })
+    .to_string();
+    repo.git_ai(&["checkpoint", "agent-v1", "--hook-input", &payload])
+        .unwrap();
+}
+
+#[test]
+fn test_agent_v1_same_content_race_preserves_earlier_known_human_edit() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("f");
+    let path = repo.path().join("f");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    file.assert_committed_lines(crate::lines!["base".unattributed_human()]);
+
+    fs::write(&path, "human line\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "f"])
+        .unwrap();
+    let content = "human line\nagent line\n";
+    fs::write(&path, content).unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "f"])
+        .unwrap();
+    checkpoint_agent_v1_fixture(&repo, "f", content);
+
+    repo.stage_all_and_commit("Human and agent edits").unwrap();
+    file.assert_committed_lines(crate::lines!["human line".human(), "agent line".ai(),]);
+    let raw_stats = repo.git_ai(&["stats", "HEAD", "--json"]).unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&raw_stats).unwrap();
+    assert_eq!(stats["human_additions"], 1);
+    assert_eq!(stats["ai_additions"], 1);
+}
+
+#[test]
+fn test_agent_v1_same_content_race_leaves_an_old_known_human_edit_alone() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("f");
+    let path = repo.path().join("f");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    file.assert_committed_lines(crate::lines!["base".unattributed_human()]);
+
+    let content = "base\nhuman line\n";
+    fs::write(&path, content).unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "f"])
+        .unwrap();
+    repo.git_ai(&["await"]).unwrap();
+    let working_log = repo.current_working_logs();
+    let mut checkpoints = working_log.read_all_checkpoints().unwrap();
+    assert_eq!(checkpoints.len(), 1);
+    checkpoints[0].timestamp -= 60;
+    working_log.write_all_checkpoints(&checkpoints).unwrap();
+    checkpoint_agent_v1_fixture(&repo, "f", content);
+
+    repo.stage_all_and_commit("Human edit").unwrap();
+    file.assert_committed_lines(crate::lines![
+        "base".unattributed_human(),
+        "human line".human(),
+    ]);
+}
+
+#[test]
+fn test_unscoped_mock_ai_does_not_reclaim_a_known_human_edit() {
+    let repo = TestRepo::new();
+    let mut human_file = repo.filename("human.txt");
+    let mut agent_file = repo.filename("agent.txt");
+    let human_path = repo.path().join("human.txt");
+    let agent_path = repo.path().join("agent.txt");
+    fs::write(&human_path, "base\n").unwrap();
+    fs::write(&agent_path, "base\n").unwrap();
+    repo.stage_all_and_commit("Initial commit").unwrap();
+    human_file.assert_committed_lines(crate::lines!["base".unattributed_human()]);
+    agent_file.assert_committed_lines(crate::lines!["base".unattributed_human()]);
+
+    fs::write(&human_path, "base\nhuman line\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "human.txt"])
+        .unwrap();
+    fs::write(&agent_path, "base\nagent line\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai"]).unwrap();
+
+    repo.stage_all_and_commit("Human and agent edits").unwrap();
+    human_file.assert_committed_lines(crate::lines![
+        "base".unattributed_human(),
+        "human line".human(),
+    ]);
+    agent_file.assert_committed_lines(crate::lines![
+        "base".unattributed_human(),
+        "agent line".ai(),
+    ]);
+}
+
+#[test]
 fn test_agent_v1_shell_command_e2e_attribution() {
     let repo = TestRepo::new();
     let file_path = repo.path().join("script-output.txt");
