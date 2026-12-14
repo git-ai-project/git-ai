@@ -252,8 +252,10 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
         "command": "git-ai checkpoint github-copilot --hook-input stdin",
         "timeoutSec": 15
     });
+    let mut legacy_managed_hook = managed_hook.clone();
+    legacy_managed_hook["matcher"] = json!("Edit|Write");
     let original = json!({"hooks": {
-        "PreToolUse": [managed_hook, custom_hook],
+        "PreToolUse": [legacy_managed_hook, custom_hook],
         "PostToolUse": [managed_hook],
         "postToolUse": [managed_hook, managed_hook]
     }});
@@ -270,6 +272,7 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["timeoutSec"], 15);
     }
+    assert!(hooks["preToolUse"][0].get("matcher").is_none());
 
     let stdout = repo.git_ai(&["install-hooks"]).unwrap();
     assert!(stdout.contains("GitHub Copilot: Hooks already up to date"));

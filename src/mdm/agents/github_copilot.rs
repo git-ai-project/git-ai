@@ -257,7 +257,13 @@ impl HookInstaller for GitHubCopilotInstaller {
             });
             if !found {
                 current.push(match migrated_hook {
-                    Some(hook) => Self::merge_checkpoint_hook(&hook, &desired_hook),
+                    Some(mut hook) => {
+                        // Native matchers use runtime tool names, not Claude aliases.
+                        if let Some(hook) = hook.as_object_mut() {
+                            hook.remove("matcher");
+                        }
+                        Self::merge_checkpoint_hook(&hook, &desired_hook)
+                    }
                     None => desired_hook.clone(),
                 });
             }
@@ -524,7 +530,7 @@ mod tests {
             assert_eq!(pre.len(), 1);
             assert_eq!(post.len(), 1);
             for hook in [&pre[0], &post[0]] {
-                assert_eq!(hook["matcher"], "Edit|Write");
+                assert!(hook.get("matcher").is_none());
                 assert_eq!(hook["timeoutSec"], 15);
                 assert_eq!(
                     hook["powershell"],
