@@ -209,6 +209,7 @@ fn test_checkpoint_base_override_controls_head_context_for_entry_generation() {
     fs::write(&file_path, "line from uncommitted edit\n").unwrap();
 
     let checkpoint_request = CheckpointRequest {
+        head_observation: None,
         trace_id: "base-override-regression".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -266,6 +267,7 @@ fn test_ai_checkpoint_without_agent_id_is_rejected() {
     std::fs::write(&file_path, content).unwrap();
 
     let checkpoint_request = CheckpointRequest {
+        head_observation: None,
         trace_id: "missing-agent-regression".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: None,
@@ -401,6 +403,7 @@ fn test_checkpoint_with_paths_outside_repo() {
     };
 
     let checkpoint_request = CheckpointRequest {
+        head_observation: None,
         trace_id: "test-outside-paths".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
@@ -1287,6 +1290,7 @@ fn test_checkpoint_fails_with_initial_missing_blobs() {
     };
 
     let checkpoint_request = CheckpointRequest {
+        head_observation: None,
         trace_id: "test-trace".to_string(),
         checkpoint_kind: CheckpointKind::AiAgent,
         agent_id: Some(AgentId {
