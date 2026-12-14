@@ -1,5 +1,5 @@
 use crate::ci::ci_context::{CiContext, CiEvent, CiRunOptions, CiRunResult};
-use crate::ci::github::{get_github_ci_context, install_github_ci_workflow};
+use crate::ci::github::{github_ci_event, install_github_ci_workflow};
 use crate::ci::gitlab::{get_gitlab_ci_context, print_gitlab_ci_yaml};
 use crate::git::repository::find_repository_in_path;
 
@@ -72,11 +72,11 @@ fn handle_ci_github(args: &[String]) {
     match args[0].as_str() {
         "run" => {
             let no_cleanup = args[1..].iter().any(|a| a == "--no-cleanup");
-            let ci_context = get_github_ci_context();
+            let ci_context = github_ci_event();
             match ci_context {
-                Ok(Some(ci_context)) => {
+                Ok(Some((ci_context, merged_at))) => {
                     tracing::debug!("GitHub CI context: {:?}", ci_context);
-                    match ci_context.run() {
+                    match ci_context.run_with_landing(CiRunOptions::default(), merged_at) {
                         Ok(result) => {
                             tracing::debug!("GitHub CI result: {:?}", result);
                             print_ci_result(&result, "GitHub CI");

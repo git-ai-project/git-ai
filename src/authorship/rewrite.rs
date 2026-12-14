@@ -711,21 +711,38 @@ pub fn shift_authorship_notes(
     repo: &Repository,
     mappings: &[(String, String)],
 ) -> Result<(), GitAiError> {
-    shift_authorship_notes_with_existing_mode(repo, mappings, false).map(|_| ())
+    shift_authorship_notes_with_existing_mode(repo, mappings, ExistingNote::ReplaceEmpty)
+        .map(|_| ())
 }
 
 pub fn shift_authorship_notes_merging_existing(
     repo: &Repository,
     mappings: &[(String, String)],
 ) -> Result<(), GitAiError> {
-    shift_authorship_notes_with_existing_mode(repo, mappings, true).map(|_| ())
+    shift_authorship_notes_with_existing_mode(repo, mappings, ExistingNote::Merge).map(|_| ())
 }
 
 pub(crate) fn shift_authorship_notes_merging_existing_with_notes(
     repo: &Repository,
     mappings: &[(String, String)],
 ) -> Result<Vec<(String, String)>, GitAiError> {
-    shift_authorship_notes_with_existing_mode(repo, mappings, true)
+    shift_authorship_notes_with_existing_mode(repo, mappings, ExistingNote::Merge)
+}
+
+/// CI already fetched the notes. Even on a matched landing, do not
+/// reinterpret or merge into a note written by an earlier job.
+pub(crate) fn shift_missing_ci_notes(
+    repo: &Repository,
+    mappings: &[(String, String)],
+) -> Result<Vec<(String, String)>, GitAiError> {
+    shift_authorship_notes_with_existing_mode(repo, mappings, ExistingNote::Preserve)
+}
+
+#[derive(PartialEq)]
+enum ExistingNote {
+    Merge,
+    ReplaceEmpty,
+    Preserve,
 }
 
 /// Maximum number of diff-tree results to hold in memory at once before
@@ -746,7 +763,7 @@ struct PendingShift {
 fn shift_authorship_notes_with_existing_mode(
     repo: &Repository,
     mappings: &[(String, String)],
-    merge_existing_targets: bool,
+    existing: ExistingNote,
 ) -> Result<Vec<(String, String)>, GitAiError> {
     tracing::debug!("shift_authorship_notes: {} mappings", mappings.len());
 
@@ -769,9 +786,12 @@ fn shift_authorship_notes_with_existing_mode(
 
     for (source_sha, new_sha) in mappings {
         if let Some(existing_raw) = notes_map.get(new_sha) {
+            if existing == ExistingNote::Preserve {
+                continue;
+            }
             if let Ok(existing_log) = AuthorshipLog::deserialize_from_string(existing_raw) {
                 if !existing_log.attestations.is_empty() {
-                    if merge_existing_targets {
+                    if existing == ExistingNote::Merge {
                         existing_by_target
                             .entry(new_sha.clone())
                             .or_insert(existing_log);
@@ -789,7 +809,7 @@ fn shift_authorship_notes_with_existing_mode(
         };
 
         let Ok(log) = AuthorshipLog::deserialize_from_string(raw_note) else {
-            if !merge_existing_targets {
+            if existing == ExistingNote::ReplaceEmpty {
                 verbatim_writes.push((new_sha.clone(), raw_note.clone()));
             }
             continue;

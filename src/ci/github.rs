@@ -27,6 +27,8 @@ struct GithubCiPullRequest {
     head: GithubCiPullRequestReference,
     merged: bool,
     merge_commit_sha: Option<String>,
+    #[serde(default)]
+    merged_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -43,6 +45,10 @@ struct GithubCiRepository {
 }
 
 pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
+    Ok(github_ci_event()?.map(|(context, _)| context))
+}
+
+pub(crate) fn github_ci_event() -> Result<Option<(CiContext, Option<i64>)>, GitAiError> {
     let env_event_name = std::env::var("GITHUB_EVENT_NAME").unwrap_or_default();
     let env_event_path = std::env::var("GITHUB_EVENT_PATH").unwrap_or_default();
 
@@ -122,7 +128,11 @@ pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
 
         let repo = find_repository_in_path(&clone_dir.clone())?;
 
-        return Ok(Some(CiContext {
+        let merged_at = pull_request
+            .merged_at
+            .and_then(|time| chrono::DateTime::parse_from_rfc3339(&time).ok())
+            .map(|time| time.timestamp());
+        let context = CiContext {
             repo,
             event: CiEvent::Merge {
                 merge_commit_sha,
@@ -133,7 +143,8 @@ pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
                 fork_clone_url: authenticated_fork_url,
             },
             temp_dir: PathBuf::from(clone_dir),
-        }));
+        };
+        return Ok(Some((context, merged_at)));
     }
 
     if event_payload.action.as_deref() != Some("synchronize") {
@@ -175,55 +186,22 @@ pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
         format!("pull/{}/head:refs/github/pr/{}", pr_number, pr_number),
     ])?;
 
-    let previous_head_is_local = exec_git(&[
-        "-C".to_string(),
-        clone_dir.clone(),
-        "rev-parse".to_string(),
-        "--verify".to_string(),
-        format!("{}^{{commit}}", previous_head_sha),
-    ])
-    .is_ok();
-
-    if !previous_head_is_local {
-        let previous_head_fetch_url = authenticated_fork_url
-            .as_ref()
-            .unwrap_or(&authenticated_url);
-        let previous_head_ref = format!("refs/git-ai/github/pr/{}/previous-head", pr_number);
-        exec_git(&[
-            "-C".to_string(),
-            clone_dir.clone(),
-            "fetch".to_string(),
-            previous_head_fetch_url.clone(),
-            previous_head_sha.clone(),
-        ])?;
-        exec_git(&[
-            "-C".to_string(),
-            clone_dir.clone(),
-            "update-ref".to_string(),
-            previous_head_ref,
-            previous_head_sha.clone(),
-        ])?;
-    }
-
+    // CiContext fetches a missing previous SHA from this PR's remote.
     let repo = find_repository_in_path(&clone_dir.clone())?;
 
-    Ok(Some(CiContext {
+    let context = CiContext {
         repo,
         event: CiEvent::Sync {
             previous_head_sha,
             head_sha: current_head_sha,
-            base_ref,
+            base_ref: format!("refs/heads/{base_ref}"),
             base_sha,
             previous_base_sha: None,
-            previous_head_fetch_remote: Some(
-                authenticated_fork_url
-                    .as_ref()
-                    .unwrap_or(&authenticated_url)
-                    .clone(),
-            ),
+            previous_head_fetch_remote: authenticated_fork_url,
         },
         temp_dir: PathBuf::from(clone_dir),
-    }))
+    };
+    Ok(Some((context, None)))
 }
 
 fn authenticate_clone_url(clone_url: &str, token: &str) -> String {
