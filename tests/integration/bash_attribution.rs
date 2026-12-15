@@ -1077,3 +1077,91 @@ fn test_edge_extension_recovery_metric_copies_source_session_tool_and_model() {
         "edge recovery metric should copy the neighboring AI session id"
     );
 }
+
+fn merge_shell_hook(repo: &TestRepo, phase: &str, command: &str) {
+    let input = json!({
+        "session_id": "merge-session",
+        "cwd": repo.canonical_path(),
+        "hook_event_name": phase,
+        "tool_name": "Bash",
+        "tool_use_id": "merge-call",
+        "tool_input": { "command": command },
+    });
+    repo.git_ai(&["checkpoint", "codex", "--hook-input", &input.to_string()])
+        .unwrap();
+}
+
+fn check_shell_merge(recovery_only: bool) {
+    let (_dir, db) = isolated_bash_history_db_path();
+    let mut repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_BASH_CHECKPOINT_DB_PATH", &db)]);
+    repo.patch_git_ai_config(|patch| {
+        patch.feature_flags = Some(json!({"bash_checkpoints_v2": recovery_only}));
+    });
+
+    let write = |path: &str, contents: &str| fs::write(repo.path().join(path), contents).unwrap();
+    write("conflict", "base\n");
+    repo.stage_all_and_commit("base").unwrap();
+    let mut conflict = repo.filename("conflict");
+    conflict.assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.git(&["branch", "topic"]).unwrap();
+
+    write("conflict", "main\n");
+    write("one", "handwritten\n");
+    write("two", "incoming\n");
+    repo.stage_all_and_commit("incoming").unwrap();
+    conflict.assert_committed_lines(lines!["main".unattributed_human()]);
+    let mut one = repo.filename("one");
+    let mut two = repo.filename("two");
+    one.assert_committed_lines(lines!["handwritten".unattributed_human()]);
+    two.assert_committed_lines(lines!["incoming".unattributed_human()]);
+
+    repo.git(&["checkout", "topic"]).unwrap();
+    write("conflict", "topic\n");
+    repo.stage_all_and_commit("diverge").unwrap();
+    conflict.assert_committed_lines(lines!["topic".unattributed_human()]);
+
+    let command = "git merge main; echo adjacent >> two; echo new > extra";
+    merge_shell_hook(&repo, "PreToolUse", command);
+    assert!(repo.git(&["merge", "main"]).is_err());
+    write("two", "incoming\nadjacent\n");
+    write("extra", "new\n");
+    merge_shell_hook(&repo, "PostToolUse", command);
+
+    write("conflict", "resolved\n");
+    repo.git(&["add", "conflict"]).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "conflict"]).unwrap();
+    let merged = repo.stage_all_and_commit("resolve").unwrap();
+    let mut check = |log: &git_ai::authorship::authorship_log_serialization::AuthorshipLog| {
+        // Blame can follow the incoming parent even when the merge note is polluted.
+        for path in ["one", "two"] {
+            assert!(
+                !log.attestations.iter().any(|f| f.file_path == path
+                    && f.entries
+                        .iter()
+                        .any(|e| e.line_ranges.iter().any(|r| r.contains(1)))),
+                "incoming line in {path} was claimed: {:?}",
+                log.attestations
+            );
+        }
+        conflict.assert_committed_lines(lines!["resolved".ai()]);
+        one.assert_committed_lines(lines!["handwritten".unattributed_human()]);
+        two.assert_committed_lines(lines!["incoming".unattributed_human(), "adjacent".ai()]);
+        repo.filename("extra")
+            .assert_committed_lines(lines!["new".ai()]);
+    };
+    check(&merged.authorship_log);
+    repo.git(&["checkout", "main"]).unwrap();
+    repo.git(&["merge", "--squash", &merged.commit_sha])
+        .unwrap();
+    check(&repo.commit("squash").unwrap().authorship_log);
+}
+
+#[test]
+fn shell_merge_keeps_incoming_lines_out_of_checkpoints_and_squash() {
+    check_shell_merge(false);
+}
+
+#[test]
+fn shell_merge_keeps_incoming_lines_out_of_recovery_and_squash() {
+    check_shell_merge(true);
+}
