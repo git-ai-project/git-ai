@@ -1080,6 +1080,79 @@ fn first_commit_after_restart_with_late_trace_and_reused_subject_gets_authorship
         .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
 }
 
+fn capture_commit_trace(
+    repo: &TestRepo,
+    args: &[&str],
+    trace_name: &str,
+    commit_date: &str,
+) -> Vec<Value> {
+    let trace = repo.test_home_path().join(trace_name);
+    repo.git_without_test_sync_for_test(
+        args,
+        &[
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ("GIT_COMMITTER_DATE", commit_date),
+        ],
+    )
+    .unwrap();
+    fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn replay_commit_trace(repo: &TestRepo, frames: &[Value]) {
+    let baseline = repo.daemon_total_completion_count();
+    send_trace_frames(&repo.daemon_trace_socket_path(), frames);
+    repo.wait_for_daemon_total_completion_count(baseline, baseline + 1);
+}
+
+fn set_commit_trace_time(frames: &mut [Value], seconds: u64) {
+    for frame in frames {
+        frame.as_object_mut().unwrap().remove("time");
+        frame["time_ns"] = json!(seconds * 1_000_000_000);
+    }
+}
+
+#[test]
+fn cold_dry_run_commit_does_not_overwrite_recent_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    let mut file = repo.filename("dry-run.txt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let commit_date = format!("@{now} +0000");
+    file.set_contents(lines!["first ai line".ai()]);
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    repo.commit_with_env("first", &[("GIT_COMMITTER_DATE", &commit_date)], None)
+        .unwrap();
+    file.assert_committed_lines(lines!["first ai line".ai()]);
+    file.insert_at(1, lines!["second ai line".ai()]);
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    repo.commit_with_env("second", &[("GIT_COMMITTER_DATE", &commit_date)], None)
+        .unwrap();
+    file.assert_committed_lines(lines!["first ai line".ai(), "second ai line".ai()]);
+    let note = repo.read_authorship_note("HEAD").unwrap();
+
+    repo.restart_dedicated_daemon_for_test();
+    fs::write(repo.path().join("dry-run.txt"), "staged edit\n").unwrap();
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    let mut trace = capture_commit_trace(
+        &repo,
+        &["commit", "--dry-run", "-m", "unused subject"],
+        "dry-run.jsonl",
+        &commit_date,
+    );
+    set_commit_trace_time(&mut trace, now);
+    replay_commit_trace(&repo, &trace);
+    assert_eq!(
+        repo.read_authorship_note("HEAD").as_deref(),
+        Some(note.as_str())
+    );
+}
+
 #[test]
 #[serial]
 fn checkpoint_delegate_autostarts_daemon_when_unavailable() {

@@ -264,6 +264,10 @@ impl RefCursor {
         state: &FamilyState,
     ) -> Result<(HashMap<String, String>, bool), GitAiError> {
         cmd.ref_changes.clear();
+        if cmd.primary_command.as_deref() == Some("commit") && commit_is_dry_run(&cmd.invoked_args)
+        {
+            return Ok((HashMap::new(), false));
+        }
         self.initialize_from_command_reflog_start_offsets(cmd)?;
         let command_start_refs =
             refs_at_reflog_start_offsets(&self.family, &cmd.reflog_start_offsets)?;
@@ -3219,6 +3223,45 @@ impl ExpectedTransition {
         }
         true
     }
+}
+
+fn commit_is_dry_run(args: &[String]) -> bool {
+    if !crate::git::cli_parser::is_dry_run(args) {
+        return false;
+    }
+    let mut args = args.iter().map(String::as_str);
+    let mut dry_run = false;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--" => break,
+            "--dry-run" => dry_run = true,
+            "--no-dry-run" => dry_run = false,
+            "--message"
+            | "--file"
+            | "--template"
+            | "--reuse-message"
+            | "--reedit-message"
+            | "--fixup"
+            | "--squash"
+            | "--author"
+            | "--date"
+            | "--pathspec-from-file"
+            | "--trailer" => {
+                args.next();
+            }
+            _ => {
+                if let Some(short) = arg.strip_prefix('-').filter(|arg| !arg.starts_with('-'))
+                    && let Some((idx, option)) =
+                        short.char_indices().find(|&(_, c)| "mFtcCS".contains(c))
+                    && option != 'S'
+                    && idx + 1 == short.len()
+                {
+                    args.next();
+                }
+            }
+        }
+    }
+    dry_run
 }
 
 fn commit_reflog_messages(args: &[String], amend: bool) -> HashSet<String> {
