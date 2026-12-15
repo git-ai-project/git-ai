@@ -8644,6 +8644,17 @@ impl ActorDaemonCoordinator {
                     ))
                 }
             }
+            ControlRequest::CompactMetrics => {
+                if let Some(worker) = &self.telemetry_worker {
+                    worker.compact_metrics().await.map(|deleted| {
+                        ControlResponse::ok(None, Some(json!({ "deleted": deleted })))
+                    })
+                } else {
+                    Err(GitAiError::Generic(
+                        "telemetry worker is not available".into(),
+                    ))
+                }
+            }
             ControlRequest::StatsIngest => serde_json::to_value(IngestLossSnapshot::capture(self))
                 .map(|v| ControlResponse::ok(None, Some(v)))
                 .map_err(GitAiError::from),
@@ -11096,6 +11107,7 @@ fn checkpoint_control_response_timeout(
             Duration::from_secs(timeout_secs.saturating_add(5))
         }
         ControlRequest::ReingestMetrics { .. } => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
+        ControlRequest::CompactMetrics => Duration::from_secs(3600),
         ControlRequest::Shutdown => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
     }

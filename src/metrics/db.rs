@@ -267,7 +267,7 @@ impl MetricsDatabase {
         Ok(home.join(".git-ai").join("internal").join("metrics-db"))
     }
 
-    pub(crate) fn compact() -> Result<usize, GitAiError> {
+    pub(crate) fn compact_without_daemon() -> Result<usize, GitAiError> {
         let retention_days =
             Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
         let conn = crate::sqlite::open_with_flags_and_memory_limits(
@@ -277,18 +277,82 @@ impl MetricsDatabase {
         let mut db = Self { conn };
         db.conn.prepare("SELECT id FROM metrics LIMIT 0")?;
         db.initialize_schema()?;
-        let pruned = db.prune_old_metrics(current_unix_ts(), retention_days)?;
-        db.conn.pragma_update(None, "auto_vacuum", "FULL")?;
-        db.conn.execute_batch("VACUUM")?;
-        let busy: i64 = db
+        db.compact_with_retention(retention_days)
+    }
+
+    pub(crate) fn compact(&mut self) -> Result<usize, GitAiError> {
+        let retention_days =
+            Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
+        let expected = std::fs::canonicalize(Self::database_path()?)?;
+        if self
+            .conn
+            .path()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            != Some(expected)
+        {
+            return Err(GitAiError::Generic(
+                "The background service is not using the configured metrics database.".into(),
+            ));
+        }
+        self.compact_with_retention(retention_days)
+    }
+
+    fn compact_with_retention(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
+        let result = self.compact_and_checkpoint(retention_days);
+        match result {
+            Err(GitAiError::SqliteError(ref error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) =>
+            {
+                Err(GitAiError::Generic(format!(
+                    "{error}. Free disk space and retry; retention deletions may already have been applied."
+                )))
+            }
+            _ => result,
+        }
+    }
+
+    fn compact_and_checkpoint(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
+        let pruned = self.prune_old_metrics(current_unix_ts(), retention_days)?;
+        self.conn.pragma_update(None, "auto_vacuum", "FULL")?;
+        #[cfg(feature = "test-support")]
+        self.wait_at_compact_test_barrier()?;
+        let temp_store: i64 = self
+            .conn
+            .pragma_query_value(None, "temp_store", |row| row.get(0))?;
+        self.conn.pragma_update(None, "temp_store", "FILE")?;
+        let vacuum = self.conn.execute_batch("VACUUM");
+        let restore = self.conn.pragma_update(None, "temp_store", temp_store);
+        vacuum?;
+        restore?;
+        let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy != 0 {
             return Err(GitAiError::Generic(
-                "Could not truncate the metrics WAL. Stop all Git AI processes and retry.".into(),
+                "Could not truncate the metrics WAL because another connection is using it. Retry when it is idle.".into(),
             ));
         }
         Ok(pruned)
+    }
+
+    #[cfg(feature = "test-support")]
+    fn wait_at_compact_test_barrier(&self) -> Result<(), GitAiError> {
+        let Some(dir) = std::env::var_os("GIT_AI_TEST_METRICS_COMPACT_BARRIER") else {
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::write(dir.join("compact-started"), [])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let release = dir.join("compact-release");
+        while !release.exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(GitAiError::Generic(
+                    "metrics compaction test barrier timed out".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     /// Initialize schema and handle migrations

@@ -398,7 +398,7 @@ fn print_help() {
     eprintln!("    --all                  Reingest all retained events");
     eprintln!("    --from <time> --to <time>  Reingest an RFC3339 [from, to) range");
     eprintln!("    --since <duration>      Reingest a recent s/m/h/d/w duration");
-    eprintln!("  metrics-db         Compact local metrics offline");
+    eprintln!("  metrics-db         Compact the local metrics database");
     eprintln!("  upgrade            Check for updates and install if available");
     eprintln!("    --force               Reinstall latest version even if already up to date");
     eprintln!("  fetch-notes [remote] Synchronously fetch AI authorship notes");

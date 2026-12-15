@@ -1,11 +1,14 @@
 use crate::repos::test_file::ExpectedLineExt;
-use crate::repos::test_repo::TestRepo;
+use crate::repos::test_repo::{DaemonTestScope, TestRepo};
 use crate::test_utils::{
     codex_checkpoint, committed_metric_for_commit, isolated_metrics_db_path, sparse_str, sparse_u64,
 };
+use git_ai::daemon::{ControlRequest, TelemetryEnvelope, send_control_request};
 use git_ai::metrics::events::committed_pos;
 use git_ai::sqlite::open_with_memory_limits;
 use std::fs;
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn looks_like_patch_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.chars().all(|c| c.is_ascii_hexdigit())
@@ -82,7 +85,7 @@ fn new_metrics_db_vacuums_and_prunes_delivered_and_pending_rows_after_seven_days
 #[test]
 fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
     let (_dir, source) = isolated_metrics_db_path();
-    let repo = TestRepo::new();
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     drop(
         git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
     );
@@ -110,7 +113,7 @@ fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
 #[test]
 fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     let (_dir, source) = isolated_metrics_db_path();
-    let repo = TestRepo::new();
+    let mut repo = TestRepo::new_dedicated_daemon();
     let mut file = repo.filename("tracked.txt");
     file.set_contents(lines!["already attributed".ai()]);
     let commit = repo.stage_all_and_commit("Tracked").unwrap();
@@ -141,6 +144,7 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     .unwrap();
     drop(db);
     let before = fs::metadata(&source).unwrap().len();
+    repo.shutdown_dedicated_daemon_for_test();
     repo.git_ai(&["config", "set", "metrics_retention_days", "7"])
         .unwrap();
     repo.git_ai_with_env(
@@ -173,6 +177,107 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
         1
     );
     assert_eq!(repo.read_authorship_note(&commit.commit_sha), Some(note));
+}
+
+#[test]
+fn metrics_db_compact_via_daemon_persists_events_submitted_during_maintenance() {
+    let (dir, source) = isolated_metrics_db_path();
+    let db = open_with_memory_limits(&source).unwrap();
+    db.execute_batch("CREATE TABLE legacy (id INTEGER); DROP TABLE legacy;")
+        .unwrap();
+    drop(db);
+    drop(
+        git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
+    );
+    let db = open_with_memory_limits(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts) VALUES
+          (hex(zeroblob(2097152)), unixepoch() - 8*86400);
+         INSERT OR REPLACE INTO schema_metadata VALUES ('metrics_last_prune_ts', unixepoch());",
+    )
+    .unwrap();
+    drop(db);
+    let before = fs::metadata(&source).unwrap().len();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &source),
+        (
+            "GIT_AI_TEST_METRICS_COMPACT_BARRIER",
+            dir.path().to_str().unwrap(),
+        ),
+    ]);
+    repo.git_ai(&["config", "set", "metrics_retention_days", "7"])
+        .unwrap();
+
+    let cli_db = dir.path().join("must-not-open");
+    let mut compact = repo
+        .git_ai_command_without_pre_sync_for_test(
+            &["metrics-db", "compact"],
+            &[("GIT_AI_TEST_METRICS_DB_PATH", cli_db.to_str().unwrap())],
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = dir.path().join("compact-started");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started.exists() {
+        if compact.try_wait().unwrap().is_some() {
+            let output = compact.wait_with_output().unwrap();
+            panic!(
+                "compact exited without reaching the daemon worker: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        assert!(Instant::now() < deadline, "daemon compaction did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let event =
+        serde_json::from_value(serde_json::json!({"t": ts, "e": 1, "v": {}, "a": {}})).unwrap();
+    let request = ControlRequest::SubmitTelemetry {
+        envelopes: vec![TelemetryEnvelope::Metrics {
+            events: vec![event],
+        }],
+    };
+    const BATCHES: usize = 300;
+    for _ in 0..BATCHES {
+        let response = send_control_request(&repo.daemon_control_socket_path(), &request).unwrap();
+        assert!(response.ok, "{:?}", response.error);
+    }
+    fs::write(dir.path().join("compact-release"), []).unwrap();
+    let output = compact.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Deleted 1 expired event(s)."));
+    assert!(!cli_db.exists());
+    assert!(fs::metadata(&source).unwrap().len() < before / 2);
+    let db = open_with_memory_limits(&source).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM metrics WHERE event_ts = ?1",
+            [ts],
+            |row| row.get::<_, usize>(0)
+        )
+        .unwrap(),
+        BATCHES
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "auto_vacuum", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
+            .unwrap(),
+        "ok"
+    );
 }
 
 #[test]

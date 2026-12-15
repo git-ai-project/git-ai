@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::{Duration, Instant, sleep_until};
 
 const FLUSH_INTERVAL: Duration = Duration::from_secs(3);
@@ -51,10 +51,13 @@ struct FlushRequest {
     completion: tokio::sync::oneshot::Sender<FlushStatus>,
 }
 
-struct MetricsReingestRequest {
-    from_ts: Option<u32>,
-    to_ts: Option<u32>,
-    completion: tokio::sync::oneshot::Sender<Result<usize, String>>,
+enum MetricsMaintenanceRequest {
+    Reingest {
+        from_ts: Option<u32>,
+        to_ts: Option<u32>,
+        completion: oneshot::Sender<Result<usize, String>>,
+    },
+    Compact(oneshot::Sender<Result<usize, GitAiError>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,10 +238,51 @@ const METRICS_PERSIST_DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Work items for the metrics persistence worker.
 enum MetricsPersistRequest {
-    Store(Vec<MetricEvent>),
+    Store(Vec<MetricEvent>, Option<OwnedSemaphorePermit>),
+    Compact(oneshot::Sender<Result<usize, GitAiError>>),
     /// Flush marker: when the ack fires, every `Store` enqueued before this
     /// marker has been written to SQLite.
-    Flush(tokio::sync::oneshot::Sender<()>),
+    Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+struct MetricsPersistQueue {
+    tx: mpsc::UnboundedSender<MetricsPersistRequest>,
+    slots: Arc<Semaphore>,
+    compacting: Arc<AtomicBool>,
+}
+
+impl MetricsPersistQueue {
+    fn new(capacity: usize) -> (Self, mpsc::UnboundedReceiver<MetricsPersistRequest>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = Self {
+            tx,
+            slots: Arc::new(Semaphore::new(capacity)),
+            compacting: Arc::new(AtomicBool::new(false)),
+        };
+        (queue, rx)
+    }
+
+    async fn drain(&self) -> bool {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx.send(MetricsPersistRequest::Flush(ack_tx)).is_ok() && ack_rx.await.is_ok()
+    }
+
+    async fn compact(&self) -> Result<usize, GitAiError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(MetricsPersistRequest::Compact(tx))
+            .map_err(|_| GitAiError::Generic("metrics persistence worker has stopped".into()))?;
+        let result = rx
+            .await
+            .map_err(|_| GitAiError::Generic("metrics compaction was cancelled".into()))?;
+        if !self.drain().await {
+            return Err(GitAiError::Generic(
+                "metrics persistence worker has stopped".into(),
+            ));
+        }
+        result
+    }
 }
 
 /// Send a flush marker through the persist queue and wait for its ack, so
@@ -247,21 +291,12 @@ enum MetricsPersistRequest {
 /// `deadline` in case the persist worker is wedged. Returns true when the
 /// queue was drained.
 async fn drain_metrics_persist_requests(
-    persist_tx: &tokio::sync::mpsc::Sender<MetricsPersistRequest>,
+    persist_queue: &MetricsPersistQueue,
     deadline: Duration,
 ) -> bool {
-    let drain = async {
-        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        if persist_tx
-            .send(MetricsPersistRequest::Flush(ack_tx))
-            .await
-            .is_err()
-        {
-            return false;
-        }
-        ack_rx.await.is_ok()
-    };
-    tokio::time::timeout(deadline, drain).await.unwrap_or(false)
+    tokio::time::timeout(deadline, persist_queue.drain())
+        .await
+        .unwrap_or(false)
 }
 
 /// Handle for submitting telemetry directly within the daemon process.
@@ -269,25 +304,25 @@ async fn drain_metrics_persist_requests(
 pub struct DaemonTelemetryWorkerHandle {
     buffer: Arc<Mutex<TelemetryBuffer>>,
     flush_tx: tokio::sync::mpsc::UnboundedSender<FlushRequest>,
-    metrics_reingest_tx: tokio::sync::mpsc::UnboundedSender<MetricsReingestRequest>,
-    metrics_persist_tx: tokio::sync::mpsc::Sender<MetricsPersistRequest>,
+    metrics_maintenance_tx: mpsc::UnboundedSender<MetricsMaintenanceRequest>,
+    metrics_persist_queue: MetricsPersistQueue,
 }
 
 impl DaemonTelemetryWorkerHandle {
     #[cfg(test)]
     pub fn new_noop() -> Self {
         let (flush_tx, _flush_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (metrics_reingest_tx, _metrics_reingest_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (metrics_persist_tx, persist_rx) =
-            tokio::sync::mpsc::channel(METRICS_PERSIST_QUEUE_CAPACITY);
+        let (metrics_maintenance_tx, _metrics_maintenance_rx) = mpsc::unbounded_channel();
+        let (metrics_persist_queue, persist_rx) =
+            MetricsPersistQueue::new(METRICS_PERSIST_QUEUE_CAPACITY);
         // Keep the receiver alive so noop submissions look like a full-but-
         // healthy queue instead of a dead persist worker.
         std::mem::forget(persist_rx);
         Self {
             buffer: Arc::new(Mutex::new(TelemetryBuffer::new())),
             flush_tx,
-            metrics_reingest_tx,
-            metrics_persist_tx,
+            metrics_maintenance_tx,
+            metrics_persist_queue,
         }
     }
 
@@ -298,19 +333,26 @@ impl DaemonTelemetryWorkerHandle {
         if metric_events.is_empty() {
             return;
         }
-        match self
-            .metrics_persist_tx
-            .try_send(MetricsPersistRequest::Store(metric_events))
-        {
-            Ok(()) => {}
-            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                METRIC_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
+        let queue = &self.metrics_persist_queue;
+        // A VACUUM can take much longer than a normal write. Buffer through it
+        // without blocking producers or dropping batches at the normal limit.
+        let permit = queue.slots.clone().try_acquire_owned().ok();
+        if permit.is_none() && !queue.compacting.load(Ordering::Acquire) {
+            METRIC_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
+            if queue.tx.is_closed() {
+                tracing::error!("telemetry: metrics persistence worker is gone; dropping batch");
+            } else {
                 tracing::warn!("telemetry: metrics persistence queue full; dropping batch");
             }
-            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-                METRIC_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
-                tracing::error!("telemetry: metrics persistence worker is gone; dropping batch");
-            }
+            return;
+        }
+        if queue
+            .tx
+            .send(MetricsPersistRequest::Store(metric_events, permit))
+            .is_err()
+        {
+            METRIC_BATCHES_DROPPED.fetch_add(1, Ordering::Relaxed);
+            tracing::error!("telemetry: metrics persistence worker is gone; dropping batch");
         }
     }
 
@@ -318,7 +360,7 @@ impl DaemonTelemetryWorkerHandle {
     /// to SQLite (bounded). Used at daemon teardown so queued batches are not
     /// lost across a restart.
     pub async fn drain_metrics_persist_queue(&self, deadline: Duration) -> bool {
-        drain_metrics_persist_requests(&self.metrics_persist_tx, deadline).await
+        drain_metrics_persist_requests(&self.metrics_persist_queue, deadline).await
     }
 
     /// Submit telemetry envelopes for batched processing.
@@ -381,8 +423,8 @@ impl DaemonTelemetryWorkerHandle {
         to_ts: Option<u32>,
     ) -> Result<usize, GitAiError> {
         let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
-        self.metrics_reingest_tx
-            .send(MetricsReingestRequest {
+        self.metrics_maintenance_tx
+            .send(MetricsMaintenanceRequest::Reingest {
                 from_ts,
                 to_ts,
                 completion: completion_tx,
@@ -392,6 +434,15 @@ impl DaemonTelemetryWorkerHandle {
             .await
             .map_err(|_| GitAiError::Generic("metrics reingestion was cancelled".to_string()))?
             .map_err(GitAiError::Generic)
+    }
+
+    pub async fn compact_metrics(&self) -> Result<usize, GitAiError> {
+        let (tx, rx) = oneshot::channel();
+        self.metrics_maintenance_tx
+            .send(MetricsMaintenanceRequest::Compact(tx))
+            .map_err(|_| GitAiError::Generic("telemetry worker has stopped".into()))?;
+        rx.await
+            .map_err(|_| GitAiError::Generic("metrics compaction was cancelled".into()))?
     }
 
     /// Returns the current number of metrics waiting for upload.
@@ -594,28 +645,31 @@ pub fn submit_daemon_internal_daemon_logs(events: Vec<DaemonLogEvent>) -> bool {
 pub fn spawn_telemetry_worker() -> DaemonTelemetryWorkerHandle {
     let buffer = Arc::new(Mutex::new(TelemetryBuffer::new()));
     let (flush_tx, flush_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (metrics_reingest_tx, metrics_reingest_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (metrics_persist_tx, metrics_persist_rx) =
-        tokio::sync::mpsc::channel(METRICS_PERSIST_QUEUE_CAPACITY);
+    let (metrics_maintenance_tx, metrics_maintenance_rx) = mpsc::unbounded_channel();
+    let (metrics_persist_queue, metrics_persist_rx) =
+        MetricsPersistQueue::new(METRICS_PERSIST_QUEUE_CAPACITY);
     let handle = DaemonTelemetryWorkerHandle {
         buffer: buffer.clone(),
         flush_tx,
-        metrics_reingest_tx,
-        metrics_persist_tx: metrics_persist_tx.clone(),
+        metrics_maintenance_tx,
+        metrics_persist_queue: metrics_persist_queue.clone(),
     };
     let daemon_id = daemon_run_id().to_string();
     let telemetry_runtime = crate::tokio_runtime::telemetry_runtime();
 
     spawn_metrics_metadata_backfill(telemetry_runtime);
 
-    telemetry_runtime.spawn(metrics_persist_loop(metrics_persist_rx));
+    telemetry_runtime.spawn(metrics_persist_loop(
+        metrics_persist_rx,
+        metrics_persist_queue.compacting.clone(),
+    ));
     telemetry_runtime.spawn(async move {
         telemetry_flush_loop(
             buffer,
             daemon_id,
             flush_rx,
-            metrics_reingest_rx,
-            metrics_persist_tx,
+            metrics_maintenance_rx,
+            metrics_persist_queue,
         )
         .await;
     });
@@ -623,12 +677,16 @@ pub fn spawn_telemetry_worker() -> DaemonTelemetryWorkerHandle {
     handle
 }
 
-/// Drains the bounded metrics-persistence queue: one SQLite write at a time,
+/// Drains the metrics-persistence queue: one SQLite write at a time,
 /// on the telemetry runtime's blocking pool.
-async fn metrics_persist_loop(mut rx: tokio::sync::mpsc::Receiver<MetricsPersistRequest>) {
+async fn metrics_persist_loop(
+    mut rx: mpsc::UnboundedReceiver<MetricsPersistRequest>,
+    compacting: Arc<AtomicBool>,
+) {
     while let Some(request) = rx.recv().await {
         match request {
-            MetricsPersistRequest::Store(metric_events) => {
+            MetricsPersistRequest::Store(metric_events, permit) => {
+                drop(permit);
                 #[cfg(feature = "test-support")]
                 if let Ok(raw_delay_ms) = std::env::var("GIT_AI_TEST_METRICS_PERSIST_DELAY_MS")
                     && let Ok(delay_ms) = raw_delay_ms.parse::<u64>()
@@ -647,6 +705,18 @@ async fn metrics_persist_loop(mut rx: tokio::sync::mpsc::Receiver<MetricsPersist
                 if let Err(e) = result {
                     tracing::warn!(%e, "telemetry: failed to persist metrics locally");
                 }
+            }
+            MetricsPersistRequest::Compact(completion) => {
+                compacting.store(true, Ordering::Release);
+                let result = tokio::task::spawn_blocking(compact_metrics_in_db)
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(GitAiError::Generic(format!(
+                            "metrics compaction task panicked: {e}"
+                        )))
+                    });
+                compacting.store(false, Ordering::Release);
+                let _ = completion.send(result);
             }
             MetricsPersistRequest::Flush(ack) => {
                 let _ = ack.send(());
@@ -696,13 +766,12 @@ async fn telemetry_flush_loop(
     buffer: Arc<Mutex<TelemetryBuffer>>,
     daemon_id: String,
     mut flush_rx: tokio::sync::mpsc::UnboundedReceiver<FlushRequest>,
-    mut metrics_reingest_rx: tokio::sync::mpsc::UnboundedReceiver<MetricsReingestRequest>,
-    metrics_persist_tx: tokio::sync::mpsc::Sender<MetricsPersistRequest>,
+    mut metrics_maintenance_rx: mpsc::UnboundedReceiver<MetricsMaintenanceRequest>,
+    metrics_persist_queue: MetricsPersistQueue,
 ) {
     let started_at = std::time::Instant::now();
     let mut next_heartbeat_at = started_at + DAEMON_LOG_HEARTBEAT_INTERVAL;
     let mut flush_requests: Vec<FlushRequest> = Vec::new();
-    let mut metrics_reingest_requests: Vec<MetricsReingestRequest> = Vec::new();
 
     loop {
         tokio::select! {
@@ -710,27 +779,25 @@ async fn telemetry_flush_loop(
             Some(request) = flush_rx.recv() => {
                 flush_requests.push(request);
             }
-            Some(request) = metrics_reingest_rx.recv() => {
-                metrics_reingest_requests.push(request);
-            }
-        }
-
-        if !metrics_reingest_requests.is_empty() {
-            let persist_queue_drained =
-                drain_metrics_persist_requests(&metrics_persist_tx, METRICS_PERSIST_DRAIN_DEADLINE)
-                    .await;
-            for request in metrics_reingest_requests.drain(..) {
-                let result = if persist_queue_drained {
-                    tokio::task::spawn_blocking(move || {
-                        reingest_metrics_in_db(request.from_ts, request.to_ts)
-                    })
-                    .await
-                    .map_err(|error| format!("metrics reingestion task panicked: {error}"))
-                    .and_then(|result| result.map_err(|error| error.to_string()))
-                } else {
-                    Err("timed out waiting for queued metrics to persist".to_string())
-                };
-                let _ = request.completion.send(result);
+            Some(request) = metrics_maintenance_rx.recv() => {
+                match request {
+                    MetricsMaintenanceRequest::Reingest {from_ts, to_ts, completion} => {
+                        let result = if drain_metrics_persist_requests(
+                            &metrics_persist_queue, METRICS_PERSIST_DRAIN_DEADLINE
+                        ).await {
+                            tokio::task::spawn_blocking(move || reingest_metrics_in_db(from_ts, to_ts))
+                                .await
+                                .map_err(|error| format!("metrics reingestion task panicked: {error}"))
+                                .and_then(|result| result.map_err(|error| error.to_string()))
+                        } else {
+                            Err("timed out waiting for queued metrics to persist".to_string())
+                        };
+                        let _ = completion.send(result);
+                    }
+                    MetricsMaintenanceRequest::Compact(completion) => {
+                        let _ = completion.send(metrics_persist_queue.compact().await);
+                    }
+                }
             }
         }
 
@@ -753,8 +820,11 @@ async fn telemetry_flush_loop(
         // must reach SQLite first, or the DB-based pending count under-reports
         // and a restart loses them after `await` reported success.
         if flush_mode == FlushMode::Await
-            && !drain_metrics_persist_requests(&metrics_persist_tx, METRICS_PERSIST_DRAIN_DEADLINE)
-                .await
+            && !drain_metrics_persist_requests(
+                &metrics_persist_queue,
+                METRICS_PERSIST_DRAIN_DEADLINE,
+            )
+            .await
         {
             tracing::warn!("telemetry: awaited flush proceeding without a full persist drain");
         }
@@ -821,6 +891,14 @@ fn reingest_metrics_in_db(from_ts: Option<u32>, to_ts: Option<u32>) -> Result<us
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
     db_lock.reingest_metrics(from_ts, to_ts)
+}
+
+fn compact_metrics_in_db() -> Result<usize, GitAiError> {
+    let db = MetricsDatabase::global()?;
+    let mut db_lock = db
+        .lock()
+        .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
+    db_lock.compact()
 }
 
 fn take_telemetry_flush_snapshot(
@@ -1971,13 +2049,13 @@ mod tests {
     #[tokio::test]
     async fn metrics_persist_queue_drops_loudly_when_full() {
         let (flush_tx, _flush_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (metrics_reingest_tx, _metrics_reingest_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (metrics_persist_tx, _persist_rx) = tokio::sync::mpsc::channel(1);
+        let (metrics_maintenance_tx, _metrics_maintenance_rx) = mpsc::unbounded_channel();
+        let (metrics_persist_queue, _persist_rx) = MetricsPersistQueue::new(1);
         let handle = DaemonTelemetryWorkerHandle {
             buffer: Arc::new(Mutex::new(TelemetryBuffer::new())),
             flush_tx,
-            metrics_reingest_tx,
-            metrics_persist_tx,
+            metrics_maintenance_tx,
+            metrics_persist_queue,
         };
         let event: MetricEvent = serde_json::from_str(&event_json(1)).unwrap();
 
