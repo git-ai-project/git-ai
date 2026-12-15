@@ -7955,6 +7955,11 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             let amend_result = run_blocking_side_effect(|| {
+                                recover_cross_worktree_working_log(
+                                    &repo,
+                                    old_head,
+                                    Some(new_head),
+                                )?;
                                 crate::authorship::post_commit::post_commit_amend_with_recovery_timestamps_detailed(
                                     &repo,
                                     old_head,

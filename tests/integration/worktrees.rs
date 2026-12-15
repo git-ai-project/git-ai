@@ -502,10 +502,16 @@ fn cross_worktree_update_ref_preserves_working_log_across_successive_moves() {
     assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::FastForward);
 }
 
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_for_amend() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Amend);
+}
+
 enum AfterRefUpdate {
     Commit,
     Status,
     FastForward,
+    Amend,
 }
 
 fn assert_cross_worktree_update_ref_attribution(checkpoint_after_update: bool, fast_forward: bool) {
@@ -573,7 +579,7 @@ fn assert_cross_worktree_update_ref_attribution_with(
                 .unwrap();
             repo.sync_daemon();
         }
-        AfterRefUpdate::Commit => {}
+        AfterRefUpdate::Commit | AfterRefUpdate::Amend => {}
     }
 
     if checkpoint_after_update {
@@ -588,8 +594,12 @@ fn assert_cross_worktree_update_ref_attribution_with(
 
     repo.git_from_working_dir(&linked_wt, &["add", "ai.txt"])
         .unwrap();
-    repo.git_from_working_dir(&linked_wt, &["commit", "-qm", "result"])
-        .unwrap();
+    let commit_args: &[&str] = if matches!(after_update, AfterRefUpdate::Amend) {
+        &["commit", "--amend", "--no-edit"]
+    } else {
+        &["commit", "-qm", "result"]
+    };
+    repo.git_from_working_dir(&linked_wt, commit_args).unwrap();
 
     let linked_repo = crate::repos::test_repo::TestRepo::new_at_path(&linked_wt);
     let expected = if fast_forward {
