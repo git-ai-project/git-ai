@@ -180,6 +180,36 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
 }
 
 #[test]
+fn metrics_db_compact_via_daemon_honors_cli_retention_override() {
+    let (_dir, source) = isolated_metrics_db_path();
+    drop(
+        git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
+    );
+    let db = open_with_memory_limits(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts) VALUES ('{}', unixepoch() - 400*86400);
+         INSERT OR REPLACE INTO schema_metadata VALUES ('metrics_last_prune_ts', unixepoch());",
+    )
+    .unwrap();
+    drop(db);
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", &source)]);
+    let output = repo
+        .git_ai_with_env_without_pre_sync_for_test(
+            &["metrics-db", "compact"],
+            &[("GIT_AI_METRICS_RETENTION_DAYS", "730")],
+        )
+        .unwrap();
+    assert!(output.contains("Deleted 0 expired event(s)."), "{output}");
+    let db = open_with_memory_limits(&source).unwrap();
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM metrics", [], |row| row
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
 fn metrics_db_compact_via_daemon_persists_events_submitted_during_maintenance() {
     let (dir, source) = isolated_metrics_db_path();
     let db = open_with_memory_limits(&source).unwrap();

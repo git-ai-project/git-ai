@@ -1,3 +1,4 @@
+use crate::config::Config;
 use crate::daemon::{ControlRequest, DaemonConfig, DaemonLock, send_control_request};
 use crate::error::GitAiError;
 use crate::metrics::db::MetricsDatabase;
@@ -47,13 +48,16 @@ struct CompactResponse {
 }
 
 fn compact() -> Result<usize, GitAiError> {
+    let retention_days = Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
     let config = DaemonConfig::from_env_or_default_paths()?;
     if let Ok(_lock) = DaemonLock::acquire(&config.lock_path) {
-        return MetricsDatabase::compact_without_daemon();
+        return MetricsDatabase::compact_without_daemon(retention_days);
     }
 
-    let response =
-        send_control_request(&config.control_socket_path, &ControlRequest::CompactMetrics)?;
+    let response = send_control_request(
+        &config.control_socket_path,
+        &ControlRequest::CompactMetrics { retention_days },
+    )?;
     if !response.ok {
         let error = response.error.unwrap_or_else(|| "compaction failed".into());
         if error.contains("invalid control request") && error.contains("metrics.compact") {

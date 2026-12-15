@@ -31,7 +31,7 @@ pub enum ControlRequest {
         to_ts: Option<u32>,
     },
     #[serde(rename = "metrics.compact")]
-    CompactMetrics,
+    CompactMetrics { retention_days: u32 },
     /// Report ingest loss counters (dropped trace payloads/connections).
     #[serde(rename = "stats.ingest")]
     StatsIngest,
