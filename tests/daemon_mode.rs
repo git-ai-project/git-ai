@@ -1037,6 +1037,161 @@ fn dedicated_daemon_restart_rejects_pending_traced_command_for_test() {
 }
 
 #[test]
+fn first_commit_after_restart_with_late_trace_and_reused_subject_gets_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    fs::write(repo.path().join("restart.txt"), "base\n").unwrap();
+    let base = repo
+        .stage_all_and_commit("reused subject")
+        .unwrap()
+        .commit_sha;
+    repo.filename("restart.txt")
+        .assert_committed_lines(lines!["base".unattributed_human()]);
+    let base_note = repo.read_authorship_note(&base);
+
+    repo.restart_dedicated_daemon_for_test();
+    fs::write(repo.path().join("restart.txt"), "base\nai edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "restart.txt"])
+        .unwrap();
+    repo.git(&["add", "restart.txt"]).unwrap();
+    repo.sync_daemon_force();
+
+    // Deliver the real commit's trace after the HEAD reflog has been appended.
+    let trace = repo.test_home_path().join("commit-trace.jsonl");
+    repo.git_without_test_sync_for_test(
+        &["commit", "-m", "reused subject"],
+        &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+    )
+    .unwrap();
+    let frames: Vec<Value> = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let baseline = repo.daemon_total_completion_count();
+    send_trace_frames(&repo.daemon_trace_socket_path(), &frames);
+    repo.wait_for_daemon_total_completion_count(baseline, baseline + 1);
+
+    assert!(
+        repo.read_authorship_note("HEAD").is_some(),
+        "missing authorship note on the first commit after restart"
+    );
+    assert_eq!(repo.read_authorship_note(&base), base_note);
+    repo.filename("restart.txt")
+        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
+}
+
+fn capture_commit_trace(
+    repo: &TestRepo,
+    args: &[&str],
+    trace_name: &str,
+    commit_date: &str,
+) -> Vec<Value> {
+    let trace = repo.test_home_path().join(trace_name);
+    repo.git_without_test_sync_for_test(
+        args,
+        &[
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ("GIT_COMMITTER_DATE", commit_date),
+        ],
+    )
+    .unwrap();
+    fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+fn replay_commit_trace(repo: &TestRepo, frames: &[Value]) {
+    let baseline = repo.daemon_total_completion_count();
+    send_trace_frames(&repo.daemon_trace_socket_path(), frames);
+    repo.wait_for_daemon_total_completion_count(baseline, baseline + 1);
+}
+
+fn set_commit_trace_time(frames: &mut [Value], seconds: u64) {
+    for frame in frames {
+        frame.as_object_mut().unwrap().remove("time");
+        frame["time_ns"] = json!(seconds * 1_000_000_000);
+    }
+}
+
+#[test]
+fn cold_dry_run_commit_does_not_overwrite_recent_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    let mut file = repo.filename("dry-run.txt");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let commit_date = format!("@{now} +0000");
+    file.set_contents(lines!["first ai line".ai()]);
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    repo.commit_with_env("first", &[("GIT_COMMITTER_DATE", &commit_date)], None)
+        .unwrap();
+    file.assert_committed_lines(lines!["first ai line".ai()]);
+    file.insert_at(1, lines!["second ai line".ai()]);
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    repo.commit_with_env("second", &[("GIT_COMMITTER_DATE", &commit_date)], None)
+        .unwrap();
+    file.assert_committed_lines(lines!["first ai line".ai(), "second ai line".ai()]);
+    let note = repo.read_authorship_note("HEAD").unwrap();
+
+    repo.restart_dedicated_daemon_for_test();
+    fs::write(repo.path().join("dry-run.txt"), "staged edit\n").unwrap();
+    repo.git(&["add", "dry-run.txt"]).unwrap();
+    let mut trace = capture_commit_trace(
+        &repo,
+        &["commit", "--dry-run", "-m", "unused subject"],
+        "dry-run.jsonl",
+        &commit_date,
+    );
+    set_commit_trace_time(&mut trace, now);
+    replay_commit_trace(&repo, &trace);
+    assert_eq!(
+        repo.read_authorship_note("HEAD").as_deref(),
+        Some(note.as_str())
+    );
+}
+
+#[test]
+fn cold_amend_with_abbreviated_dry_run_negation_gets_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    let path = repo.path().join("amended.txt");
+    fs::write(&path, "base\n").unwrap();
+    let base = repo.stage_all_and_commit("base").unwrap().commit_sha;
+    repo.filename("amended.txt")
+        .assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.restart_dedicated_daemon_for_test();
+
+    fs::write(&path, "base\nai edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "amended.txt"])
+        .unwrap();
+    repo.git(&["add", "amended.txt"]).unwrap();
+    repo.sync_daemon_force();
+    let trace = capture_commit_trace(
+        &repo,
+        &[
+            "commit",
+            "--dry-run",
+            "--no-dry",
+            "--amend",
+            "-m",
+            "amended",
+        ],
+        "negated-dry-run.jsonl",
+        "@1700000000 +0000",
+    );
+    assert_ne!(repo.git_og(&["rev-parse", "HEAD"]).unwrap().trim(), base);
+    replay_commit_trace(&repo, &trace);
+    assert!(
+        repo.read_authorship_note("HEAD").is_some(),
+        "the real amend must get an authorship note"
+    );
+    repo.filename("amended.txt")
+        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
+}
+
+#[test]
 #[serial]
 fn checkpoint_delegate_autostarts_daemon_when_unavailable() {
     // Test builds disable daemon auto-spawning from ensure_daemon_running to

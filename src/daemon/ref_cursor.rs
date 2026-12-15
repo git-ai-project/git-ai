@@ -2,7 +2,7 @@ use crate::daemon::analyzers::{command_args, normalized_args};
 use crate::daemon::domain::{Confidence, FamilyKey, FamilyState, NormalizedCommand, RefChange};
 use crate::error::GitAiError;
 use crate::git::cli_parser::{
-    explicit_rebase_branch_arg, parse_git_cli_args, summarize_rebase_args,
+    explicit_rebase_branch_arg, is_dry_run, parse_git_cli_args, summarize_rebase_args,
 };
 use crate::git::fast_reader::{FastRefReader, HeadKind};
 use crate::git::find_repository_in_path;
@@ -390,6 +390,12 @@ impl RefCursor {
                     self.command_start_hints.insert(key.clone(), offset);
                 }
                 self.initialize_reflog_cursor(&key, seed)?;
+            } else if cmd.primary_command.as_deref() == Some("commit")
+                && !is_dry_run(&cmd.invoked_args)
+            {
+                // An EOF capture cannot seed HEAD, but it can distinguish this
+                // commit from older matching entries in the reflog.
+                self.command_start_hints.insert(key, offset);
             } else if command_can_clamp_non_authoritative_cold_seed(cmd) {
                 let seed = self.clamp_seed_to_own_entry(&key, offset, cmd)?;
                 if seed != offset {
