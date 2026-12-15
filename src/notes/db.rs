@@ -18,6 +18,7 @@ use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must equal MIGRATIONS.len()).
 const SCHEMA_VERSION: usize = 1;
+const CLAIM_TIMEOUT_SECS: i64 = 600;
 
 /// Database migrations — each entry upgrades the schema by one version.
 const MIGRATIONS: &[&str] = &[
@@ -50,6 +51,7 @@ pub struct PendingNote {
     pub commit_sha: String,
     pub content: String,
     pub attempts: i64,
+    claimed_at: i64,
 }
 
 /// SQLite wrapper for notes storage and queue.
@@ -230,10 +232,10 @@ impl NotesDatabase {
     /// - New rows are inserted with `synced = 0` (pending upload).
     /// - If the row already exists with *the same content*, the `synced` flag and
     ///   attempt count are preserved.
-    /// - If the content changed, `synced` and `attempts` are reset to 0 so the
-    ///   updated note is queued for re-upload.
+    /// - Both write paths reschedule changed content (positive next_retry_at)
+    ///   without releasing an in-flight upload. Its reply must not clear that work.
     pub fn upsert_note(&mut self, commit_sha: &str, content: &str) -> Result<(), GitAiError> {
-        let now = unix_now();
+        let now = unix_now().max(1);
         self.conn.execute(
             r#"
             INSERT INTO notes (commit_sha, content, synced, created_at, updated_at, next_retry_at)
@@ -255,7 +257,7 @@ impl NotesDatabase {
         if entries.is_empty() {
             return Ok(());
         }
-        let now = unix_now();
+        let now = unix_now().max(1);
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
@@ -281,11 +283,16 @@ impl NotesDatabase {
     /// Insert already-synced rows (used for cache-warming on pull and migration).
     ///
     /// Rows are inserted with `synced = 1`; they act as read cache but are not
-    /// enqueued for upload.
-    pub fn cache_synced_notes(&mut self, entries: &[(String, String)]) -> Result<(), GitAiError> {
+    /// enqueued for upload. Confirm identical idle notes, but never replace a
+    /// different pending edit or take over an upload still in flight.
+    pub fn cache_synced_notes(
+        &mut self,
+        entries: &[(String, String)],
+    ) -> Result<usize, GitAiError> {
         if entries.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let mut cached = 0;
         let now = unix_now();
         let tx = self.conn.transaction()?;
         {
@@ -298,14 +305,16 @@ impl NotesDatabase {
                     synced       = 1,
                     last_sync_at = excluded.last_sync_at,
                     updated_at   = excluded.updated_at
+                WHERE notes.synced = 1 OR
+                    (notes.processing_started_at IS NULL AND notes.content = excluded.content)
                 "#,
             )?;
             for (sha, content) in entries {
-                stmt.execute(params![sha, content, now])?;
+                cached += stmt.execute(params![sha, content, now])?;
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(cached)
     }
 
     // ----- Queue operations -----
@@ -313,151 +322,111 @@ impl NotesDatabase {
     /// Lock and return a batch of pending notes for upload.
     ///
     /// Sets `processing_started_at` on selected rows so concurrent workers do not
-    /// pick up the same rows. Stale locks (older than 10 minutes) are automatically
-    /// released before the batch is selected.
+    /// pick up the same rows. Claims expire after ten minutes.
     ///
     /// Rows with `attempts >= 6` are skipped (permanent failure backoff).
     pub fn dequeue_pending(&mut self, batch_size: usize) -> Result<Vec<PendingNote>, GitAiError> {
+        // A write transaction prevents two connections from claiming the
+        // same snapshot. Reclaim expired rows only as we select them.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let now = unix_now();
-        let stale_cutoff = now - 600; // 10 minutes
+        let stale_cutoff = now - CLAIM_TIMEOUT_SECS;
 
-        // Release stale processing locks so they can be retried.
-        self.conn.execute(
-            r#"UPDATE notes
-               SET processing_started_at = NULL
-               WHERE synced = 0
-                 AND processing_started_at IS NOT NULL
-                 AND processing_started_at < ?1"#,
-            params![stale_cutoff],
-        )?;
-
-        // Select eligible rows first, then lock them. Two-step approach avoids
-        // UPDATE ... RETURNING which requires SQLite 3.35+.
-        let shas: Vec<String> = {
-            let mut stmt = self.conn.prepare(
-                r#"SELECT commit_sha FROM notes
-                   WHERE synced = 0
-                     AND processing_started_at IS NULL
-                     AND next_retry_at <= ?1
-                     AND attempts < 6
-                   ORDER BY next_retry_at
-                   LIMIT ?2"#,
+        let ids = {
+            let mut select = tx.prepare(
+                r#"SELECT rowid FROM notes
+                   WHERE synced = 0 AND next_retry_at <= ?1 AND attempts < 6
+                     AND (processing_started_at IS NULL OR processing_started_at < ?2)
+                   ORDER BY next_retry_at LIMIT ?3"#,
             )?;
-            let rows = stmt.query_map(params![now, batch_size as i64], |row| {
-                row.get::<_, String>(0)
+            let rows = select.query_map(params![now, stale_cutoff, batch_size as i64], |r| {
+                r.get::<_, i64>(0)
             })?;
-            rows.filter_map(|r| r.ok()).collect()
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
         };
-
-        if shas.is_empty() {
+        if ids.is_empty() {
             return Ok(Vec::new());
         }
 
-        // Lock the selected rows.
-        let placeholders: String = shas
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(",");
-        let update_sql = format!(
-            "UPDATE notes SET processing_started_at = ?1 WHERE commit_sha IN ({})",
-            placeholders
-        );
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
-        for sha in &shas {
-            params_vec.push(Box::new(sha.clone()));
-        }
-        let param_refs: Vec<&dyn rusqlite::ToSql> = params_vec.iter().map(|b| b.as_ref()).collect();
-        self.conn.execute(&update_sql, param_refs.as_slice())?;
-
-        // Read back the locked rows.
-        let select_sql = format!(
-            "SELECT commit_sha, content, attempts FROM notes WHERE commit_sha IN ({})",
-            shas.iter()
-                .enumerate()
-                .map(|(i, _)| format!("?{}", i + 1))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let mut stmt = self.conn.prepare(&select_sql)?;
-        let sha_params: Vec<Box<dyn rusqlite::ToSql>> = shas
-            .iter()
-            .map(|s| Box::new(s.clone()) as Box<dyn rusqlite::ToSql>)
-            .collect();
-        let sha_param_refs: Vec<&dyn rusqlite::ToSql> =
-            sha_params.iter().map(|b| b.as_ref()).collect();
-        let rows = stmt.query_map(sha_param_refs.as_slice(), |row| {
-            Ok(PendingNote {
-                commit_sha: row.get(0)?,
-                content: row.get(1)?,
-                attempts: row.get(2)?,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    /// Mark a set of notes as successfully synced.
-    ///
-    /// Sets `synced = 1` and clears `processing_started_at`. Returns the number
-    /// of rows updated.
-    pub fn mark_synced(&mut self, commit_shas: &[String]) -> Result<usize, GitAiError> {
-        if commit_shas.is_empty() {
-            return Ok(0);
-        }
-        let now = unix_now();
-
-        // Build a parameterised `IN (...)` clause.
-        let placeholders: String = commit_shas
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 2))
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "UPDATE notes SET synced = 1, last_sync_at = ?1, processing_started_at = NULL \
-             WHERE commit_sha IN ({})",
-            placeholders
-        );
-
-        let mut params_vec: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(now)];
-        for sha in commit_shas {
-            params_vec.push(Box::new(sha.clone()));
-        }
-
-        let params_refs: Vec<&dyn rusqlite::ToSql> =
-            params_vec.iter().map(|p| p.as_ref()).collect();
-        let updated = self.conn.execute(&sql, params_refs.as_slice())?;
-        Ok(updated)
-    }
-
-    /// Mark a batch as failed: release the lock, increment attempts, and schedule
-    /// exponential-backoff retry.
-    pub fn mark_failed(&mut self, commit_shas: &[String], error: &str) -> Result<(), GitAiError> {
-        if commit_shas.is_empty() {
-            return Ok(());
-        }
-        let now = unix_now();
-        let tx = self.conn.transaction()?;
-        for sha in commit_shas {
-            tx.execute(
-                r#"UPDATE notes
-                   SET processing_started_at = NULL,
-                       attempts              = attempts + 1,
-                       last_sync_error       = ?1,
-                       last_sync_at          = ?2,
-                       next_retry_at         = ?2 + (1 << MIN(attempts + 1, 8)) * 5
-                   WHERE commit_sha = ?3 AND synced = 0"#,
-                params![error, now, sha],
+        {
+            // Consume the scheduled retry. Either upsert schedules new work
+            // if the bytes change, even if the write happens in this second.
+            let mut claim = tx.prepare(
+                "UPDATE notes SET processing_started_at = ?1, next_retry_at = 0
+                 WHERE rowid = ?2",
             )?;
+            for id in &ids {
+                claim.execute(params![now, id])?;
+            }
         }
         tx.commit()?;
-        Ok(())
+
+        // Don't hold the writer while copying potentially large payloads.
+        // If an upsert has already replaced a claimed note, its scheduled
+        // retry survives the result of this upload.
+        // Use one read snapshot, not a separate implicit transaction per row.
+        let snapshot = self.conn.transaction()?;
+        let mut read = snapshot.prepare(
+            "SELECT commit_sha, content, attempts FROM notes
+             WHERE rowid = ?1 AND processing_started_at = ?2 AND synced = 0",
+        )?;
+        let mut pending = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut rows = read.query(params![id, now])?;
+            if let Some(row) = rows.next()? {
+                pending.push(PendingNote {
+                    commit_sha: row.get(0)?,
+                    content: row.get(1)?,
+                    attempts: row.get(2)?,
+                    claimed_at: now,
+                });
+            }
+        }
+        drop(read);
+        snapshot.commit()?;
+        Ok(pending)
+    }
+
+    /// Apply the result only to rows still owned by this upload. A newer
+    /// write waits for the old request to finish, then gets its own attempt.
+    pub(crate) fn finish_upload(
+        &mut self,
+        pending: &[PendingNote],
+        error: Option<&str>,
+    ) -> Result<usize, GitAiError> {
+        let now = unix_now();
+        let tx = self.conn.transaction()?;
+        let mut acknowledged = 0;
+        {
+            let mut finish = tx.prepare(
+                r#"UPDATE notes SET processing_started_at = NULL,
+                       synced = (?4 IS NULL), last_sync_error = ?4, last_sync_at = ?3,
+                       attempts = CASE WHEN ?4 IS NULL THEN attempts ELSE attempts + 1 END,
+                       next_retry_at = CASE WHEN ?4 IS NULL THEN 0
+                           ELSE ?3 + (1 << MIN(attempts + 1, 8)) * 5 END
+                   WHERE commit_sha = ?1 AND processing_started_at = ?2
+                     AND synced = 0 AND next_retry_at = 0"#,
+            )?;
+            for note in pending {
+                let count =
+                    finish.execute(params![note.commit_sha, note.claimed_at, now, error])?;
+                if count == 0 {
+                    // Leave any replacement pending with its own retry state.
+                    // An expired claim must not unlock a later upload.
+                    tx.execute(
+                        "UPDATE notes SET processing_started_at = NULL
+                         WHERE commit_sha = ?1 AND processing_started_at = ?2
+                           AND synced = 0 AND next_retry_at <> 0",
+                        params![note.commit_sha, note.claimed_at],
+                    )?;
+                }
+                acknowledged += count;
+            }
+        }
+        tx.commit()?;
+        Ok(acknowledged)
     }
 
     // ----- Read operations -----
@@ -467,11 +436,9 @@ impl NotesDatabase {
         let now = unix_now();
         let count: i64 = self.conn.query_row(
             r#"SELECT COUNT(*) FROM notes
-               WHERE synced = 0
-                 AND processing_started_at IS NULL
-                 AND next_retry_at <= ?1
-                 AND attempts < 6"#,
-            params![now],
+               WHERE synced = 0 AND next_retry_at <= ?1 AND attempts < 6
+                 AND (processing_started_at IS NULL OR processing_started_at < ?2)"#,
+            params![now, now - CLAIM_TIMEOUT_SECS],
             |row| row.get(0),
         )?;
         Ok(count as usize)
@@ -782,13 +749,55 @@ mod tests {
         assert_eq!(batch[0].commit_sha, "sha1");
 
         // Mark synced
-        let shas: Vec<String> = batch.iter().map(|p| p.commit_sha.clone()).collect();
-        let updated = db.mark_synced(&shas).unwrap();
+        let updated = db.finish_upload(&batch, None).unwrap();
         assert_eq!(updated, 1);
 
         // Second dequeue should return nothing (row is now synced = 1).
         let batch2 = db.dequeue_pending(10).unwrap();
         assert!(batch2.is_empty(), "no pending rows after mark_synced");
+    }
+
+    #[test]
+    fn an_old_failure_backs_off_only_the_unchanged_notes() {
+        let (mut db, _dir) = create_test_db();
+        db.upsert_note("a", "one").unwrap();
+        db.upsert_note("b", "one").unwrap();
+        let batch = db.dequeue_pending(2).unwrap();
+        db.upsert_notes_batch(&[("a".into(), "two".into()), ("b".into(), "one".into())])
+            .unwrap();
+        db.cache_synced_notes(&[("a".into(), "stale".into())])
+            .unwrap();
+        assert!(db.dequeue_pending(2).unwrap().is_empty());
+        assert_eq!(db.finish_upload(&batch, Some("failed")).unwrap(), 1);
+
+        let again = db.dequeue_pending(2).unwrap();
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].commit_sha, "a");
+        assert_eq!(again[0].content, "two");
+        assert_eq!(again[0].attempts, 0);
+        assert_eq!(db.finish_upload(&again, None).unwrap(), 1);
+        assert!(db.get_synced_shas(&["b"]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_expired_upload_cannot_release_or_confirm_a_new_claim() {
+        let (mut db, _dir) = create_test_db();
+        db.upsert_note("a", "first").unwrap();
+        let mut old = db.dequeue_pending(1).unwrap();
+        old[0].claimed_at -= CLAIM_TIMEOUT_SECS + 1;
+        db.conn
+            .execute(
+                "UPDATE notes SET processing_started_at = ?1",
+                [old[0].claimed_at],
+            )
+            .unwrap();
+        db.upsert_note("a", "second").unwrap();
+        assert_eq!(db.count_pending_uploadable().unwrap(), 1);
+        let current = db.dequeue_pending(1).unwrap();
+        assert_eq!(db.finish_upload(&old, None).unwrap(), 0);
+        assert!(db.get_synced_shas(&["a"]).unwrap().is_empty());
+        assert!(db.dequeue_pending(1).unwrap().is_empty());
+        assert_eq!(db.finish_upload(&current, None).unwrap(), 1);
     }
 
     #[test]
@@ -837,6 +846,21 @@ mod tests {
     // --- cache_synced_notes ---
 
     #[test]
+    fn cache_confirms_identical_bytes_only_without_an_inflight_request() {
+        let (mut db, _dir) = create_test_db();
+        db.upsert_note("busy", "v1").unwrap();
+        let _claim = db.dequeue_pending(1).unwrap();
+        db.upsert_note("busy", "v2").unwrap();
+        db.upsert_note("idle", "v2").unwrap();
+        db.cache_synced_notes(&[("busy".into(), "v2".into()), ("idle".into(), "v2".into())])
+            .unwrap();
+
+        let synced = db.get_synced_shas(&["busy", "idle"]).unwrap();
+        assert!(synced.contains("idle"));
+        assert!(!synced.contains("busy"));
+    }
+
+    #[test]
     fn test_cache_synced_notes_inserts_with_synced_1() {
         let (mut db, _tmp) = create_test_db();
 
@@ -877,10 +901,10 @@ mod tests {
         db.upsert_note("sha_fail", "data").unwrap();
 
         // Dequeue so processing_started_at is set
-        let _ = db.dequeue_pending(10).unwrap();
+        let batch = db.dequeue_pending(10).unwrap();
 
         let before_time = unix_now();
-        db.mark_failed(&["sha_fail".to_string()], "connection timeout")
+        db.finish_upload(&batch, Some("connection timeout"))
             .unwrap();
 
         let (attempts, next_retry_at, error): (i64, i64, String) = db
@@ -905,9 +929,8 @@ mod tests {
         let (mut db, _tmp) = create_test_db();
 
         db.upsert_note("sha_lock", "data").unwrap();
-        let _ = db.dequeue_pending(10).unwrap(); // sets processing_started_at
-
-        db.mark_failed(&["sha_lock".to_string()], "err").unwrap();
+        let batch = db.dequeue_pending(10).unwrap();
+        db.finish_upload(&batch, Some("err")).unwrap();
 
         let processing_started_at: Option<i64> = db
             .conn

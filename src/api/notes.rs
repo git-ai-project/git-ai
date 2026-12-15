@@ -32,7 +32,20 @@ impl ApiClient {
             .map_err(|e| GitAiError::Generic(format!("Failed to read response body: {}", e)))?;
 
         match status_code {
-            200 => serde_json::from_str(body).map_err(GitAiError::JsonError),
+            200 => {
+                let result: NotesUploadResponse = serde_json::from_str(body)?;
+                if result.success_count.checked_add(result.failure_count)
+                    != Some(request.entries.len())
+                {
+                    return Err(GitAiError::Generic(format!(
+                        "Unconfirmed notes upload: {} successes and {} failures for {} entries",
+                        result.success_count,
+                        result.failure_count,
+                        request.entries.len()
+                    )));
+                }
+                Ok(result)
+            }
             400 => {
                 let err: ApiErrorResponse =
                     serde_json::from_str(body).unwrap_or_else(|_| ApiErrorResponse {
