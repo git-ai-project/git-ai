@@ -1150,6 +1150,7 @@ fn apply_checkpoint_side_effect(mut request: CheckpointRequest) -> Result<(), Gi
         return Ok(());
     };
 
+    recover_cross_worktree_working_log(&repo, &resolved.base_commit, None)?;
     crate::daemon::checkpoint::execute_resolved_checkpoint_from_daemon(
         &repo,
         &author,
@@ -1622,6 +1623,28 @@ fn is_ancestor_commit(repository: &Repository, ancestor: &str, descendant: &str)
     args.push(ancestor.to_string());
     args.push(descendant.to_string());
     crate::git::repository::exec_git(&args).is_ok()
+}
+
+fn recover_cross_worktree_working_log(
+    repo: &Repository,
+    base: &str,
+    commit: Option<&str>,
+) -> Result<(), GitAiError> {
+    if !is_valid_oid(base) || is_zero_oid(base) || repo.storage.has_working_log_data(base) {
+        return Ok(());
+    }
+    if let Some(tips) =
+        ref_cursor::unmirrored_branch_tips(repo.path(), repo.common_dir(), base, commit)
+        && let Some(old) = tips.last()
+        && repo.storage.has_working_log_data(old)
+        && tips
+            .windows(2)
+            .rev()
+            .all(|pair| is_ancestor_commit(repo, &pair[1], &pair[0]))
+    {
+        repo.storage.rename_working_log(old, base)?;
+    }
+    Ok(())
 }
 
 fn repo_is_ancestor(
@@ -7894,6 +7917,13 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             run_blocking_side_effect(|| {
+                                if let Some(base) = base_opt.as_deref() {
+                                    recover_cross_worktree_working_log(
+                                        &repo,
+                                        base,
+                                        Some(new_head),
+                                    )?;
+                                }
                                 crate::authorship::post_commit::post_commit_from_working_log_with_recovery_timestamps(
                                     &repo,
                                     base_opt.clone(),
@@ -7961,6 +7991,11 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             let amend_result = run_blocking_side_effect(|| {
+                                recover_cross_worktree_working_log(
+                                    &repo,
+                                    old_head,
+                                    Some(new_head),
+                                )?;
                                 crate::authorship::post_commit::post_commit_amend_with_recovery_timestamps_detailed(
                                     &repo,
                                     old_head,
