@@ -1207,6 +1207,44 @@ fn cold_dry_run_commit_does_not_overwrite_recent_authorship() {
 }
 
 #[test]
+fn cold_amend_with_abbreviated_dry_run_negation_gets_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    let path = repo.path().join("amended.txt");
+    fs::write(&path, "base\n").unwrap();
+    let base = repo.stage_all_and_commit("base").unwrap().commit_sha;
+    repo.filename("amended.txt")
+        .assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.restart_dedicated_daemon_for_test();
+
+    fs::write(&path, "base\nai edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "amended.txt"])
+        .unwrap();
+    repo.git(&["add", "amended.txt"]).unwrap();
+    repo.sync_daemon_force();
+    let trace = capture_commit_trace(
+        &repo,
+        &[
+            "commit",
+            "--dry-run",
+            "--no-dry",
+            "--amend",
+            "-m",
+            "amended",
+        ],
+        "negated-dry-run.jsonl",
+        "@1700000000 +0000",
+    );
+    assert_ne!(repo.git_og(&["rev-parse", "HEAD"]).unwrap().trim(), base);
+    replay_commit_trace(&repo, &trace);
+    assert!(
+        repo.read_authorship_note("HEAD").is_some(),
+        "the real amend must get an authorship note"
+    );
+    repo.filename("amended.txt")
+        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
+}
+
+#[test]
 #[serial]
 fn checkpoint_delegate_autostarts_daemon_when_unavailable() {
     // Test builds disable daemon auto-spawning from ensure_daemon_running to

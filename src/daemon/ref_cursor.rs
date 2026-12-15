@@ -2,7 +2,7 @@ use crate::daemon::analyzers::{command_args, normalized_args};
 use crate::daemon::domain::{Confidence, FamilyKey, FamilyState, NormalizedCommand, RefChange};
 use crate::error::GitAiError;
 use crate::git::cli_parser::{
-    explicit_rebase_branch_arg, parse_git_cli_args, summarize_rebase_args,
+    explicit_rebase_branch_arg, is_dry_run, parse_git_cli_args, summarize_rebase_args,
 };
 use crate::git::fast_reader::{FastRefReader, HeadKind};
 use crate::git::find_repository_in_path;
@@ -265,10 +265,6 @@ impl RefCursor {
         state: &FamilyState,
     ) -> Result<(HashMap<String, String>, bool), GitAiError> {
         cmd.ref_changes.clear();
-        if cmd.primary_command.as_deref() == Some("commit") && commit_is_dry_run(&cmd.invoked_args)
-        {
-            return Ok((HashMap::new(), false));
-        }
         self.initialize_from_command_reflog_start_offsets(cmd)?;
         let command_start_refs =
             refs_at_reflog_start_offsets(&self.family, &cmd.reflog_start_offsets)?;
@@ -395,7 +391,9 @@ impl RefCursor {
                     self.command_start_hints.insert(key.clone(), offset);
                 }
                 self.initialize_reflog_cursor(&key, seed)?;
-            } else if cmd.primary_command.as_deref() == Some("commit") {
+            } else if cmd.primary_command.as_deref() == Some("commit")
+                && !is_dry_run(&cmd.invoked_args)
+            {
                 // An EOF capture cannot seed HEAD, but it can distinguish this
                 // commit from older matching entries in the reflog.
                 self.command_start_hints.insert(key, offset);
@@ -3241,45 +3239,6 @@ impl ExpectedTransition {
         }
         true
     }
-}
-
-fn commit_is_dry_run(args: &[String]) -> bool {
-    if !crate::git::cli_parser::is_dry_run(args) {
-        return false;
-    }
-    let mut args = args.iter().map(String::as_str);
-    let mut dry_run = false;
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" => break,
-            "--dry-run" => dry_run = true,
-            "--no-dry-run" => dry_run = false,
-            "--message"
-            | "--file"
-            | "--template"
-            | "--reuse-message"
-            | "--reedit-message"
-            | "--fixup"
-            | "--squash"
-            | "--author"
-            | "--date"
-            | "--pathspec-from-file"
-            | "--trailer" => {
-                args.next();
-            }
-            _ => {
-                if let Some(short) = arg.strip_prefix('-').filter(|arg| !arg.starts_with('-'))
-                    && let Some((idx, option)) =
-                        short.char_indices().find(|&(_, c)| "mFtcCS".contains(c))
-                    && option != 'S'
-                    && idx + 1 == short.len()
-                {
-                    args.next();
-                }
-            }
-        }
-    }
-    dry_run
 }
 
 fn commit_reflog_messages(args: &[String], amend: bool) -> HashSet<String> {
