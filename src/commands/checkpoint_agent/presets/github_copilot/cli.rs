@@ -42,10 +42,7 @@ pub(super) fn parse_cli_hooks(
     let extracted_paths =
         super::extract_filepaths_from_vscode_hook_payload(tool_input, tool_result, cwd);
 
-    // tool_use_id is absent in CopilotCLI payloads; synthesize a stable id from session+tool_name.
-    // CLI bash invocations are sync (one in flight per session) so this id is enough for Pre/Post
-    // pairing within the same session.
-    let tool_use_id = parse::optional_str_multi(data, &["tool_use_id", "toolUseId"])
+    let tool_use_id = parse::optional_str_multi(data, &["tool_use_id", "toolUseId", "toolCallId"])
         .map(str::to_string)
         .unwrap_or_else(|| format!("cli-{}-{}", session_id, tool_name));
 
@@ -193,6 +190,28 @@ mod tests {
     use super::super::GithubCopilotPreset;
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cli_native_bash_preserves_tool_call_ids_across_phases() {
+        for id in ["call-first", "call-second"] {
+            let mut input = json!({
+                "sessionId": "sess-cli",
+                "cwd": "/Users/a/project",
+                "toolName": "bash",
+                "toolCallId": id,
+                "toolArgs": {"command": "echo hello"}
+            });
+            let pre = GithubCopilotPreset
+                .parse(&input.to_string(), "t_pre")
+                .unwrap();
+            input["toolResult"] = json!({"resultType": "success"});
+            let post = GithubCopilotPreset
+                .parse(&input.to_string(), "t_post")
+                .unwrap();
+            assert!(matches!(&pre[..], [ParsedHookEvent::PreBashCall(e)] if e.tool_use_id == id));
+            assert!(matches!(&post[..], [ParsedHookEvent::PostBashCall(e)] if e.tool_use_id == id));
+        }
+    }
 
     #[test]
     fn cli_bash_pre() {

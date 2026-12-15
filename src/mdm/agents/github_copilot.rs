@@ -30,6 +30,31 @@ impl GitHubCopilotInstaller {
         home_dir().join(".github").join("hooks").join("git-ai.json")
     }
 
+    fn write_hook_update(
+        path: &Path,
+        original: &str,
+        merged: Option<&Value>,
+        dry_run: bool,
+    ) -> Result<Option<String>, GitAiError> {
+        let diff = if let Some(merged) = merged {
+            let content = serde_json::to_string_pretty(merged)?;
+            if !dry_run {
+                write_atomic(path, content.as_bytes())?;
+            }
+            Some(generate_diff(path, original, &content))
+        } else {
+            None
+        };
+
+        if !dry_run {
+            let legacy_path = Self::legacy_hooks_path();
+            if legacy_path.exists() {
+                let _ = fs::remove_file(&legacy_path);
+            }
+        }
+        Ok(diff)
+    }
+
     fn settings_targets() -> Vec<PathBuf> {
         settings_paths_for_products(&["Code", "Code - Insiders"])
     }
@@ -81,6 +106,26 @@ impl GitHubCopilotInstaller {
                 cmd.as_str()
                     .is_some_and(Self::is_github_copilot_checkpoint_command)
             })
+    }
+
+    fn hook_event_keys<'a>(
+        hooks: Option<&serde_json::Map<String, Value>>,
+        event: &'a str,
+        legacy: &'a str,
+    ) -> (&'a str, &'a str) {
+        if hooks
+            .and_then(|hooks| hooks.get(legacy))
+            .and_then(Value::as_array)
+            .is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|hook| !Self::is_github_copilot_checkpoint_hook(hook))
+            })
+        {
+            (legacy, event)
+        } else {
+            (event, legacy)
+        }
     }
 
     fn require_unique_keys(node: &ast::Value<'_>) -> Result<(), GitAiError> {
@@ -267,12 +312,14 @@ impl HookInstaller for GitHubCopilotInstaller {
         });
         let hooks_up_to_date = existing.get("version").is_some()
             && TOOL_EVENTS.iter().all(|(event, legacy)| {
-                let mut current = managed_hooks(event);
+                let (target, other) =
+                    Self::hook_event_keys(existing["hooks"].as_object(), event, legacy);
+                let mut current = managed_hooks(target);
                 current
                     .next()
                     .is_some_and(|hook| Self::hook_has_desired_command(hook, &desired_hook))
                     && current.next().is_none()
-                    && managed_hooks(legacy).next().is_none()
+                    && managed_hooks(other).next().is_none()
             });
 
         Ok(HookCheckResult {
@@ -307,9 +354,10 @@ impl HookInstaller for GitHubCopilotInstaller {
         let mut merged = existing.clone();
         let mut hooks = merged["hooks"].as_object().cloned().unwrap_or_default();
         for (event, legacy) in TOOL_EVENTS {
+            let (target, other) = Self::hook_event_keys(Some(&hooks), event, legacy);
             let mut migrated_hook = None;
-            if let Some(legacy_hooks) = hooks.get_mut(legacy).and_then(Value::as_array_mut) {
-                legacy_hooks.retain(|hook| {
+            if let Some(other_hooks) = hooks.get_mut(other).and_then(Value::as_array_mut) {
+                other_hooks.retain(|hook| {
                     if Self::is_github_copilot_checkpoint_hook(hook) {
                         migrated_hook.get_or_insert_with(|| hook.clone());
                         false
@@ -317,13 +365,13 @@ impl HookInstaller for GitHubCopilotInstaller {
                         true
                     }
                 });
-                if migrated_hook.is_some() && legacy_hooks.is_empty() {
-                    hooks.remove(legacy);
+                if migrated_hook.is_some() && other_hooks.is_empty() {
+                    hooks.remove(other);
                 }
             }
 
             let mut current = hooks
-                .get(event)
+                .get(target)
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
@@ -342,7 +390,7 @@ impl HookInstaller for GitHubCopilotInstaller {
             if !found {
                 current.push(match migrated_hook {
                     Some(mut hook) => {
-                        // Native matchers use runtime tool names, not Claude aliases.
+                        // Native and PascalCase events match different tool names.
                         if let Some(hook) = hook.as_object_mut() {
                             hook.remove("matcher");
                         }
@@ -351,32 +399,19 @@ impl HookInstaller for GitHubCopilotInstaller {
                     None => desired_hook.clone(),
                 });
             }
-            hooks.insert(event.to_string(), Value::Array(current));
+            hooks.insert(target.to_string(), Value::Array(current));
         }
         merged["hooks"] = Value::Object(hooks);
         if merged.get("version").is_none() {
             merged["version"] = json!(1);
         }
 
-        if !dry_run {
-            let legacy_path = Self::legacy_hooks_path();
-            if legacy_path.exists() {
-                let _ = fs::remove_file(&legacy_path);
-            }
-        }
-
-        if existing == merged {
-            return Ok(None);
-        }
-
-        let new_content = serde_json::to_string_pretty(&merged)?;
-        let diff_output = generate_diff(&hooks_path, &existing_content, &new_content);
-
-        if !dry_run {
-            write_atomic(&hooks_path, new_content.as_bytes())?;
-        }
-
-        Ok(Some(diff_output))
+        Self::write_hook_update(
+            &hooks_path,
+            &existing_content,
+            (existing != merged).then_some(&merged),
+            dry_run,
+        )
     }
 
     fn uninstall_hooks(
@@ -384,27 +419,14 @@ impl HookInstaller for GitHubCopilotInstaller {
         _params: &HookInstallerParams,
         dry_run: bool,
     ) -> Result<Option<String>, GitAiError> {
-        if !dry_run {
-            let legacy_path = Self::legacy_hooks_path();
-            if legacy_path.exists() {
-                let _ = fs::remove_file(&legacy_path);
-            }
-        }
-
         let hooks_path = Self::hooks_path();
 
         if !hooks_path.exists() {
-            return Ok(None);
+            return Self::write_hook_update(&hooks_path, "", None, dry_run);
         }
 
         let existing_content = fs::read_to_string(&hooks_path)?;
-        let existing = Self::parse_hook_file(&existing_content)?;
-
-        let mut merged = existing.clone();
-        let mut hooks_obj = match merged.get("hooks").cloned() {
-            Some(h) => h,
-            None => return Ok(None),
-        };
+        let mut merged = Self::parse_hook_file(&existing_content)?;
 
         let mut changed = false;
 
@@ -412,7 +434,11 @@ impl HookInstaller for GitHubCopilotInstaller {
             .into_iter()
             .flat_map(|(event, legacy)| [event, legacy])
         {
-            if let Some(hooks_array) = hooks_obj.get_mut(hook_name).and_then(|v| v.as_array_mut()) {
+            if let Some(hooks_array) = merged
+                .get_mut("hooks")
+                .and_then(|hooks| hooks.get_mut(hook_name))
+                .and_then(Value::as_array_mut)
+            {
                 let original_len = hooks_array.len();
                 hooks_array.retain(|hook| !Self::is_github_copilot_checkpoint_hook(hook));
                 if hooks_array.len() != original_len {
@@ -421,22 +447,12 @@ impl HookInstaller for GitHubCopilotInstaller {
             }
         }
 
-        if !changed {
-            return Ok(None);
-        }
-
-        if let Some(root) = merged.as_object_mut() {
-            root.insert("hooks".to_string(), hooks_obj);
-        }
-
-        let new_content = serde_json::to_string_pretty(&merged)?;
-        let diff_output = generate_diff(&hooks_path, &existing_content, &new_content);
-
-        if !dry_run {
-            write_atomic(&hooks_path, new_content.as_bytes())?;
-        }
-
-        Ok(Some(diff_output))
+        Self::write_hook_update(
+            &hooks_path,
+            &existing_content,
+            changed.then_some(&merged),
+            dry_run,
+        )
     }
 }
 
@@ -606,15 +622,15 @@ mod tests {
             let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
                 .expect("valid json");
             let legacy_pre = content["hooks"]["PreToolUse"].as_array().unwrap();
-            let pre = content["hooks"]["preToolUse"].as_array().unwrap();
             let post = content["hooks"]["postToolUse"].as_array().unwrap();
 
-            assert_eq!(legacy_pre.len(), 1);
+            assert_eq!(legacy_pre.len(), 2);
             assert_eq!(legacy_pre[0]["command"], "echo keep-me");
-            assert_eq!(pre.len(), 1);
+            assert_eq!(legacy_pre[1]["matcher"], "Edit|Write");
+            assert!(content["hooks"].get("preToolUse").is_none());
             assert_eq!(post.len(), 1);
-            for hook in [&pre[0], &post[0]] {
-                assert!(hook.get("matcher").is_none());
+            assert!(post[0].get("matcher").is_none());
+            for hook in [&legacy_pre[1], &post[0]] {
                 assert_eq!(hook["timeoutSec"], 15);
                 assert_eq!(
                     hook["powershell"],
