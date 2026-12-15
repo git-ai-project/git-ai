@@ -1083,6 +1083,7 @@ fn is_known_checkpoint_preset(arg: &str) -> bool {
             | "continue-cli"
             | "cursor"
             | "gemini"
+            | "antigravity"
             | "github-copilot"
             | "amp"
             | "windsurf"
@@ -3133,7 +3134,8 @@ impl TestRepo {
 
         if output.status.success() {
             if is_checkpoint && self.has_active_daemon() {
-                let count = parse_checkpoint_request_count(&stdout);
+                let count = parse_checkpoint_request_count(&stdout)
+                    .max(parse_checkpoint_request_count(&stderr));
                 if count > 0 {
                     let families = self.resolve_checkpoint_family_keys_from_args(args);
                     for (family_key, per_family_count) in &families {
@@ -3189,7 +3191,8 @@ impl TestRepo {
 
         if output.status.success() {
             if is_checkpoint && self.has_active_daemon() {
-                let count = parse_checkpoint_request_count(&stdout);
+                let count = parse_checkpoint_request_count(&stdout)
+                    .max(parse_checkpoint_request_count(&stderr));
                 if count > 0 {
                     self.record_pending_checkpoint_completions(count);
                 }
@@ -3218,27 +3221,21 @@ impl TestRepo {
         }
     }
 
-    /// Run a git-ai command with data provided on stdin
-    pub fn git_ai_with_stdin(&self, args: &[&str], stdin_data: &[u8]) -> Result<String, String> {
+    /// Run a git-ai command with data provided on stdin and extra env vars,
+    /// returning raw `(stdout, stderr)` separately so callers can assert exact
+    /// hook stdout contracts while preserving TestRepo isolation and daemon sync.
+    pub fn git_ai_with_stdin_and_env_raw(
+        &self,
+        args: &[&str],
+        stdin_data: &[u8],
+        envs: &[(&str, &str)],
+    ) -> Result<(String, String), String> {
         if git_ai_command_requires_daemon_sync(args) {
             self.sync_daemon_force();
         }
 
         let is_checkpoint = git_ai_primary_command(args) == Some("checkpoint");
-
-        let binary_path = get_binary_path();
-        let normalized_args = normalize_test_git_ai_checkpoint_args(args);
-
-        let mut command = Command::new(binary_path);
-        command.args(&normalized_args).current_dir(&self.path);
-        self.configure_git_ai_env(&mut command);
-
-        // Add config patch as environment variable if present
-        if let Some(patch) = &self.config_patch
-            && let Ok(patch_json) = serde_json::to_string(patch)
-        {
-            command.env("GIT_AI_TEST_CONFIG_PATCH", patch_json);
-        }
+        let mut command = self.git_ai_command_without_pre_sync_for_test(args, envs);
 
         let output = run_command_output_with_stdin(
             &mut command,
@@ -3251,20 +3248,13 @@ impl TestRepo {
 
         if output.status.success() {
             if is_checkpoint && self.has_active_daemon() {
-                let count = parse_checkpoint_request_count(&stdout);
+                let count = parse_checkpoint_request_count(&stdout)
+                    .max(parse_checkpoint_request_count(&stderr));
                 if count > 0 {
                     self.record_pending_checkpoint_completions(count);
                 }
             }
-            // Combine stdout and stderr since git-ai often writes to stderr
-            let combined = if stdout.is_empty() {
-                stderr
-            } else if stderr.is_empty() {
-                stdout
-            } else {
-                format!("{}{}", stdout, stderr)
-            };
-            Ok(combined)
+            Ok((stdout, stderr))
         } else {
             let combined = if stdout.is_empty() {
                 stderr
@@ -3275,6 +3265,19 @@ impl TestRepo {
             };
             Err(combined)
         }
+    }
+
+    /// Run a git-ai command with data provided on stdin
+    pub fn git_ai_with_stdin(&self, args: &[&str], stdin_data: &[u8]) -> Result<String, String> {
+        let (stdout, stderr) = self.git_ai_with_stdin_and_env_raw(args, stdin_data, &[])?;
+        let combined = if stdout.is_empty() {
+            stderr
+        } else if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{}{}", stdout, stderr)
+        };
+        Ok(combined)
     }
 
     pub fn filename(&self, filename: &str) -> TestFile<'_> {

@@ -37,6 +37,7 @@ const WINDSURF_TOOLS: &[&str] = &["windsurf"];
 const AMP_TOOLS: &[&str] = &["amp"];
 const OPENCODE_TOOLS: &[&str] = &["opencode"];
 const GEMINI_TOOLS: &[&str] = &["gemini"];
+const ANTIGRAVITY_TOOLS: &[&str] = &["antigravity"];
 const CONTINUE_TOOLS: &[&str] = &["continue-cli"];
 
 const CODEX_EMAILS: &[&str] = &["codex@openai.com"];
@@ -49,6 +50,7 @@ const WINDSURF_EMAILS: &[&str] = &["noreply@windsurf.com", "noreply@codeium.com"
 const AMP_EMAILS: &[&str] = &[];
 const OPENCODE_EMAILS: &[&str] = &[];
 const GEMINI_EMAILS: &[&str] = &[];
+const ANTIGRAVITY_EMAILS: &[&str] = &[];
 const CONTINUE_EMAILS: &[&str] = &[];
 
 const CODEX_MARKER_EMAILS: &[&str] = &["noreply@openai.com"];
@@ -61,6 +63,7 @@ const WINDSURF_MARKER_EMAILS: &[&str] = &[];
 const AMP_MARKER_EMAILS: &[&str] = &[];
 const OPENCODE_MARKER_EMAILS: &[&str] = &[];
 const GEMINI_MARKER_EMAILS: &[&str] = &[];
+const ANTIGRAVITY_MARKER_EMAILS: &[&str] = &[];
 const CONTINUE_MARKER_EMAILS: &[&str] = &[];
 
 const CODEX_MARKERS: &[&str] = &["codex"];
@@ -73,6 +76,7 @@ const WINDSURF_MARKERS: &[&str] = &["windsurf"];
 const AMP_MARKERS: &[&str] = &["ampcode", "amp code"];
 const OPENCODE_MARKERS: &[&str] = &["opencode", "open code"];
 const GEMINI_MARKERS: &[&str] = &["gemini"];
+const ANTIGRAVITY_MARKERS: &[&str] = &["antigravity"];
 const CONTINUE_MARKERS: &[&str] = &["continue-cli"];
 
 const KNOWN_COMMIT_AGENT_KINDS: &[CommitAgentKind] = &[
@@ -145,6 +149,13 @@ const KNOWN_COMMIT_AGENT_KINDS: &[CommitAgentKind] = &[
         emails: GEMINI_EMAILS,
         marker_emails: GEMINI_MARKER_EMAILS,
         markers: GEMINI_MARKERS,
+    },
+    CommitAgentKind {
+        key: "antigravity",
+        tools: ANTIGRAVITY_TOOLS,
+        emails: ANTIGRAVITY_EMAILS,
+        marker_emails: ANTIGRAVITY_MARKER_EMAILS,
+        markers: ANTIGRAVITY_MARKERS,
     },
     CommitAgentKind {
         key: "continue-cli",

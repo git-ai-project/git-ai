@@ -458,6 +458,24 @@ pub fn gemini_config_dir() -> PathBuf {
     home_dir().join(".gemini")
 }
 
+/// Directory names under `~/.gemini/` used exclusively by Antigravity surfaces.
+pub const ANTIGRAVITY_APP_DATA_DIR_NAMES: &[&str] =
+    &["antigravity-cli", "antigravity", "antigravity-ide"];
+
+/// Antigravity per-surface app data directories under a given home directory.
+pub fn antigravity_app_data_dirs_in(home: &Path) -> Vec<PathBuf> {
+    let gemini_dir = home.join(".gemini");
+    ANTIGRAVITY_APP_DATA_DIR_NAMES
+        .iter()
+        .map(|name| gemini_dir.join(name))
+        .collect()
+}
+
+/// Antigravity per-surface app data directories (`antigravity-cli`, `antigravity`, `antigravity-ide`).
+pub fn antigravity_app_data_dirs() -> Vec<PathBuf> {
+    antigravity_app_data_dirs_in(&home_dir())
+}
+
 /// Write data to a file atomically (write to temp, then rename)
 /// If the path is a symlink, writes to the target file (preserving the symlink)
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<(), GitAiError> {

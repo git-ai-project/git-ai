@@ -308,24 +308,36 @@ impl GeminiInstaller {
 
         Ok(Some(diff_output))
     }
-}
-
-impl HookInstaller for GeminiInstaller {
-    fn name(&self) -> &str {
-        "Gemini"
+    fn has_gemini_cli_dotfiles(gemini_dir: &Path) -> bool {
+        // Check positive Gemini CLI-specific files/directories rather than
+        // treating any entry under ~/.gemini as Gemini CLI evidence, because
+        // Google Antigravity shares ~/.gemini for config/, AGENTS.md, GEMINI.md,
+        // skills/, and antigravity* app-data directories.
+        const GEMINI_CLI_ENTRIES: &[&str] = &[
+            "settings.json",
+            "tmp",
+            "oauth_creds.json",
+            "google_accounts.json",
+            "installation_id",
+            "state.json",
+            "projects.json",
+            "trustedFolders.json",
+            "policies",
+            "extensions",
+            "commands",
+        ];
+        gemini_dir.exists()
+            && GEMINI_CLI_ENTRIES
+                .iter()
+                .any(|entry| gemini_dir.join(entry).exists())
     }
 
-    fn id(&self) -> &str {
-        "gemini"
-    }
-
-    fn process_names(&self) -> Vec<&str> {
-        vec!["gemini"]
-    }
-
-    fn check_hooks(&self, _params: &HookInstallerParams) -> Result<HookCheckResult, GitAiError> {
-        let has_binary = binary_exists("gemini");
-        let has_dotfiles = gemini_config_dir().exists();
+    fn check_hooks_impl(
+        &self,
+        has_binary: bool,
+        gemini_dir: &Path,
+    ) -> Result<HookCheckResult, GitAiError> {
+        let has_dotfiles = Self::has_gemini_cli_dotfiles(gemini_dir);
 
         if !has_binary && !has_dotfiles {
             return Ok(HookCheckResult {
@@ -335,7 +347,7 @@ impl HookInstaller for GeminiInstaller {
             });
         }
 
-        let settings_path = Self::settings_path();
+        let settings_path = gemini_dir.join("settings.json");
         if !settings_path.exists() {
             return Ok(HookCheckResult {
                 tool_installed: true,
@@ -353,6 +365,24 @@ impl HookInstaller for GeminiInstaller {
             hooks_installed,
             hooks_up_to_date,
         })
+    }
+}
+
+impl HookInstaller for GeminiInstaller {
+    fn name(&self) -> &str {
+        "Gemini"
+    }
+
+    fn id(&self) -> &str {
+        "gemini"
+    }
+
+    fn process_names(&self) -> Vec<&str> {
+        vec!["gemini"]
+    }
+
+    fn check_hooks(&self, _params: &HookInstallerParams) -> Result<HookCheckResult, GitAiError> {
+        self.check_hooks_impl(binary_exists("gemini"), &gemini_config_dir())
     }
 
     fn install_hooks(
@@ -1059,5 +1089,33 @@ mod tests {
         let (installed, up_to_date) = GeminiInstaller::hook_status(&settings);
         assert!(installed);
         assert!(!up_to_date);
+    }
+
+    #[test]
+    fn c4_antigravity_only_gemini_dir_does_not_report_gemini_cli_installed() {
+        let td = TempDir::new().unwrap();
+        let gemini_dir = td.path().join(".gemini");
+        fs::create_dir_all(gemini_dir.join("antigravity-cli")).unwrap();
+        fs::create_dir_all(gemini_dir.join("antigravity-future")).unwrap();
+        fs::create_dir_all(gemini_dir.join("config")).unwrap();
+        fs::create_dir_all(gemini_dir.join("skills")).unwrap();
+        fs::write(gemini_dir.join("config").join("hooks.json"), "{}").unwrap();
+        fs::write(gemini_dir.join("AGENTS.md"), "# Global rules\n").unwrap();
+        fs::write(gemini_dir.join("GEMINI.md"), "# Global rules\n").unwrap();
+
+        let check = GeminiInstaller
+            .check_hooks_impl(false, &gemini_dir)
+            .unwrap();
+        assert!(
+            !check.tool_installed,
+            "Antigravity-only ~/.gemini must not falsely trigger Gemini CLI installer"
+        );
+
+        // Adding a Gemini CLI file (e.g., settings.json) makes Gemini CLI detected again
+        fs::write(gemini_dir.join("settings.json"), "{}").unwrap();
+        let check = GeminiInstaller
+            .check_hooks_impl(false, &gemini_dir)
+            .unwrap();
+        assert!(check.tool_installed);
     }
 }
