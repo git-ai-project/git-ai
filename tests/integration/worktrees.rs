@@ -503,6 +503,11 @@ fn cross_worktree_update_ref_preserves_working_log_across_successive_moves() {
 }
 
 #[test]
+fn cross_worktree_update_ref_does_not_recover_across_intermediate_rewrite() {
+    assert_cross_worktree_update_ref_attribution_with(false, false, AfterRefUpdate::FastForward);
+}
+
+#[test]
 fn cross_worktree_update_ref_preserves_working_log_for_amend() {
     assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Amend);
 }
@@ -571,8 +576,18 @@ fn assert_cross_worktree_update_ref_attribution_with(
                 .unwrap();
         }
         AfterRefUpdate::FastForward => {
-            repo.git(&["commit", "--allow-empty", "-m", "second destination"])
+            if fast_forward {
+                repo.git(&["commit", "--allow-empty", "-m", "second destination"])
+                    .unwrap();
+            } else {
+                repo.git(&[
+                    "merge",
+                    "--allow-unrelated-histories",
+                    "--no-edit",
+                    destination.trim(),
+                ])
                 .unwrap();
+            }
             seed.assert_committed_lines(crate::lines!["seed".human()]);
             let destination = repo.git(&["rev-parse", "HEAD"]).unwrap();
             repo.git(&["update-ref", "refs/heads/feature", destination.trim()])

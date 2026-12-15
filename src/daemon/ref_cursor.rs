@@ -3939,12 +3939,12 @@ fn read_reflog_record_ending_at_with_limit(
     Ok(None)
 }
 
-pub(super) fn previous_unmirrored_branch_tip(
+pub(super) fn unmirrored_branch_tips(
     git_dir: &Path,
     common_dir: &Path,
     base: &str,
     commit: Option<&str>,
-) -> Option<String> {
+) -> Option<Vec<String>> {
     const RECORD_BYTE_LIMIT: u64 = 8192;
     const MAX_BRANCH_MOVES: usize = 4;
 
@@ -3987,12 +3987,14 @@ pub(super) fn previous_unmirrored_branch_tip(
     if head.new == base {
         return None;
     }
+    let mut tips = vec![branch.new.clone()];
     for move_index in 0..MAX_BRANCH_MOVES {
         if branch.old == branch.new || !valid_non_zero_oid(&branch.old) {
             return None;
         }
+        tips.push(branch.old.clone());
         if head.new == branch.old {
-            return Some(branch.old);
+            return Some(tips);
         }
         if move_index + 1 == MAX_BRANCH_MOVES {
             break;
