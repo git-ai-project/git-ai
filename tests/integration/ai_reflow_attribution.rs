@@ -227,6 +227,46 @@ fn test_uncheckpointed_reflow_preserves_ai_tail_with_partial_staging() {
     assert_uncheckpointed_reflow_preserves_ai_tail(true);
 }
 
+#[test]
+fn test_uncheckpointed_reflow_does_not_credit_human_block_to_ai_tail() {
+    let repo = TestRepo::new();
+    let path = repo.path().join("f.py");
+    fs::write(
+        &path,
+        "items = [alpha, beta, gamma, delta, epsilon, zeta]\n",
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "f.py"])
+        .unwrap();
+    fs::write(
+        &path,
+        "items = [alpha, beta, gamma, delta, epsilon, zeta]\nx = 1\ny = 2\nz = 3\n",
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "f.py"]).unwrap();
+    fs::write(
+        &path,
+        "items = [\n    alpha,\n    beta,\n    gamma,\n    delta,\n    epsilon,\n    zeta,\n]\nx = 1\ny = 2\nz = 3\n",
+    )
+    .unwrap();
+    repo.stage_all_and_commit("Commit reformatted human list and AI tail")
+        .unwrap();
+
+    repo.filename("f.py").assert_committed_lines(crate::lines![
+        "items = [".human(),
+        "    alpha,".human(),
+        "    beta,".human(),
+        "    gamma,".human(),
+        "    delta,".human(),
+        "    epsilon,".human(),
+        "    zeta,".human(),
+        "]".human(),
+        "x = 1".ai(),
+        "y = 2".ai(),
+        "z = 3".ai(),
+    ]);
+}
+
 fn assert_uncheckpointed_reflow_preserves_ai_tail(partial_staging: bool) {
     let repo = TestRepo::new();
     let mut base = repo.filename("base.txt");

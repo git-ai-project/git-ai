@@ -3,7 +3,9 @@ use crate::authorship::attribution_tracker::{
     line_attributions_to_attributions,
 };
 use crate::authorship::authorship_log::{HumanRecord, LineRange, PromptRecord, SessionRecord};
-use crate::authorship::hunk_shift::{DiffHunk, apply_hunk_shifts_to_line_attributions};
+use crate::authorship::hunk_shift::{
+    DiffHunk, apply_hunk_shifts_to_line_attributions, build_preserved_segments,
+};
 use crate::authorship::imara_diff_utils::{
     content_eq_ignoring_line_endings, normalize_line_endings,
 };
@@ -2281,6 +2283,7 @@ impl VirtualAttributions {
             let file_committed_hunks = committed_hunks.get(commit_path);
             let mut committed_lines_map: StdHashMap<String, Vec<u32>> = StdHashMap::new();
             let mut exact_committed_lines = HashSet::new();
+            let mut consumed_reconciled_lines = HashSet::new();
 
             let rebased_line_attrs;
             let line_attrs = if let Some(file) = carryover_file {
@@ -2294,6 +2297,7 @@ impl VirtualAttributions {
                             file_path
                         ))
                     })?;
+                let shift_hunks = diff_hunks_between_contents(observed_content, &file.reconciled);
                 // A growing replacement can leave the reconciled file in checkpoint
                 // coordinates. Use exact matches to the commit before bucketing the rest.
                 if let Some(hunks) = file_committed_hunks
@@ -2305,23 +2309,36 @@ impl VirtualAttributions {
                         .iter()
                         .any(|hunk| hunk.old_count > 0 && hunk.new_count > hunk.old_count)
                     {
-                        for attr in
-                            apply_hunk_shifts_to_line_attributions(line_attrs, &commit_shifts)
-                        {
-                            for line in attr.start_line..=attr.end_line {
-                                if hunks.iter().any(|hunk| hunk.contains(line))
-                                    && exact_committed_lines.insert(line)
-                                {
+                        let committed_segments = build_preserved_segments(&commit_shifts);
+                        let reconciled_segments = build_preserved_segments(&shift_hunks);
+                        for attr in line_attrs {
+                            for &(start, end, offset) in &committed_segments {
+                                for source in attr.start_line.max(start)..=attr.end_line.min(end) {
+                                    let line = (i64::from(source) + offset) as u32;
+                                    if !hunks.iter().any(|hunk| hunk.contains(line))
+                                        || !exact_committed_lines.insert(line)
+                                    {
+                                        continue;
+                                    }
                                     committed_lines_map
                                         .entry(attr.author_id.clone())
                                         .or_default()
                                         .push(line);
+
+                                    let segment = reconciled_segments
+                                        .partition_point(|&(_, end, _)| end < source);
+                                    if let Some(&(start, _, offset)) =
+                                        reconciled_segments.get(segment)
+                                        && start <= source
+                                    {
+                                        consumed_reconciled_lines
+                                            .insert((i64::from(source) + offset) as u32);
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                let shift_hunks = diff_hunks_between_contents(observed_content, &file.reconciled);
                 rebased_line_attrs =
                     apply_hunk_shifts_to_line_attributions(line_attrs, &shift_hunks);
                 &rebased_line_attrs
@@ -2347,6 +2364,9 @@ impl VirtualAttributions {
             for line_attr in line_attrs {
                 // Check each line individually
                 for workdir_line_num in line_attr.start_line..=line_attr.end_line {
+                    if consumed_reconciled_lines.contains(&workdir_line_num) {
+                        continue;
+                    }
                     // Check if this line is unstaged (in working directory but not in commit)
                     let is_unstaged = unstaged_lines.binary_search(&workdir_line_num).is_ok();
 

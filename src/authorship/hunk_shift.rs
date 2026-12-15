@@ -43,7 +43,7 @@ pub fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
 
 /// (seg_start, seg_end, offset) — old line range [seg_start, seg_end] inclusive maps to
 /// new line = old_line + offset.
-fn build_preserved_segments(hunks: &[DiffHunk]) -> Vec<(u32, u32, i64)> {
+pub(super) fn build_preserved_segments(hunks: &[DiffHunk]) -> Vec<(u32, u32, i64)> {
     let mut segments: Vec<(u32, u32, i64)> = Vec::with_capacity(hunks.len() + 1);
     let mut offset: i64 = 0;
     let mut prev_old_end: u32 = 1;
