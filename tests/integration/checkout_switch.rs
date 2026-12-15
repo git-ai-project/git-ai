@@ -1,6 +1,46 @@
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{TestRepo, default_branchname};
 
+#[test]
+fn repeated_branch_changes_preserve_pending_attribution() {
+    let repo = TestRepo::new();
+    let mut marker = repo.filename("branch.txt");
+    std::fs::write(repo.path().join("branch.txt"), "first\n").unwrap();
+    repo.stage_all_and_commit("first").unwrap();
+    marker.assert_committed_lines(vec!["first".unattributed_human()]);
+    repo.git(&["branch", "first"]).unwrap();
+    std::fs::write(repo.path().join("branch.txt"), "second\n").unwrap();
+    repo.stage_all_and_commit("second").unwrap();
+    marker.assert_committed_lines(vec!["second".unattributed_human()]);
+
+    let path = repo.path().join("pending.txt");
+    std::fs::write(&path, "human\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "pending.txt"])
+        .unwrap();
+    std::fs::write(&path, "human\nagent\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "pending.txt"])
+        .unwrap();
+
+    let checkpoints = || repo.current_working_logs().read_all_checkpoints().unwrap();
+    let pending = checkpoints();
+    assert_eq!(
+        pending.last().unwrap().kind,
+        git_ai::authorship::working_log::CheckpointKind::AiAgent
+    );
+    for args in [
+        ["checkout", "first"],
+        ["switch", default_branchname()],
+        ["checkout", "first"],
+    ] {
+        repo.git(&args).unwrap();
+        assert_eq!(serde_json::json!(checkpoints()), serde_json::json!(pending));
+    }
+    repo.stage_all_and_commit("carry edits to first").unwrap();
+    marker.assert_committed_lines(vec!["first".unattributed_human()]);
+    repo.filename("pending.txt")
+        .assert_committed_lines(vec!["human".human(), "agent".ai()]);
+}
+
 /// Test that checkout to a different branch migrates the working log to the new HEAD.
 #[test]
 fn test_checkout_branch_migrates_working_log() {
