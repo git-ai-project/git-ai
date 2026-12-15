@@ -217,6 +217,122 @@ fn test_ai_reflow_of_human_content_one_to_many_lines_attributed_to_ai() {
     ]);
 }
 
+#[test]
+fn test_uncheckpointed_reflow_preserves_ai_tail() {
+    assert_uncheckpointed_reflow_preserves_ai_tail(false);
+}
+
+#[test]
+fn test_uncheckpointed_reflow_preserves_ai_tail_with_partial_staging() {
+    assert_uncheckpointed_reflow_preserves_ai_tail(true);
+}
+
+#[test]
+fn test_uncheckpointed_reflow_does_not_credit_human_block_to_ai_tail() {
+    let repo = TestRepo::new();
+    let path = repo.path().join("f.py");
+    fs::write(
+        &path,
+        "items = [alpha, beta, gamma, delta, epsilon, zeta]\n",
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human", "f.py"])
+        .unwrap();
+    fs::write(
+        &path,
+        "items = [alpha, beta, gamma, delta, epsilon, zeta]\nx = 1\ny = 2\nz = 3\n",
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "f.py"]).unwrap();
+    fs::write(
+        &path,
+        "items = [\n    alpha,\n    beta,\n    gamma,\n    delta,\n    epsilon,\n    zeta,\n]\nx = 1\ny = 2\nz = 3\n",
+    )
+    .unwrap();
+    repo.stage_all_and_commit("Commit reformatted human list and AI tail")
+        .unwrap();
+
+    repo.filename("f.py").assert_committed_lines(crate::lines![
+        "items = [".human(),
+        "    alpha,".human(),
+        "    beta,".human(),
+        "    gamma,".human(),
+        "    delta,".human(),
+        "    epsilon,".human(),
+        "    zeta,".human(),
+        "]".human(),
+        "x = 1".ai(),
+        "y = 2".ai(),
+        "z = 3".ai(),
+    ]);
+}
+
+fn assert_uncheckpointed_reflow_preserves_ai_tail(partial_staging: bool) {
+    let repo = TestRepo::new();
+    let mut base = repo.filename("base.txt");
+    base.set_contents(crate::lines!["base"]);
+    repo.stage_all_and_commit("Base commit").unwrap();
+    base.assert_committed_lines(crate::lines!["base".human()]);
+
+    let path = repo.path().join("f.py");
+    let compact = "items = [alpha_value, beta_value, gamma_value, delta_value, epsilon_value, zeta_value]\nx = 1\ny = 2\nz = 3\n";
+    let formatted = "items = [\n    alpha_value,\n    beta_value,\n    gamma_value,\n    delta_value,\n    epsilon_value,\n    zeta_value,\n]\nx = 1\ny = 2\nz = 3\n";
+    let unstaged = "extra = 4\n";
+
+    fs::write(
+        &path,
+        if partial_staging {
+            format!("{compact}{unstaged}")
+        } else {
+            compact.to_string()
+        },
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "f.py"]).unwrap();
+    let checkpoints = repo.current_working_logs().read_all_checkpoints().unwrap();
+    let checkpoint_author = &checkpoints
+        .iter()
+        .filter(|checkpoint| checkpoint.kind.is_ai())
+        .flat_map(|checkpoint| &checkpoint.entries)
+        .find(|entry| entry.file == "f.py")
+        .unwrap()
+        .line_attributions[0]
+        .author_id;
+
+    fs::write(&path, formatted).unwrap();
+    repo.git(&["add", "f.py"]).unwrap();
+    if partial_staging {
+        fs::write(&path, format!("{formatted}{unstaged}")).unwrap();
+    }
+    let commit = repo.commit("Commit formatted list").unwrap();
+    let file_attestation = commit
+        .authorship_log
+        .attestations
+        .iter()
+        .find(|file| file.file_path == "f.py")
+        .unwrap();
+    for line in 9..=11 {
+        assert!(
+            file_attestation.entries.iter().any(|entry| {
+                entry.hash == *checkpoint_author
+                    && entry.line_ranges.iter().any(|range| range.contains(line))
+            }),
+            "unchanged line {line} should retain its checkpoint author: {file_attestation:?}"
+        );
+    }
+    let mut file = repo.filename("f.py");
+    let expected = formatted.lines().map(|line| line.ai()).collect::<Vec<_>>();
+    file.assert_committed_lines(expected.clone());
+
+    if partial_staging {
+        repo.stage_all_and_commit("Commit remaining AI line")
+            .unwrap();
+        let mut expected = expected;
+        expected.push("extra = 4".ai());
+        file.assert_committed_lines(expected);
+    }
+}
+
 crate::reuse_tests_in_worktree!(
     test_ai_reflow_two_lines_to_one_attributed_to_ai,
     test_ai_reflow_of_human_content_one_to_many_lines_attributed_to_ai,

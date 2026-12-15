@@ -3,7 +3,9 @@ use crate::authorship::attribution_tracker::{
     line_attributions_to_attributions,
 };
 use crate::authorship::authorship_log::{HumanRecord, LineRange, PromptRecord, SessionRecord};
-use crate::authorship::hunk_shift::{DiffHunk, apply_hunk_shifts_to_line_attributions};
+use crate::authorship::hunk_shift::{
+    DiffHunk, apply_hunk_shifts_to_line_attributions, build_preserved_segments,
+};
 use crate::authorship::imara_diff_utils::{
     content_eq_ignoring_line_endings, normalize_line_endings,
 };
@@ -1352,83 +1354,28 @@ fn collect_unstaged_hunks(
 
 #[allow(clippy::type_complexity)]
 fn collect_unstaged_hunks_from_snapshot(
-    repo: &Repository,
-    commit_sha: &str,
-    pathspecs: Option<&HashSet<String>>,
-    final_state_snapshot: &HashMap<String, String>,
-) -> Result<
-    (
-        HashMap<String, Vec<LineRange>>,
-        HashMap<String, Vec<LineRange>>,
-    ),
-    GitAiError,
-> {
+    snapshot: &HashMap<String, CarryoverFile>,
+) -> (
+    HashMap<String, Vec<LineRange>>,
+    HashMap<String, Vec<LineRange>>,
+) {
     let mut unstaged_hunks: HashMap<String, Vec<LineRange>> = HashMap::new();
     let mut pure_insertion_hunks: HashMap<String, Vec<LineRange>> = HashMap::new();
 
-    let file_paths: HashSet<String> = match pathspecs {
-        Some(paths) => paths.iter().cloned().collect(),
-        None => final_state_snapshot.keys().cloned().collect(),
-    };
-
-    // Batch-read committed content for every file in two git spawns instead of
-    // one (fast-reader-miss) spawn per file.
-    let requests: Vec<(String, String)> = file_paths
-        .iter()
-        .map(|file_path| (commit_sha.to_string(), file_path.clone()))
-        .collect();
-    let committed_contents = batch_file_contents(repo, &requests)?;
-
-    for file_path in file_paths {
-        let committed_content = committed_contents
-            .get(&(commit_sha.to_string(), file_path.clone()))
-            .cloned()
-            .unwrap_or_default();
-        let final_content = final_state_snapshot
-            .get(&file_path)
-            .cloned()
-            .unwrap_or_else(|| committed_content.clone());
-
-        if content_eq_ignoring_line_endings(&committed_content, &final_content) {
+    for (file_path, file) in snapshot {
+        if content_eq_ignoring_line_endings(&file.committed, &file.reconciled) {
             continue;
         }
-
-        let normalized_committed = normalize_line_endings(&committed_content);
-        let normalized_final = normalize_line_endings(&final_content);
-        let committed_lines = split_lines_preserving_terminators(&normalized_committed);
-        let final_lines = split_lines_preserving_terminators(&normalized_final);
-        let diff_ops = crate::authorship::imara_diff_utils::capture_diff_slices(
-            &committed_lines,
-            &final_lines,
-        );
 
         let mut all_added_lines = Vec::new();
         let mut pure_insertion_lines = Vec::new();
 
-        for op in diff_ops {
-            match op {
-                crate::authorship::imara_diff_utils::DiffOp::Insert {
-                    new_index, new_len, ..
-                } => {
-                    let start = new_index as u32 + 1;
-                    let end = start + new_len as u32;
-                    for line in start..end {
-                        all_added_lines.push(line);
-                        pure_insertion_lines.push(line);
-                    }
-                }
-                crate::authorship::imara_diff_utils::DiffOp::Replace {
-                    new_index, new_len, ..
-                } => {
-                    let start = new_index as u32 + 1;
-                    let end = start + new_len as u32;
-                    for line in start..end {
-                        all_added_lines.push(line);
-                    }
-                }
-                crate::authorship::imara_diff_utils::DiffOp::Equal { .. }
-                | crate::authorship::imara_diff_utils::DiffOp::Delete { .. } => {}
+        for hunk in diff_hunks_between_contents(&file.committed, &file.reconciled) {
+            let added_lines = hunk.new_start..hunk.new_start + hunk.new_count;
+            if hunk.old_count == 0 {
+                pure_insertion_lines.extend(added_lines.clone());
             }
+            all_added_lines.extend(added_lines);
         }
 
         if !all_added_lines.is_empty() {
@@ -1438,12 +1385,14 @@ fn collect_unstaged_hunks_from_snapshot(
             );
         }
         if !pure_insertion_lines.is_empty() {
-            pure_insertion_hunks
-                .insert(file_path, LineRange::compress_lines(&pure_insertion_lines));
+            pure_insertion_hunks.insert(
+                file_path.clone(),
+                LineRange::compress_lines(&pure_insertion_lines),
+            );
         }
     }
 
-    Ok((unstaged_hunks, pure_insertion_hunks))
+    (unstaged_hunks, pure_insertion_hunks)
 }
 
 fn split_lines_preserving_terminators(s: &str) -> Vec<&str> {
@@ -2025,6 +1974,11 @@ pub fn checkout_merge_final_state_snapshot(
     Ok(final_state)
 }
 
+struct CarryoverFile {
+    committed: String,
+    reconciled: String,
+}
+
 fn build_carryover_snapshot(
     repo: &Repository,
     parent_sha: &str,
@@ -2032,7 +1986,7 @@ fn build_carryover_snapshot(
     pathspecs: Option<&HashSet<String>>,
     observed_snapshot: &HashMap<String, String>,
     rename_map: &HashMap<String, String>,
-) -> Result<HashMap<String, String>, GitAiError> {
+) -> Result<HashMap<String, CarryoverFile>, GitAiError> {
     let mut parent_paths: HashMap<&str, &str> = match pathspecs {
         Some(paths) => paths
             .iter()
@@ -2076,7 +2030,8 @@ fn build_carryover_snapshot(
             .get(&(commit_sha.to_string(), commit_path.to_string()))
             .cloned()
             .unwrap_or_default();
-        let content = if let Some(observed_content) = observed_content(commit_path, parent_path) {
+        let reconciled = if let Some(observed_content) = observed_content(commit_path, parent_path)
+        {
             let parent_content = if parent_sha == "initial" {
                 String::new()
             } else {
@@ -2087,9 +2042,15 @@ fn build_carryover_snapshot(
             };
             merged_carryover_content_pure(&parent_content, &committed_content, observed_content)
         } else {
-            committed_content
+            committed_content.clone()
         };
-        carryover_snapshot.insert(commit_path.to_string(), content);
+        carryover_snapshot.insert(
+            commit_path.to_string(),
+            CarryoverFile {
+                committed: committed_content,
+                reconciled,
+            },
+        );
     }
 
     Ok(carryover_snapshot)
@@ -2235,7 +2196,7 @@ impl VirtualAttributions {
         };
         let (mut unstaged_hunks, pure_insertion_hunks) = if let Some(snapshot) = &carryover_snapshot
         {
-            collect_unstaged_hunks_from_snapshot(repo, commit_sha, effective_pathspecs, snapshot)?
+            collect_unstaged_hunks_from_snapshot(snapshot)
         } else {
             collect_unstaged_hunks(repo, commit_sha, effective_pathspecs)?
         };
@@ -2304,17 +2265,28 @@ impl VirtualAttributions {
             let commit_path = rename_destination.unwrap_or(&nfc_file_path);
             let initial_path = rename_destination.unwrap_or(file_path);
 
+            let carryover_file = if let Some(snapshot) = &carryover_snapshot {
+                Some(
+                    snapshot
+                        .get(commit_path)
+                        .or_else(|| snapshot.get(initial_path))
+                        .ok_or_else(|| {
+                            GitAiError::Generic(format!(
+                                "carryover snapshot missing content for {}",
+                                file_path
+                            ))
+                        })?,
+                )
+            } else {
+                None
+            };
+            let file_committed_hunks = committed_hunks.get(commit_path);
+            let mut committed_lines_map: StdHashMap<String, Vec<u32>> = StdHashMap::new();
+            let mut exact_committed_lines = HashSet::new();
+            let mut consumed_reconciled_lines = HashSet::new();
+
             let rebased_line_attrs;
-            let line_attrs = if let Some(snapshot) = &carryover_snapshot {
-                let carryover_content = snapshot
-                    .get(commit_path)
-                    .or_else(|| snapshot.get(initial_path))
-                    .ok_or_else(|| {
-                        GitAiError::Generic(format!(
-                            "carryover snapshot missing content for {}",
-                            file_path
-                        ))
-                    })?;
+            let line_attrs = if let Some(file) = carryover_file {
                 let observed_content = self
                     .file_contents
                     .get(file_path)
@@ -2325,7 +2297,48 @@ impl VirtualAttributions {
                             file_path
                         ))
                     })?;
-                let shift_hunks = diff_hunks_between_contents(observed_content, carryover_content);
+                let shift_hunks = diff_hunks_between_contents(observed_content, &file.reconciled);
+                // A growing replacement can leave the reconciled file in checkpoint
+                // coordinates. Use exact matches to the commit before bucketing the rest.
+                if let Some(hunks) = file_committed_hunks
+                    && file.committed != file.reconciled
+                {
+                    let commit_shifts =
+                        diff_hunks_between_contents(observed_content, &file.committed);
+                    if commit_shifts
+                        .iter()
+                        .any(|hunk| hunk.old_count > 0 && hunk.new_count > hunk.old_count)
+                    {
+                        let committed_segments = build_preserved_segments(&commit_shifts);
+                        let reconciled_segments = build_preserved_segments(&shift_hunks);
+                        for attr in line_attrs {
+                            for &(start, end, offset) in &committed_segments {
+                                for source in attr.start_line.max(start)..=attr.end_line.min(end) {
+                                    let line = (i64::from(source) + offset) as u32;
+                                    if !hunks.iter().any(|hunk| hunk.contains(line))
+                                        || !exact_committed_lines.insert(line)
+                                    {
+                                        continue;
+                                    }
+                                    committed_lines_map
+                                        .entry(attr.author_id.clone())
+                                        .or_default()
+                                        .push(line);
+
+                                    let segment = reconciled_segments
+                                        .partition_point(|&(_, end, _)| end < source);
+                                    if let Some(&(start, _, offset)) =
+                                        reconciled_segments.get(segment)
+                                        && start <= source
+                                    {
+                                        consumed_reconciled_lines
+                                            .insert((i64::from(source) + offset) as u32);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 rebased_line_attrs =
                     apply_hunk_shifts_to_line_attributions(line_attrs, &shift_hunks);
                 &rebased_line_attrs
@@ -2346,16 +2359,14 @@ impl VirtualAttributions {
             // Split line attributions into committed and uncommitted
             // VirtualAttributions has line numbers in working directory coordinates,
             // so we need to convert to commit coordinates before comparing with committed hunks
-            let mut committed_lines_map: StdHashMap<String, Vec<u32>> = StdHashMap::new();
             let mut uncommitted_lines_map: StdHashMap<String, Vec<u32>> = StdHashMap::new();
-
-            // Get the committed hunks for this file (if any) - these are in commit coordinates.
-            // If the file was renamed, committed_hunks is keyed by the new path.
-            let file_committed_hunks = committed_hunks.get(commit_path);
 
             for line_attr in line_attrs {
                 // Check each line individually
                 for workdir_line_num in line_attr.start_line..=line_attr.end_line {
+                    if consumed_reconciled_lines.contains(&workdir_line_num) {
+                        continue;
+                    }
                     // Check if this line is unstaged (in working directory but not in commit)
                     let is_unstaged = unstaged_lines.binary_search(&workdir_line_num).is_ok();
 
@@ -2374,6 +2385,9 @@ impl VirtualAttributions {
                             .filter(|&&l| l < workdir_line_num)
                             .count() as u32;
                         let commit_line_num = workdir_line_num - adjustment;
+                        if exact_committed_lines.contains(&commit_line_num) {
+                            continue;
+                        }
 
                         // Check if this commit line number is in any committed hunk
                         let is_committed = if let Some(hunks) = file_committed_hunks {
@@ -2429,10 +2443,14 @@ impl VirtualAttributions {
                 let mut gap_fills: Vec<(String, u32)> = Vec::new();
 
                 // Read file content for content-based gap matching
-                let gap_file_content = self
-                    .file_contents
-                    .get(file_path)
-                    .or_else(|| self.file_contents.get(&nfc_file_path));
+                let gap_file_content = if !exact_committed_lines.is_empty() {
+                    carryover_file.map(|file| file.committed.as_str())
+                } else {
+                    self.file_contents
+                        .get(file_path)
+                        .or_else(|| self.file_contents.get(&nfc_file_path))
+                        .map(String::as_str)
+                };
                 let gap_file_lines: Vec<&str> = gap_file_content
                     .map(|c| c.lines().collect())
                     .unwrap_or_default();
@@ -2623,11 +2641,11 @@ impl VirtualAttributions {
 
                 initial_files.insert(initial_path.clone(), uncommitted_line_attrs);
                 if let Some(snapshot) = &carryover_snapshot {
-                    if let Some(content) = snapshot
+                    if let Some(file) = snapshot
                         .get(initial_path)
                         .or_else(|| snapshot.get(commit_path))
                     {
-                        initial_file_contents.insert(initial_path.clone(), content.clone());
+                        initial_file_contents.insert(initial_path.clone(), file.reconciled.clone());
                     }
                 } else if let Some(content) = self
                     .file_contents
