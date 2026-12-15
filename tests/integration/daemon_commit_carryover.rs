@@ -6,6 +6,28 @@ use std::fs;
 use std::time::{Duration, SystemTime};
 
 #[test]
+fn test_daemon_commit_attributes_increment_and_rest_of_hunk() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("counter.cpp");
+
+    fs::write(
+        repo.path().join("counter.cpp"),
+        "int main() {\nint count = 0;\n++ count;\n}\n",
+    )
+    .unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "counter.cpp"])
+        .unwrap();
+    repo.stage_all_and_commit("Add counter").unwrap();
+
+    file.assert_committed_lines(crate::lines![
+        "int main() {".ai(),
+        "int count = 0;".ai(),
+        "++ count;".ai(),
+        "}".ai(),
+    ]);
+}
+
+#[test]
 fn test_daemon_commit_uses_immutable_commit_content_not_next_worktree_edit() {
     let repo = TestRepo::new_dedicated_daemon();
     let mut file = repo.filename("race.txt");
