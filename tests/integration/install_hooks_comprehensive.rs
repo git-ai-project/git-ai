@@ -294,6 +294,37 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
 }
 
 #[test]
+fn copilot_uninstall_preserves_commands_with_custom_platform_overrides() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = repo.test_home_path().join(".copilot/hooks");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("git-ai.json");
+    let command = "git-ai checkpoint github-copilot --hook-input stdin";
+    let custom = json!([
+        {"type":"command", "command":command, "linux":"echo user"},
+        {"type":"command", "command":command, "windows":"echo user"},
+        {"type":"command", "command":command, "osx":"echo user"},
+        {"type":"http", "command":command, "url":"https://example.invalid"}
+    ]);
+    fs::write(
+        &path,
+        json!({"hooks":{"preToolUse":custom,"postToolUse":[{"type":"command","command":command}]}})
+            .to_string(),
+    )
+    .unwrap();
+
+    for subcommand in ["install-hooks", "uninstall-hooks"] {
+        repo.git_ai(&[subcommand]).unwrap();
+        let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let hooks = config["hooks"]["preToolUse"].as_array().unwrap();
+        assert!(hooks.starts_with(custom.as_array().unwrap()), "{hooks:?}");
+    }
+    let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(config["hooks"]["preToolUse"], custom);
+    assert_eq!(config["hooks"]["postToolUse"], json!([]));
+}
+
+#[test]
 fn plain_install_hooks_preserves_the_invoking_user_home() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let invoking_home = repo.test_home_path();

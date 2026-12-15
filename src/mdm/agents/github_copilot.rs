@@ -66,8 +66,10 @@ impl GitHubCopilotInstaller {
         let mut commands = ["command", "powershell"]
             .iter()
             .filter_map(|field| hook.get(*field));
-        hook.get("bash").is_none()
-            && hook.get("exec").is_none()
+        hook.get("type").is_none_or(|value| value == "command")
+            && ["bash", "exec", "linux", "osx", "windows", "hooks"]
+                .iter()
+                .all(|field| hook.get(*field).is_none())
             && commands.next().is_some_and(|first| {
                 first
                     .as_str()
