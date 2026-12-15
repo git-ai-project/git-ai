@@ -7,12 +7,14 @@ use crate::commands::blame::GitAiBlameOptions;
 use crate::commands::revision::normalize_head_rev;
 use crate::error::GitAiError;
 use crate::git::notes_api::{read_authorship, read_note};
-use crate::git::repository::{InternalGitProfile, Repository, exec_git_with_profile};
+use crate::git::repository::{
+    InternalGitProfile, Repository, exec_git_with_profile, normalize_diff_path_token,
+    parse_file_path_from_header_line,
+};
 use serde::{Deserialize, Serialize, Serializer};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::IsTerminal;
-use unicode_normalization::UnicodeNormalization;
 
 // ============================================================================
 // Data Structures
@@ -531,7 +533,7 @@ fn parse_diff_hunks(diff_text: &str) -> Result<Vec<DiffHunk>, GitAiError> {
         }
 
         if current_hunk.is_none() {
-            if let Some(path_opt) = parse_old_file_path_from_minus_header_line(line) {
+            if let Some(path_opt) = parse_file_path_from_header_line(line, "--- ") {
                 current_old_file = path_opt;
                 if current_file.is_empty() {
                     current_file = current_old_file.clone().unwrap_or_default();
@@ -539,7 +541,7 @@ fn parse_diff_hunks(diff_text: &str) -> Result<Vec<DiffHunk>, GitAiError> {
                 continue;
             }
 
-            if let Some(path_opt) = parse_new_file_path_from_plus_header_line(line) {
+            if let Some(path_opt) = parse_file_path_from_header_line(line, "+++ ") {
                 current_file = path_opt
                     .or_else(|| current_old_file.clone())
                     .unwrap_or_default();
@@ -580,32 +582,6 @@ fn parse_diff_hunks(diff_text: &str) -> Result<Vec<DiffHunk>, GitAiError> {
 
     flush_current_hunk(&mut hunks, &mut current_hunk);
     Ok(hunks)
-}
-
-fn normalize_diff_path_token(path: &str) -> String {
-    let unescaped = crate::utils::unescape_git_path(path.trim_end());
-    let prefixes = ["a/", "b/", "c/", "w/", "i/", "o/"];
-    let stripped = prefixes
-        .iter()
-        .find_map(|prefix| unescaped.strip_prefix(prefix))
-        .unwrap_or(&unescaped);
-    stripped.nfc().collect()
-}
-
-fn parse_new_file_path_from_plus_header_line(line: &str) -> Option<Option<String>> {
-    parse_file_path_from_header_line(line, "+++ ")
-}
-
-fn parse_old_file_path_from_minus_header_line(line: &str) -> Option<Option<String>> {
-    parse_file_path_from_header_line(line, "--- ")
-}
-
-fn parse_file_path_from_header_line(line: &str, prefix: &str) -> Option<Option<String>> {
-    let raw = line.strip_prefix(prefix)?;
-    if raw.trim_end() == "/dev/null" {
-        return Some(None);
-    }
-    Some(Some(normalize_diff_path_token(raw)))
 }
 
 fn parse_diff_git_header_paths(line: &str) -> Option<(String, String)> {
@@ -1846,7 +1822,7 @@ fn get_diff_sections_by_file(
         }
 
         if !in_hunk {
-            if let Some(path_opt) = parse_old_file_path_from_minus_header_line(line) {
+            if let Some(path_opt) = parse_file_path_from_header_line(line, "--- ") {
                 current_old_file = path_opt.clone();
                 if current_file.is_empty() {
                     current_file = path_opt.unwrap_or_default();
@@ -1854,7 +1830,7 @@ fn get_diff_sections_by_file(
                 continue;
             }
 
-            if let Some(path_opt) = parse_new_file_path_from_plus_header_line(line) {
+            if let Some(path_opt) = parse_file_path_from_header_line(line, "+++ ") {
                 current_file = path_opt
                     .or_else(|| current_old_file.clone())
                     .unwrap_or_default();
@@ -2659,6 +2635,18 @@ index abc123..def456 100644
         let result = parse_diff_hunks(diff_text).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].file_path, "file1.rs");
+    }
+
+    #[test]
+    fn test_diff_header_paths_preserve_trailing_space() {
+        assert_eq!(
+            parse_file_path_from_header_line("--- a/old name  \t", "--- "),
+            Some(Some("old name  ".to_string()))
+        );
+        assert_eq!(
+            parse_file_path_from_header_line("+++ b/new name \t", "+++ "),
+            Some(Some("new name ".to_string()))
+        );
     }
 
     #[test]

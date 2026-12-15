@@ -463,7 +463,7 @@ fn parse_attestation_section(
 
 /// Check if a file path needs quoting (contains spaces or whitespace)
 fn needs_quoting(path: &str) -> bool {
-    path.contains(' ') || path.contains('\t') || path.contains('\n')
+    path.chars().any(char::is_whitespace)
 }
 
 /// Generate a short hash (16 characters) from agent_id and tool
@@ -573,6 +573,23 @@ mod tests {
         // Test roundtrip: deserialize and verify structure matches
         let deserialized = AuthorshipLog::deserialize_from_string(&serialized).unwrap();
         assert_debug_snapshot!(deserialized);
+    }
+
+    #[test]
+    fn test_authorship_log_roundtrips_unicode_whitespace_paths() {
+        for path in ["nbsp\u{00a0}", "\u{00a0}"] {
+            let mut log = AuthorshipLog::new();
+            log.get_or_create_file(path)
+                .add_entry(AttestationEntry::new(
+                    "xyzAbc".to_string(),
+                    vec![LineRange::Single(1)],
+                ));
+
+            let serialized = log.serialize_to_string().unwrap();
+            let deserialized = AuthorshipLog::deserialize_from_string(&serialized).unwrap();
+            assert_eq!(deserialized.attestations.len(), 1);
+            assert_eq!(deserialized.attestations[0].file_path, path);
+        }
     }
 
     #[test]
