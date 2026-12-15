@@ -34,6 +34,7 @@ fn resolve_period(token: &str) -> Result<(u64, String, BucketGranularity), Strin
 pub fn handle_usage(args: &[String]) {
     let mut json = false;
     let mut period = DEFAULT_PERIOD.to_string();
+    let mut repo = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -57,6 +58,20 @@ pub fn handle_usage(args: &[String]) {
             }
             _ if arg.starts_with("--period=") => {
                 period = arg["--period=".len()..].to_string();
+            }
+            "--repo" => {
+                i += 1;
+                match args.get(i) {
+                    Some(value) => repo = Some(value.clone()),
+                    None => {
+                        eprintln!("Missing value for --repo.");
+                        eprintln!("Run 'git-ai usage --help' for usage.");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ if arg.starts_with("--repo=") => {
+                repo = Some(arg["--repo=".len()..].to_string());
             }
             other => {
                 eprintln!("Unknown argument: {}", other);
@@ -84,7 +99,7 @@ pub fn handle_usage(args: &[String]) {
 
     // Fetch events once and derive both views from the same snapshot so the
     // per-repo breakdown totals are always consistent with the headline stats.
-    let (stats, repos) = match compute_all(since_ts, period_label, granularity, None) {
+    let (stats, repos) = match compute_all(since_ts, period_label, granularity, repo.as_deref()) {
         Ok(pair) => pair,
         Err(e) => {
             eprintln!("error: {}", e);
@@ -147,6 +162,7 @@ fn print_help() {
     eprintln!();
     eprintln!("Options:");
     eprintln!("  --period <1d|3d|7d|30d>           Time window (default: 30d)");
+    eprintln!("  --repo <name>                     Filter by repository URL substring");
     eprintln!("  --json                            Output as JSON");
     eprintln!("  --help                            Show this help");
     eprintln!();
