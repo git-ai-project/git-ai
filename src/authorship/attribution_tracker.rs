@@ -494,6 +494,36 @@ impl AttributionTracker {
         author: &str,
         ts: u128,
     ) -> Vec<Attribution> {
+        // For ordered, disjoint ranges on character boundaries, the uncovered
+        // characters are exactly the gaps between byte offsets.
+        let layout = prev_attributions.iter().try_fold((0, 0), |(end, gaps), r| {
+            if r.start < end || r.is_empty() || content.get(r.start..r.end).is_none() {
+                return None;
+            }
+            Some((r.end, gaps + usize::from(end < r.start)))
+        });
+        if let Some((end, gaps)) = layout {
+            let gaps = gaps + usize::from(end < content.len());
+            if gaps == 0 {
+                return prev_attributions.to_vec();
+            }
+
+            // Preserve the original records first, then append gaps in byte order.
+            let mut filled = Vec::with_capacity(prev_attributions.len() + gaps);
+            filled.extend_from_slice(prev_attributions);
+            let mut pos = 0;
+            for r in prev_attributions {
+                if pos < r.start {
+                    filled.push(Attribution::new(pos, r.start, author.to_string(), ts));
+                }
+                pos = r.end;
+            }
+            if pos < content.len() {
+                filled.push(Attribution::new(pos, content.len(), author.to_string(), ts));
+            }
+            return filled;
+        }
+
         let mut attributions = prev_attributions.to_vec();
         let mut range_start: Option<usize> = None;
 
@@ -2580,6 +2610,51 @@ mod tests {
         assert_eq!(filled.len(), 2);
         assert_range_owned_by(&filled, 0, 1, "Alice");
         assert_range_owned_by(&filled, 1, content.len(), "Bob");
+    }
+
+    fn check_gap_fill(content: &str, spans: &[(usize, usize)], gaps: &[(usize, usize)]) {
+        let prev: Vec<_> = spans
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, end))| {
+                let (id, ts) = [("h_a", 0), ("human", TEST_TS), ("agent", u128::MAX)][i % 3];
+                Attribution::new(start, end, id.into(), ts)
+            })
+            .collect();
+        let mut expected = prev.clone();
+        expected.extend(
+            gaps.iter()
+                .map(|&(start, end)| Attribution::new(start, end, "human".into(), TEST_TS)),
+        );
+        let tracker = AttributionTracker::new();
+        let actual = tracker.attribute_unattributed_ranges(content, &prev, "human", TEST_TS);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn gap_fill_keeps_prior_records_then_appends_ordered_gaps() {
+        check_gap_fill("", &[], &[]);
+        check_gap_fill("é", &[], &[(0, 2)]);
+        check_gap_fill("é!", &[(0, 2), (2, 3)], &[]);
+        check_gap_fill(
+            "éA\r\n🦀z",
+            &[(2, 3), (4, 5), (5, 9)],
+            &[(0, 2), (3, 4), (9, 10)],
+        );
+    }
+
+    #[test]
+    fn gap_fill_preserves_character_overlap_for_irregular_ranges() {
+        check_gap_fill("", &[(0, 0), (1, 2)], &[]);
+        check_gap_fill("abc", &[(1, 1)], &[(0, 3)]);
+        check_gap_fill("abcd", &[(1, 3), (2, 4)], &[(0, 1)]);
+        check_gap_fill("abcd", &[(3, 4), (0, 1)], &[(1, 3)]);
+        check_gap_fill("abc", &[(2, 1), (4, usize::MAX)], &[(0, 3)]);
+        check_gap_fill("abc", &[(1, usize::MAX)], &[(0, 1)]);
+        // Even a marker or reversed range inside a scalar can satisfy overlaps().
+        for span in [(1, 3), (3, 5), (2, 3), (2, 2), (3, 2)] {
+            check_gap_fill("a🦀z", &[span], &[(0, 1), (5, 6)]);
+        }
     }
 
     #[test]
