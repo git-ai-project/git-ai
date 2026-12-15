@@ -108,24 +108,21 @@ impl GitHubCopilotInstaller {
             })
     }
 
-    fn hook_event_keys<'a>(
-        hooks: Option<&serde_json::Map<String, Value>>,
-        event: &'a str,
-        legacy: &'a str,
-    ) -> (&'a str, &'a str) {
-        if hooks
-            .and_then(|hooks| hooks.get(legacy))
-            .and_then(Value::as_array)
-            .is_some_and(|entries| {
+    fn hook_event_keys(hooks: &Value) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let use_legacy = TOOL_EVENTS.iter().any(|(_, legacy)| {
+            hooks[*legacy].as_array().is_some_and(|entries| {
                 entries
                     .iter()
                     .any(|hook| !Self::is_github_copilot_checkpoint_hook(hook))
             })
-        {
-            (legacy, event)
-        } else {
-            (event, legacy)
-        }
+        });
+        TOOL_EVENTS.into_iter().map(move |(event, legacy)| {
+            if use_legacy {
+                (legacy, event)
+            } else {
+                (event, legacy)
+            }
+        })
     }
 
     fn require_unique_keys(node: &ast::Value<'_>) -> Result<(), GitAiError> {
@@ -311,9 +308,7 @@ impl HookInstaller for GitHubCopilotInstaller {
             managed_hooks(event).next().is_some() || managed_hooks(legacy).next().is_some()
         });
         let hooks_up_to_date = existing.get("version").is_some()
-            && TOOL_EVENTS.iter().all(|(event, legacy)| {
-                let (target, other) =
-                    Self::hook_event_keys(existing["hooks"].as_object(), event, legacy);
+            && Self::hook_event_keys(&existing["hooks"]).all(|(target, other)| {
                 let mut current = managed_hooks(target);
                 current
                     .next()
@@ -353,8 +348,7 @@ impl HookInstaller for GitHubCopilotInstaller {
 
         let mut merged = existing.clone();
         let mut hooks = merged["hooks"].as_object().cloned().unwrap_or_default();
-        for (event, legacy) in TOOL_EVENTS {
-            let (target, other) = Self::hook_event_keys(Some(&hooks), event, legacy);
+        for (target, other) in Self::hook_event_keys(&existing["hooks"]) {
             let mut migrated_hook = None;
             if let Some(other_hooks) = hooks.get_mut(other).and_then(Value::as_array_mut) {
                 other_hooks.retain(|hook| {
@@ -622,14 +616,15 @@ mod tests {
             let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
                 .expect("valid json");
             let legacy_pre = content["hooks"]["PreToolUse"].as_array().unwrap();
-            let post = content["hooks"]["postToolUse"].as_array().unwrap();
+            let post = content["hooks"]["PostToolUse"].as_array().unwrap();
 
             assert_eq!(legacy_pre.len(), 2);
             assert_eq!(legacy_pre[0]["command"], "echo keep-me");
             assert_eq!(legacy_pre[1]["matcher"], "Edit|Write");
             assert!(content["hooks"].get("preToolUse").is_none());
             assert_eq!(post.len(), 1);
-            assert!(post[0].get("matcher").is_none());
+            assert_eq!(post[0]["matcher"], "Edit|Write");
+            assert!(content["hooks"].get("postToolUse").is_none());
             for hook in [&legacy_pre[1], &post[0]] {
                 assert_eq!(hook["timeoutSec"], 15);
                 assert_eq!(

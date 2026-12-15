@@ -259,7 +259,7 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     let mut legacy_managed_hook = managed_hook.clone();
     legacy_managed_hook["matcher"] = json!("Edit|Write");
     let original = json!({"hooks": {
-        "PreToolUse": [legacy_managed_hook, custom_hook],
+        "PreToolUse": [legacy_managed_hook],
         "PostToolUse": [managed_hook],
         "postToolUse": [managed_hook, managed_hook, chained_hook]
     }});
@@ -269,11 +269,11 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
     let migrated = fs::read_to_string(&path).unwrap();
     let config: Value = serde_json::from_str(&migrated).unwrap();
     let hooks = config["hooks"].as_object().unwrap();
-    assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 2);
-    assert_eq!(hooks["PreToolUse"][0]["matcher"], "Edit|Write");
-    assert_eq!(hooks["PreToolUse"][0]["timeoutSec"], 15);
-    assert_eq!(hooks["PreToolUse"][1], custom_hook);
-    assert!(!hooks.contains_key("preToolUse"));
+    assert!(!hooks.contains_key("PreToolUse"));
+    let pre = hooks["preToolUse"].as_array().unwrap();
+    assert_eq!(pre.len(), 1);
+    assert!(pre[0].get("matcher").is_none());
+    assert_eq!(pre[0]["timeoutSec"], 15);
     assert!(!hooks.contains_key("PostToolUse"));
     let entries = hooks["postToolUse"].as_array().unwrap();
     assert_eq!(entries.len(), 2);
@@ -328,7 +328,8 @@ fn copilot_install_keeps_shared_pascalcase_event_without_camelcase_copy() {
             .ends_with(" checkpoint github-copilot --hook-input stdin")
     );
     assert_eq!(legacy[1], user);
-    assert_eq!(hooks["postToolUse"].as_array().unwrap().len(), 1);
+    assert_eq!(hooks["PostToolUse"].as_array().unwrap().len(), 1);
+    assert!(!hooks.contains_key("postToolUse"));
     repo.git_ai(&["install-hooks"]).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), installed);
 
@@ -336,7 +337,56 @@ fn copilot_install_keeps_shared_pascalcase_event_without_camelcase_copy() {
     let config: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(config["hooks"]["PreToolUse"], json!([user]));
     assert!(config["hooks"].get("preToolUse").is_none());
-    assert_eq!(config["hooks"]["postToolUse"], json!([]));
+    assert_eq!(config["hooks"]["PostToolUse"], json!([]));
+}
+
+#[test]
+fn copilot_install_keeps_shell_hook_pair_in_same_payload_format() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = repo.test_home_path().join(".copilot/hooks");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("git-ai.json");
+    let managed = json!({
+        "type": "command",
+        "command": "git-ai checkpoint github-copilot --hook-input stdin"
+    });
+    let user = json!({"type": "command", "command": "echo user"});
+    for shared in ["PreToolUse", "PostToolUse"] {
+        let mut original = json!({"hooks": {
+            "PreToolUse": [managed],
+            "PostToolUse": [managed]
+        }});
+        original["hooks"][shared]
+            .as_array_mut()
+            .unwrap()
+            .push(user.clone());
+        fs::write(&path, original.to_string()).unwrap();
+
+        repo.git_ai(&["install-hooks"]).unwrap();
+        let installed = fs::read_to_string(&path).unwrap();
+        let config: Value = serde_json::from_str(&installed).unwrap();
+        let hooks = config["hooks"].as_object().unwrap();
+        for (legacy, native) in [("PreToolUse", "preToolUse"), ("PostToolUse", "postToolUse")] {
+            assert!(
+                !hooks.contains_key(native),
+                "{shared} is shared, but {native} was installed"
+            );
+            let entries = hooks[legacy].as_array().unwrap();
+            assert_eq!(entries.len(), if legacy == shared { 2 } else { 1 });
+            assert!(
+                entries[0]["command"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(" checkpoint github-copilot --hook-input stdin")
+            );
+            if legacy == shared {
+                assert_eq!(entries[1], user);
+            }
+        }
+        let stdout = repo.git_ai(&["install-hooks"]).unwrap();
+        assert!(stdout.contains("GitHub Copilot: Hooks already up to date"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+    }
 }
 
 #[test]
