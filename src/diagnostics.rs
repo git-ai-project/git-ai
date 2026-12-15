@@ -1382,18 +1382,6 @@ mod tests {
         )
     }
 
-    #[cfg(windows)]
-    fn stdout_stderr_sleep_command() -> (&'static str, Vec<&'static str>) {
-        (
-            "powershell.exe",
-            vec![
-                "-NoProfile",
-                "-Command",
-                "[Console]::Out.Write('out'); [Console]::Error.Write('err'); Start-Sleep -Seconds 60",
-            ],
-        )
-    }
-
     #[test]
     fn test_validate_trace2_command_events_accepts_expected_events() {
         let trace = r#"{"event":"version"}
@@ -1454,12 +1442,34 @@ mod tests {
 
     #[test]
     fn test_run_logged_command_with_timeout_reports_partial_output() {
+        #[cfg(windows)]
+        let exe = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let (program, args) = (exe.to_str().unwrap(), partial_output::ARGS);
+        #[cfg(not(windows))]
         let (program, args) = stdout_stderr_sleep_command();
-        // Allow powershell.exe to start and write both streams on busy CI runners.
+        // Allow the Windows child to start and write both streams on busy CI runners.
         let timeout = Duration::from_millis(if cfg!(windows) { 5_000 } else { 300 });
+        #[cfg(windows)]
+        let start = std::time::Instant::now();
         let record = run_logged_command_with_timeout(program, &args, None, timeout);
 
         assert!(record.timed_out, "{record:?}");
+        #[cfg(windows)]
+        {
+            assert!(start.elapsed() >= timeout, "{record:?}");
+            let status = record.status.unwrap();
+            partial_output::check(status, &record.stdout);
+            assert_eq!(
+                record.stderr,
+                format!(
+                    "timed out after {:.1}s\nstderr before timeout:\nerr\nsent kill to child process\n\
+                     child process exited after timeout with status {status}",
+                    timeout.as_secs_f64(),
+                )
+            );
+        }
+        #[cfg(not(windows))]
         assert_eq!(record.stdout, "out");
         assert!(record.stderr.contains("timed out after"), "{record:?}");
         assert!(
@@ -1472,5 +1482,40 @@ mod tests {
             "{record:?}"
         );
         assert!(record.stderr.contains("err"), "{record:?}");
+    }
+}
+
+#[cfg(all(windows, test))]
+pub(crate) mod partial_output {
+    pub const ARGS: [&str; 5] = [
+        "--quiet",
+        "--ignored",
+        "--skip=git_ai_partial_output_marker",
+        "--exact",
+        "diagnostics::partial_output::child",
+    ];
+
+    pub fn check(status: i32, stdout: &str) {
+        assert_ne!(status, 0);
+        // libtest may print a banner before the child's own stdout.
+        assert!(
+            stdout == "out" || stdout.lines().eq(["running 1 test", "out"]),
+            "{stdout:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "subprocess for the two timeout tests"]
+    fn child() {
+        use std::io::{self, Write};
+
+        // Selecting ignored tests directly must not start the sleeper.
+        if !std::env::args().skip(1).eq(ARGS) {
+            return;
+        }
+        io::stdout().write_all(b"out").unwrap();
+        io::stdout().flush().unwrap();
+        io::stderr().write_all(b"err").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
     }
 }
