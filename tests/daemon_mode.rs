@@ -1207,6 +1207,60 @@ fn cold_dry_run_commit_does_not_overwrite_recent_authorship() {
 }
 
 #[test]
+fn cold_amend_after_untraced_amend_uses_the_latest_reflog_entry() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    let path = repo.path().join("amended.txt");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("same").unwrap();
+    repo.filename("amended.txt")
+        .assert_committed_lines(lines!["base".unattributed_human()]);
+    repo.restart_dedicated_daemon_for_test();
+
+    fs::write(&path, "base\nuntraced\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "amended.txt"])
+        .unwrap();
+    repo.sync_daemon_force();
+    repo.git(&["add", "amended.txt"]).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let commit_date = format!("@{now} +0000");
+    repo.git_og_with_env(
+        &["commit", "--amend", "-m", "same"],
+        &[("GIT_COMMITTER_DATE", &commit_date)],
+    )
+    .unwrap();
+    let prior = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
+    repo.filename("amended.txt").assert_committed_lines(lines![
+        "base".unattributed_human(),
+        "untraced".unattributed_human()
+    ]);
+    let prior_note = repo.read_authorship_note(prior.trim());
+
+    fs::write(&path, "base\nuntraced\ntraced\n").unwrap();
+    repo.git(&["add", "amended.txt"]).unwrap();
+    let mut trace = capture_commit_trace(
+        &repo,
+        &["commit", "--amend", "-m", "same"],
+        "amend.jsonl",
+        &commit_date,
+    );
+    set_commit_trace_time(&mut trace, now);
+    replay_commit_trace(&repo, &trace);
+    assert!(
+        repo.read_authorship_note("HEAD").is_some(),
+        "the traced amend must get the note, not the preceding amend"
+    );
+    assert_eq!(repo.read_authorship_note(prior.trim()), prior_note);
+    repo.filename("amended.txt").assert_committed_lines(lines![
+        "base".human(),
+        "untraced".human(),
+        "traced".human()
+    ]);
+}
+
+#[test]
 fn cold_amend_with_abbreviated_dry_run_negation_gets_authorship() {
     let mut repo = TestRepo::new_dedicated_daemon();
     let path = repo.path().join("amended.txt");
