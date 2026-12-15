@@ -11,7 +11,8 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::UNIX_EPOCH;
+use std::process::Stdio;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 fn file_mtime_secs(path: &Path) -> u32 {
     fs::metadata(path)
@@ -314,6 +315,75 @@ fn test_session_event_recovery_attributes_uncheckpointed_first_commit() {
             .contains_key(&recovered_session_id),
         "recovery on a first commit (empty-tree diff base) should still attribute the AI file"
     );
+}
+
+#[test]
+fn test_session_event_recovery_attributes_commit_during_metrics_compaction() {
+    let (dir, metrics_db_path) = isolated_metrics_db_path();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &metrics_db_path),
+        (
+            "GIT_AI_TEST_METRICS_COMPACT_BARRIER",
+            dir.path().to_str().unwrap(),
+        ),
+    ]);
+    let remote = "https://github.com/acme/session-event-recovery";
+    repo.git(&["remote", "add", "origin", remote]).unwrap();
+    repo.git(&["commit", "--allow-empty", "-m", "initial"])
+        .unwrap();
+    let path = repo.path().join("generated.txt");
+    fs::write(&path, "generated while compacting\n").unwrap();
+    let session_id = insert_session_event(
+        &metrics_db_path,
+        file_mtime_secs(&path),
+        "external-compact-session",
+        "tool-use-compact-session",
+        Some(remote),
+    );
+
+    let mut compact = repo
+        .git_ai_command_without_pre_sync_for_test(&["metrics-db", "compact"], &[])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = dir.path().join("compact-started");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !started.exists() {
+        assert!(
+            compact.try_wait().unwrap().is_none(),
+            "compaction exited early"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "compaction did not reach the barrier"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let commit = repo.stage_all_and_commit("Recover while compacting");
+    let was_compacting = compact.try_wait().unwrap().is_none();
+    fs::write(dir.path().join("compact-release"), []).unwrap();
+    let output = compact.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        was_compacting,
+        "commit must be attributed before maintenance resumes"
+    );
+
+    let commit = commit.unwrap();
+    assert!(
+        commit
+            .authorship_log
+            .metadata
+            .sessions
+            .contains_key(&session_id),
+        "expected the retained metrics session to be recovered during compaction"
+    );
+    repo.filename("generated.txt")
+        .assert_committed_lines(lines!["generated while compacting".ai()]);
 }
 
 #[test]

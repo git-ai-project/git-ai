@@ -13,6 +13,7 @@ use crate::metrics::types::{MetricEvent, MetricEventId};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must match MIGRATIONS.len())
@@ -95,6 +96,15 @@ const MIGRATIONS: &[&str] = &[
 
 /// Global database singleton
 static METRICS_DB: OnceLock<Mutex<MetricsDatabase>> = OnceLock::new();
+static COMPACTING: AtomicBool = AtomicBool::new(false);
+
+struct CompactionGuard;
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        COMPACTING.store(false, Ordering::Release);
+    }
+}
 
 /// Record returned from database queries
 #[derive(Debug, Clone)]
@@ -290,7 +300,23 @@ impl MetricsDatabase {
                 "The background service is not using the configured metrics database.".into(),
             ));
         }
+        COMPACTING.store(true, Ordering::Release);
+        let _guard = CompactionGuard;
         self.compact_with_retention(retention_days)
+    }
+
+    pub(crate) fn open_compaction_reader(
+        busy_timeout: std::time::Duration,
+    ) -> Result<Option<Self>, GitAiError> {
+        if !COMPACTING.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let conn = crate::sqlite::open_with_flags_and_memory_limits(
+            Self::database_path()?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(busy_timeout)?;
+        Ok(Some(Self { conn }))
     }
 
     fn compact_with_retention(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
