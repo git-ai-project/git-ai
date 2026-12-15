@@ -7969,25 +7969,24 @@ impl ActorDaemonCoordinator {
                                     crate::authorship::rewrite_reset::reconstruct_working_log_after_backward_reset(
                                         &repo, old_head, new_head,
                                     )?;
-                                } else if is_ancestor_commit(&repo, old_head, new_head) {
-                                    // Forward reset (e.g. syncing onto a newer upstream
-                                    // commit): carry the working log to the new base,
-                                    // matching the pull fast-forward side effect.
+                                } else {
                                     repo.storage.rename_working_log(old_head, new_head)?;
-                                } else if !lite_mode {
-                                    let outcome =
-                                        crate::authorship::rewrite::handle_rewrite_event_with_metrics(
-                                        &repo,
-                                        crate::authorship::rewrite::RewriteEvent::NonFastForward {
-                                            old_tip: old_head.to_string(),
-                                            new_tip: new_head.to_string(),
-                                            onto: None,
-                                        },
-                                    )?;
-                                    crate::daemon::rewrite_metrics::spawn_rewrite_commit_metrics(
-                                        &repo,
-                                        outcome.metric_commits,
-                                    );
+                                    if !lite_mode && !is_ancestor_commit(&repo, old_head, new_head)
+                                    {
+                                        let outcome =
+                                            crate::authorship::rewrite::handle_rewrite_event_with_metrics(
+                                                &repo,
+                                                crate::authorship::rewrite::RewriteEvent::NonFastForward {
+                                                    old_tip: old_head.to_string(),
+                                                    new_tip: new_head.to_string(),
+                                                    onto: None,
+                                                },
+                                            )?;
+                                        crate::daemon::rewrite_metrics::spawn_rewrite_commit_metrics(
+                                            &repo,
+                                            outcome.metric_commits,
+                                        );
+                                    }
                                 }
                             }
                         }
