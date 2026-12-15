@@ -1037,6 +1037,50 @@ fn dedicated_daemon_restart_rejects_pending_traced_command_for_test() {
 }
 
 #[test]
+fn first_commit_after_restart_with_late_trace_and_reused_subject_gets_authorship() {
+    let mut repo = TestRepo::new_dedicated_daemon();
+    fs::write(repo.path().join("restart.txt"), "base\n").unwrap();
+    let base = repo
+        .stage_all_and_commit("reused subject")
+        .unwrap()
+        .commit_sha;
+    repo.filename("restart.txt")
+        .assert_committed_lines(lines!["base".unattributed_human()]);
+    let base_note = repo.read_authorship_note(&base);
+
+    repo.restart_dedicated_daemon_for_test();
+    fs::write(repo.path().join("restart.txt"), "base\nai edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "restart.txt"])
+        .unwrap();
+    repo.git(&["add", "restart.txt"]).unwrap();
+    repo.sync_daemon_force();
+
+    // Deliver the real commit's trace after the HEAD reflog has been appended.
+    let trace = repo.test_home_path().join("commit-trace.jsonl");
+    repo.git_without_test_sync_for_test(
+        &["commit", "-m", "reused subject"],
+        &[("GIT_TRACE2_EVENT", trace.to_str().unwrap())],
+    )
+    .unwrap();
+    let frames: Vec<Value> = fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let baseline = repo.daemon_total_completion_count();
+    send_trace_frames(&repo.daemon_trace_socket_path(), &frames);
+    repo.wait_for_daemon_total_completion_count(baseline, baseline + 1);
+
+    assert!(
+        repo.read_authorship_note("HEAD").is_some(),
+        "missing authorship note on the first commit after restart"
+    );
+    assert_eq!(repo.read_authorship_note(&base), base_note);
+    repo.filename("restart.txt")
+        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
+}
+
+#[test]
 #[serial]
 fn checkpoint_delegate_autostarts_daemon_when_unavailable() {
     // Test builds disable daemon auto-spawning from ensure_daemon_running to
