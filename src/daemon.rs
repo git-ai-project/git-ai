@@ -1598,12 +1598,12 @@ fn recover_cross_worktree_working_log(
     base: &str,
     commit: Option<&str>,
 ) -> Result<(), GitAiError> {
-    if !is_valid_oid(base) || is_zero_oid(base) || repo.storage.has_working_log(base) {
+    if !is_valid_oid(base) || is_zero_oid(base) || repo.storage.has_working_log_data(base) {
         return Ok(());
     }
     if let Some(old) =
         ref_cursor::previous_unmirrored_branch_tip(repo.path(), repo.common_dir(), base, commit)
-        && repo.storage.has_working_log(&old)
+        && repo.storage.has_working_log_data(&old)
         && is_ancestor_commit(repo, &old, base)
     {
         repo.storage.rename_working_log(&old, base)?;

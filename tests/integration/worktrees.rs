@@ -492,7 +492,29 @@ fn cross_worktree_update_ref_does_not_adopt_working_log_from_unrelated_tip() {
     assert_cross_worktree_update_ref_attribution(false, false);
 }
 
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_after_status() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Status);
+}
+
+enum AfterRefUpdate {
+    Commit,
+    Status,
+}
+
 fn assert_cross_worktree_update_ref_attribution(checkpoint_after_update: bool, fast_forward: bool) {
+    assert_cross_worktree_update_ref_attribution_with(
+        checkpoint_after_update,
+        fast_forward,
+        AfterRefUpdate::Commit,
+    );
+}
+
+fn assert_cross_worktree_update_ref_attribution_with(
+    checkpoint_after_update: bool,
+    fast_forward: bool,
+    after_update: AfterRefUpdate,
+) {
     let repo = crate::repos::test_repo::TestRepo::new();
     let mut seed = repo.filename("seed.txt");
     seed.set_contents(crate::lines!["seed".human()]);
@@ -530,6 +552,11 @@ fn assert_cross_worktree_update_ref_attribution(checkpoint_after_update: bool, f
     repo.git(&["update-ref", "refs/heads/feature", destination.trim()])
         .unwrap();
     repo.sync_daemon();
+
+    if matches!(after_update, AfterRefUpdate::Status) {
+        repo.git_ai_from_working_dir(&linked_wt, &["status", "--json"])
+            .unwrap();
+    }
 
     if checkpoint_after_update {
         let second_path = linked_wt.join("second.txt");
