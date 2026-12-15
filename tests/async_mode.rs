@@ -4,14 +4,17 @@ mod repos;
 
 use git_ai::daemon::control_api::CasSyncPayload;
 use git_ai::daemon::{
-    ControlRequest, ControlResponse, DaemonConfig, TelemetryEnvelope,
+    ControlRequest, ControlResponse, DaemonConfig, TelemetryEnvelope, daemon_log_file_path,
     local_socket_connects_with_timeout, open_local_socket_stream_with_timeout,
     send_control_request,
 };
 use git_ai::utils::LockFile;
 #[cfg(not(windows))]
 use interprocess::local_socket::traits::Stream;
-use repos::test_repo::{DaemonTestScope, TestRepo, get_binary_path, real_git_executable};
+use repos::test_repo::{
+    DaemonReadyError, DaemonTestScope, TestRepo, get_binary_path, real_git_executable,
+    retry_daemon_loader_init,
+};
 use serde_json::Value;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -111,28 +114,93 @@ fn git_ai_with_daemon_env(repo: &TestRepo, args: &[&str]) -> Result<String, Stri
     repo.git_ai_with_env(args, &envs)
 }
 
-fn wait_for_daemon_sockets(repo: &TestRepo) {
+fn daemon_log(repo: &TestRepo, pid: Option<u32>) -> String {
+    let config = DaemonConfig::from_home(&repo.daemon_home_path());
+    let log_dir = config.internal_dir.join("daemon").join("logs");
+    let path = pid
+        .map(|pid| log_dir.join(format!("{pid}.log")))
+        .or_else(|| daemon_log_file_path(&config).ok())
+        .or_else(|| {
+            fs::read_dir(log_dir)
+                .ok()?
+                .filter_map(Result::ok)
+                .max_by_key(|entry| entry.metadata().and_then(|meta| meta.modified()).ok())
+                .map(|entry| entry.path())
+        });
+    match path {
+        Some(path) => startup_log(&path),
+        None => "no daemon log found".to_string(),
+    }
+}
+
+fn startup_log(path: &Path) -> String {
+    match fs::read(path) {
+        Ok(contents) => format!(
+            "{}:\n{}",
+            path.display(),
+            String::from_utf8_lossy(&contents)
+        ),
+        Err(error) => format!("{}: {error}", path.display()),
+    }
+}
+
+fn wait_for_daemon_sockets(
+    repo: &TestRepo,
+    mut direct_child: Option<(&mut Child, &Path)>,
+) -> Result<(), DaemonReadyError> {
     let control = daemon_control_socket_path(repo);
     let trace = daemon_trace_socket_path(repo);
+    let request = ControlRequest::StatusFamily {
+        repo_working_dir: repo.canonical_path().to_string_lossy().to_string(),
+    };
+    let mut last_control_error = None;
+    let mut last_trace_error = None;
+    let mut failure = "daemon sockets did not become ready".to_string();
+    let mut exit_status = None;
     for _ in 0..200 {
-        let status = send_control_request(
-            &control,
-            &ControlRequest::StatusFamily {
-                repo_working_dir: repo.canonical_path().to_string_lossy().to_string(),
+        if let Some((child, _)) = direct_child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    failure = format!("daemon exited before becoming ready: {status}");
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    failure = format!("failed to poll daemon child: {error}");
+                    break;
+                }
+            }
+        }
+        match send_control_request(&control, &request) {
+            Ok(_) => match local_socket_connects_with_timeout(&trace, DAEMON_TEST_PROBE_TIMEOUT) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_trace_error = Some(error.to_string()),
             },
-        );
-        if status.is_ok()
-            && local_socket_connects_with_timeout(&trace, DAEMON_TEST_PROBE_TIMEOUT).is_ok()
-        {
-            return;
+            Err(error) => last_control_error = Some(error.to_string()),
         }
         thread::sleep(Duration::from_millis(25));
     }
-    panic!(
-        "daemon sockets did not become ready: control={}, trace={}",
+    let (pid, stderr) = match direct_child {
+        Some((child, path)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            (Some(child.id()), startup_log(path))
+        }
+        None => (None, "not captured".to_string()),
+    };
+    let message = format!(
+        "{failure}: control={}, trace={}, last control error={:?}, last trace error={:?}\nchild stderr: {stderr}\ndaemon log: {}",
         control.display(),
-        trace.display()
+        trace.display(),
+        last_control_error,
+        last_trace_error,
+        daemon_log(repo, pid),
     );
+    Err(match exit_status {
+        Some(status) => DaemonReadyError::from_exit_status(&status, message),
+        None => DaemonReadyError::Fatal(message),
+    })
 }
 
 fn wait_for_daemon_latest_seq(repo: &TestRepo, min_seq: u64) {
@@ -202,18 +270,89 @@ fn assert_daemon_status_ok_after_launch_repo_removed(home_repo: &TestRepo, targe
     );
 }
 
-#[allow(clippy::zombie_processes)]
-fn start_daemon(repo: &TestRepo) {
-    let mut daemon_cmd = Command::new(repos::test_repo::get_binary_path());
+fn start_daemon(repo: &TestRepo) -> Result<Child, String> {
+    let stderr_path = repo.test_home_path().join("async-mode-daemon.stderr");
+    fs::create_dir_all(repo.test_home_path()).expect("failed to create test HOME directory");
+    let mut daemon_cmd = Command::new(get_binary_path());
     daemon_cmd
         .arg("bg")
         .arg("run")
         .current_dir(repo.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
     configure_test_home_env(&mut daemon_cmd, repo);
     configure_test_daemon_env(&mut daemon_cmd, repo);
-    daemon_cmd.spawn().expect("failed to start daemon");
+    retry_daemon_loader_init(|| {
+        let stderr = fs::File::create(&stderr_path).expect("failed to create daemon stderr log");
+        let mut child = daemon_cmd
+            .stderr(stderr)
+            .spawn()
+            .expect("failed to start daemon");
+        wait_for_daemon_sockets(repo, Some((&mut child, &stderr_path)))?;
+        Ok(child)
+    })
+    .map_err(|error| error.message().to_owned())
+}
+
+fn start_detached_daemon(repo: &TestRepo, args: &[&str], cwd: &Path) {
+    let output = daemon_command_output(repo, args, cwd);
+    assert!(
+        output.status.success(),
+        "daemon start should succeed: status={} stdout={} stderr={}\ndaemon log: {}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        daemon_log(repo, None),
+    );
+}
+
+#[test]
+fn daemon_readiness_reports_early_exit_and_stderr() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let stderr = tempfile::NamedTempFile::new().expect("failed to create daemon stderr log");
+    let mut command = Command::new(get_binary_path());
+    command
+        .args(["bg", "run", "--mode"])
+        .current_dir(repo.path())
+        .stdout(Stdio::null())
+        .stderr(stderr.reopen().expect("failed to reopen daemon stderr log"));
+    configure_test_home_env(&mut command, &repo);
+    configure_test_daemon_env(&mut command, &repo);
+    let mut child = command.spawn().expect("failed to spawn daemon");
+    let error = wait_for_daemon_sockets(&repo, Some((&mut child, stderr.path())))
+        .expect_err("invalid daemon invocation must fail before readiness");
+    let DaemonReadyError::Fatal(error) = error else {
+        panic!(
+            "invalid daemon invocation must not be retried: {}",
+            error.message()
+        );
+    };
+
+    assert!(
+        error.contains("daemon exited before becoming ready"),
+        "{error}"
+    );
+    assert!(error.contains("--mode is no longer supported"), "{error}");
+}
+
+#[cfg(windows)]
+#[test]
+fn direct_daemon_start_retries_loader_failure_only_within_attempt_limit() {
+    use repos::test_repo::DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS;
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    for (status, expected_attempts) in [(0xC000_0142, DAEMON_SPAWN_LOADER_RETRY_ATTEMPTS), (1, 1)] {
+        let mut attempts = 0;
+        let result = retry_daemon_loader_init(|| {
+            attempts += 1;
+            Err::<(), _>(DaemonReadyError::from_exit_status(
+                &ExitStatus::from_raw(status),
+                "startup diagnostic".to_owned(),
+            ))
+        });
+        assert_eq!(attempts, expected_attempts);
+        assert_eq!(result.unwrap_err().message(), "startup diagnostic");
+    }
 }
 
 fn shutdown_daemon(home_repo: &TestRepo) {
@@ -287,14 +426,8 @@ fn install_hooks_async_mode_trace2_target_routes_real_git_trace_to_daemon() {
     git_ai_with_daemon_env(&repo, &["install-hooks", "--dry-run=false"])
         .expect("install-hooks should succeed");
 
-    let start_output = daemon_command_output(&repo, &["bg", "start"], repo.path());
-    assert!(
-        start_output.status.success(),
-        "daemon start should succeed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start_output.stdout),
-        String::from_utf8_lossy(&start_output.stderr)
-    );
-    wait_for_daemon_sockets(&repo);
+    start_detached_daemon(&repo, &["bg", "start"], repo.path());
+    wait_for_daemon_sockets(&repo, None).unwrap();
 
     // Use a mutating git command so the trace2 events flow through the full
     // ingest pipeline and increment applied_seq. Readonly commands (like
@@ -333,8 +466,7 @@ fn async_mode_checkpoint_starts_daemon_when_down() {
     let _ = fs::remove_file(&trace);
 
     // Manually start the daemon (production auto-start is disabled in test builds)
-    start_daemon(&repo);
-    wait_for_daemon_sockets(&repo);
+    let mut daemon = start_daemon(&repo).unwrap();
 
     fs::write(
         repo.path().join("async-checkpoint.txt"),
@@ -354,6 +486,7 @@ fn async_mode_checkpoint_starts_daemon_when_down() {
 
     assert_daemon_status_ok_after_launch_repo_removed(&repo, &repo);
     shutdown_daemon(&repo);
+    wait_for_child_exit(&mut daemon);
 }
 
 #[test]
@@ -390,18 +523,7 @@ fn daemon_status_does_not_self_emit_trace2_events() {
         String::from_utf8_lossy(&set_nesting.stderr)
     );
 
-    let mut daemon_cmd = Command::new(repos::test_repo::get_binary_path());
-    daemon_cmd
-        .arg("bg")
-        .arg("run")
-        .current_dir(repo.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_test_home_env(&mut daemon_cmd, &repo);
-    configure_test_daemon_env(&mut daemon_cmd, &repo);
-    let mut daemon = daemon_cmd.spawn().expect("failed to start daemon");
-
-    wait_for_daemon_sockets(&repo);
+    let mut daemon = start_daemon(&repo).unwrap();
 
     let repo_working_dir = repo.canonical_path().to_string_lossy().to_string();
     let status_response = send_control_request(
@@ -441,18 +563,7 @@ fn daemon_run_survives_deleted_launch_repo_cwd() {
     let launch_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let target_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
 
-    let mut daemon_cmd = Command::new(get_binary_path());
-    daemon_cmd
-        .arg("bg")
-        .arg("run")
-        .current_dir(launch_repo.path())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    configure_test_home_env(&mut daemon_cmd, &launch_repo);
-    configure_test_daemon_env(&mut daemon_cmd, &launch_repo);
-    let mut daemon = daemon_cmd.spawn().expect("failed to start daemon");
-
-    wait_for_daemon_sockets(&launch_repo);
+    let mut daemon = start_daemon(&launch_repo).unwrap();
     fs::remove_dir_all(launch_repo.path()).expect("failed to remove launch repo");
 
     assert_daemon_status_ok_after_launch_repo_removed(&launch_repo, &target_repo);
@@ -466,15 +577,8 @@ fn daemon_start_survives_deleted_launch_repo_cwd() {
     let launch_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let target_repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
 
-    let output = daemon_command_output(&launch_repo, &["bg", "start"], launch_repo.path());
-    assert!(
-        output.status.success(),
-        "daemon start should succeed: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    wait_for_daemon_sockets(&launch_repo);
+    start_detached_daemon(&launch_repo, &["bg", "start"], launch_repo.path());
+    wait_for_daemon_sockets(&launch_repo, None).unwrap();
     fs::remove_dir_all(launch_repo.path()).expect("failed to remove launch repo");
 
     assert_daemon_status_ok_after_launch_repo_removed(&launch_repo, &target_repo);
@@ -534,14 +638,8 @@ fn daemon_telemetry_and_cas_over_persistent_connection() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
 
     // Start the daemon
-    let start_output = daemon_command_output(&repo, &["bg", "start"], repo.path());
-    assert!(
-        start_output.status.success(),
-        "daemon start should succeed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start_output.stdout),
-        String::from_utf8_lossy(&start_output.stderr)
-    );
-    wait_for_daemon_sockets(&repo);
+    start_detached_daemon(&repo, &["bg", "start"], repo.path());
+    wait_for_daemon_sockets(&repo, None).unwrap();
 
     // Open a single persistent connection (mirrors the shared handle in telemetry_handle.rs)
     let control_path = daemon_control_socket_path(&repo);
@@ -627,14 +725,8 @@ fn daemon_telemetry_and_cas_over_persistent_connection() {
 fn daemon_reaps_silent_initial_control_connection() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
 
-    let start_output = daemon_command_output(&repo, &["bg", "start"], repo.path());
-    assert!(
-        start_output.status.success(),
-        "daemon start should succeed: stdout={} stderr={}",
-        String::from_utf8_lossy(&start_output.stdout),
-        String::from_utf8_lossy(&start_output.stderr)
-    );
-    wait_for_daemon_sockets(&repo);
+    start_detached_daemon(&repo, &["bg", "start"], repo.path());
+    wait_for_daemon_sockets(&repo, None).unwrap();
 
     let control_path = daemon_control_socket_path(&repo);
     let stream = open_local_socket_stream_with_timeout(&control_path, Duration::from_secs(2))
@@ -653,8 +745,7 @@ fn daemon_reaps_silent_initial_control_connection() {
 #[cfg(not(windows))]
 fn daemon_reaps_idle_control_connection_after_valid_request() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
-    start_daemon(&repo);
-    wait_for_daemon_sockets(&repo);
+    let mut daemon = start_daemon(&repo).unwrap();
 
     let control_path = daemon_control_socket_path(&repo);
     let stream = open_local_socket_stream_with_timeout(&control_path, Duration::from_secs(2))
@@ -675,6 +766,7 @@ fn daemon_reaps_idle_control_connection_after_valid_request() {
     wait_for_control_connection_close(&mut reader, Duration::from_secs(15));
 
     shutdown_daemon(&repo);
+    wait_for_child_exit(&mut daemon);
 }
 
 /// `bg shutdown` returns before the old daemon releases its lock, so a login
@@ -704,24 +796,18 @@ fn daemon_start_retries_while_lock_is_held() {
         drop(held_lock);
     });
     let started = Instant::now();
-    let output = daemon_command_output(
+    start_detached_daemon(
         &repo,
         &["bg", "start", "--retry-secs", "20"],
         repo.test_home_path(),
     );
     releaser.join().unwrap();
     assert!(
-        output.status.success(),
-        "bg start --retry-secs should succeed once the lock is released: stdout={} stderr={}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
         started.elapsed() < Duration::from_secs(20),
         "bg start should return as soon as the daemon is up, not after the whole retry window"
     );
 
-    wait_for_daemon_sockets(&repo);
+    wait_for_daemon_sockets(&repo, None).unwrap();
     shutdown_daemon(&repo);
 }
 
