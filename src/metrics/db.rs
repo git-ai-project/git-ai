@@ -1094,6 +1094,17 @@ impl MetricsDatabase {
         repo_filter: Option<&str>,
         event_ids: &[u16],
     ) -> Result<Vec<MetricHistoryRecord>, GitAiError> {
+        self.collect_metric_history(since_ts, repo_filter, event_ids, |_| true)
+    }
+
+    /// Validate and filter complete events, but retain only the payloads the caller needs.
+    pub(super) fn collect_metric_history(
+        &self,
+        since_ts: u32,
+        repo_filter: Option<&str>,
+        event_ids: &[u16],
+        keep_values: impl Fn(u16) -> bool,
+    ) -> Result<Vec<MetricHistoryRecord>, GitAiError> {
         let mut stmt = self
             .conn
             .prepare("SELECT event_json, event_ts, event_kind FROM metrics WHERE event_ts IS NULL OR event_ts >= ?1 ORDER BY id ASC")?;
@@ -1115,7 +1126,7 @@ impl MetricsDatabase {
                 continue;
             }
 
-            let Ok(event) = serde_json::from_str::<MetricEvent>(&event_json) else {
+            let Ok(mut event) = serde_json::from_str::<MetricEvent>(&event_json) else {
                 continue;
             };
 
@@ -1133,6 +1144,9 @@ impl MetricsDatabase {
                 continue;
             }
 
+            if !keep_values(event.event_id) {
+                event.values = Default::default();
+            }
             records.push(MetricHistoryRecord {
                 event_id: event.event_id,
                 ts: event.timestamp,
