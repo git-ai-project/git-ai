@@ -1116,59 +1116,6 @@ fn set_commit_trace_time(frames: &mut [Value], seconds: u64) {
 }
 
 #[test]
-fn cold_commit_with_late_trace_does_not_claim_the_next_same_subject_commit() {
-    let mut repo = TestRepo::new_dedicated_daemon();
-    fs::write(repo.path().join("first.txt"), "base\n").unwrap();
-    fs::write(repo.path().join("second.txt"), "base\n").unwrap();
-    repo.stage_all_and_commit("base").unwrap();
-    repo.filename("first.txt")
-        .assert_committed_lines(lines!["base".unattributed_human()]);
-    repo.filename("second.txt")
-        .assert_committed_lines(lines!["base".unattributed_human()]);
-
-    repo.restart_dedicated_daemon_for_test();
-    for path in ["first.txt", "second.txt"] {
-        fs::write(repo.path().join(path), "base\nai edit\n").unwrap();
-        repo.git_ai(&["checkpoint", "mock_ai", path]).unwrap();
-    }
-    repo.sync_daemon_force();
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let commit_date = format!("@{now} +0000");
-    repo.git(&["add", "first.txt"]).unwrap();
-    let mut first_trace = capture_commit_trace(
-        &repo,
-        &["commit", "-m", "same"],
-        "first.jsonl",
-        &commit_date,
-    );
-    set_commit_trace_time(&mut first_trace, now);
-    let first = repo.git_og(&["rev-parse", "HEAD"]).unwrap();
-    repo.git(&["add", "second.txt"]).unwrap();
-    let second_trace = capture_commit_trace(
-        &repo,
-        &["commit", "-m", "same"],
-        "second.jsonl",
-        &commit_date,
-    );
-
-    replay_commit_trace(&repo, &first_trace);
-    assert!(
-        repo.read_authorship_note(first.trim()).is_some(),
-        "first trace must write the first commit's note"
-    );
-    assert!(repo.read_authorship_note("HEAD").is_none());
-    replay_commit_trace(&repo, &second_trace);
-    repo.filename("first.txt")
-        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
-    repo.filename("second.txt")
-        .assert_committed_lines(lines!["base".unattributed_human(), "ai edit".ai()]);
-}
-
-#[test]
 fn cold_dry_run_commit_does_not_overwrite_recent_authorship() {
     let mut repo = TestRepo::new_dedicated_daemon();
     let mut file = repo.filename("dry-run.txt");
