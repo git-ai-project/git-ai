@@ -199,6 +199,27 @@ fn test_stash_apply_named_reference() {
 }
 
 #[test]
+fn test_stash_apply_numeric_index() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("f.txt");
+    let path = repo.path().join("f.txt");
+    fs::write(&path, "base\n").unwrap();
+    repo.stage_all_and_commit("initial commit").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human()]);
+
+    for age in ["older", "newer"] {
+        repo.git_ai(&["checkpoint", "human", "f.txt"]).unwrap();
+        fs::write(&path, format!("base\n{age} AI edit\n")).unwrap();
+        repo.git_ai(&["checkpoint", "mock_ai", "f.txt"]).unwrap();
+        repo.git(&["stash", "push", "-m", age]).unwrap();
+    }
+
+    repo.git(&["stash", "apply", "1"]).unwrap();
+    repo.stage_all_and_commit("apply older stash").unwrap();
+    file.assert_committed_lines(lines!["base".unattributed_human(), "older AI edit".ai()]);
+}
+
+#[test]
 fn test_stash_pop_with_existing_stack_entries() {
     let repo = TestRepo::new();
 
@@ -1671,6 +1692,7 @@ crate::reuse_tests_in_worktree!(
     test_stash_pop_with_ai_attribution,
     test_stash_apply_with_ai_attribution,
     test_stash_apply_named_reference,
+    test_stash_apply_numeric_index,
     test_stash_pop_with_existing_stack_entries,
     test_stash_multiple_files,
     test_stash_with_existing_initial_attributions,
