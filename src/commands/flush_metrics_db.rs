@@ -106,8 +106,8 @@ pub fn handle_flush_metrics_db(_args: &[String]) {
                     .collect();
                 let undeliverable_records: Vec<(i64, String)> = response
                     .errors
-                    .iter()
-                    .map(|error| (record_ids[error.index], error.error.clone()))
+                    .into_iter()
+                    .map(|error| (record_ids[error.index], error.error))
                     .collect();
 
                 total_uploaded += successful_ids.len();
