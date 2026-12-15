@@ -10,16 +10,13 @@ use crate::error::GitAiError;
 use crate::git::cli_parser::{
     ParsedGitInvocation, explicit_rebase_branch_arg, parse_git_cli_args, summarize_rebase_args,
 };
-use crate::git::fast_reader::{FastRefReader, HeadKind};
 use crate::git::find_repository_in_path;
 use crate::git::repo_state::{
     common_dir_for_worktree, git_dir_for_worktree, worktree_belongs_to_git_dir,
     worktree_root_for_path, worktrees_for_common_dir,
 };
-use crate::git::repo_storage::RepoStorage;
 use crate::git::repository::{
     Repository, discover_repository_in_path_no_git_exec, exec_git, exec_git_stdin,
-    worktree_storage_ai_dir,
 };
 use crate::git::sync_authorship::{fetch_authorship_notes, fetch_remote_from_args};
 use crate::utils::LockFile;
@@ -1121,6 +1118,7 @@ fn apply_checkpoint_side_effect(mut request: CheckpointRequest) -> Result<(), Gi
         return Ok(());
     };
 
+    recover_cross_worktree_working_log(&repo, &resolved.base_commit, None)?;
     crate::daemon::checkpoint::execute_resolved_checkpoint_from_daemon(
         &repo,
         &author,
@@ -1421,75 +1419,6 @@ fn apply_clone_notes_sync_side_effect(worktree: &str) -> Result<(), GitAiError> 
     Ok(())
 }
 
-fn migrate_cross_worktree_update_ref_logs(
-    cmd: &crate::daemon::domain::NormalizedCommand,
-) -> Result<HashSet<&str>, GitAiError> {
-    let (Some(family), Some(invoker)) = (&cmd.family_key, &cmd.worktree) else {
-        return Ok(HashSet::new());
-    };
-    let mut updates = HashMap::<&str, Vec<_>>::new();
-    for change in &cmd.ref_changes {
-        if change.reference.starts_with("refs/heads/")
-            && is_valid_oid(&change.old)
-            && !is_zero_oid(&change.old)
-            && is_valid_oid(&change.new)
-            && !is_zero_oid(&change.new)
-            && change.old != change.new
-        {
-            updates.entry(&change.reference).or_default().push(change);
-        }
-    }
-    let mut matched = HashSet::new();
-    if updates.is_empty() {
-        return Ok(matched);
-    }
-
-    let common_dir = Path::new(&family.0);
-    for (git_dir, worktree) in worktrees_for_common_dir(common_dir) {
-        let Some(HeadKind::Symbolic(branch)) =
-            FastRefReader::new(&git_dir, common_dir).try_read_head()
-        else {
-            continue;
-        };
-        let Some((&reference, changes)) = updates.get_key_value(branch.as_str()) else {
-            continue;
-        };
-        if worktree_belongs_to_git_dir(invoker, &git_dir)
-            || !worktree_belongs_to_git_dir(&worktree, &git_dir)
-        {
-            continue;
-        }
-        // A later checkout can make this branch appear checked out at replay time.
-        // Only use a symbolic HEAD that predates the ref update.
-        let head_predates_update = fs::metadata(git_dir.join("HEAD"))
-            .and_then(|metadata| metadata.modified())
-            .ok()
-            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-            .is_some_and(|modified| modified.as_nanos() < cmd.started_at_ns);
-        if !head_predates_update {
-            continue;
-        }
-
-        let ai_dir = worktree_storage_ai_dir(&git_dir, common_dir);
-        let storage = RepoStorage::for_isolated_worktree_storage(&ai_dir, &worktree)?;
-        for change in changes {
-            storage.rename_working_log(&change.old, &change.new)?;
-        }
-        matched.insert(reference);
-    }
-    Ok(matched)
-}
-
-fn update_ref_moves_invoking_head(
-    cmd: &crate::daemon::domain::NormalizedCommand,
-    old: &str,
-    new: &str,
-) -> bool {
-    cmd.ref_changes
-        .iter()
-        .any(|change| change.reference == "HEAD" && change.old == old && change.new == new)
-}
-
 fn remove_working_log_attributions_for_pathspecs(
     repository: &Repository,
     head: &str,
@@ -1662,6 +1591,24 @@ fn is_ancestor_commit(repository: &Repository, ancestor: &str, descendant: &str)
     args.push(ancestor.to_string());
     args.push(descendant.to_string());
     crate::git::repository::exec_git(&args).is_ok()
+}
+
+fn recover_cross_worktree_working_log(
+    repo: &Repository,
+    base: &str,
+    commit: Option<&str>,
+) -> Result<(), GitAiError> {
+    if !is_valid_oid(base) || is_zero_oid(base) || repo.storage.has_working_log(base) {
+        return Ok(());
+    }
+    if let Some(old) =
+        ref_cursor::previous_unmirrored_branch_tip(repo.path(), repo.common_dir(), base, commit)
+        && repo.storage.has_working_log(&old)
+        && is_ancestor_commit(repo, &old, base)
+    {
+        repo.storage.rename_working_log(&old, base)?;
+    }
+    Ok(())
 }
 
 fn repo_is_ancestor(
@@ -6962,7 +6909,6 @@ impl ActorDaemonCoordinator {
     fn detect_and_handle_non_ff_rewrites(
         &self,
         cmd: &crate::daemon::domain::NormalizedCommand,
-        cross_worktree_refs: &HashSet<&str>,
     ) -> Result<(), GitAiError> {
         let worktree = match cmd.worktree.as_ref() {
             Some(w) => w,
@@ -7193,11 +7139,7 @@ impl ActorDaemonCoordinator {
                     crate::authorship::rewrite::RewriteMetricOperation::NonFastForward,
                 )?
             };
-            if !cross_worktree_refs.contains(reference)
-                || update_ref_moves_invoking_head(cmd, old_tip, new_tip)
-            {
-                repo.storage.rename_working_log(old_tip, new_tip)?;
-            }
+            repo.storage.rename_working_log(old_tip, new_tip)?;
             let metric_context = if is_rebase_cmd {
                 let conflict_base = rewrite_onto.clone().or_else(|| onto_hint.clone());
                 process_conflict_resolution_working_logs(&repo, new_tip, conflict_base.as_deref())?
@@ -7461,12 +7403,7 @@ impl ActorDaemonCoordinator {
             )
         };
         if !skip_non_ff && cmd.exit_code == 0 {
-            let cross_worktree_refs = if primary == "update-ref" {
-                migrate_cross_worktree_update_ref_logs(cmd)?
-            } else {
-                HashSet::new()
-            };
-            self.detect_and_handle_non_ff_rewrites(cmd, &cross_worktree_refs)?;
+            self.detect_and_handle_non_ff_rewrites(cmd)?;
         }
 
         if cmd.exit_code != 0 {
@@ -7944,6 +7881,13 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             run_blocking_side_effect(|| {
+                                if let Some(base) = base_opt.as_deref() {
+                                    recover_cross_worktree_working_log(
+                                        &repo,
+                                        base,
+                                        Some(new_head),
+                                    )?;
+                                }
                                 crate::authorship::post_commit::post_commit_from_working_log_with_recovery_timestamps(
                                     &repo,
                                     base_opt.clone(),
@@ -8135,8 +8079,12 @@ impl ActorDaemonCoordinator {
                     }
                     let repo = find_repository_in_path(&worktree.to_string_lossy())?;
                     if repo_is_ancestor(&repo, old, new) {
-                        let affects_checked_out_branch =
-                            reference == "HEAD" || update_ref_moves_invoking_head(cmd, old, new);
+                        let affects_checked_out_branch = reference == "HEAD"
+                            || cmd.ref_changes.iter().any(|change| {
+                                change.reference == "HEAD"
+                                    && change.old == *old
+                                    && change.new == *new
+                            });
                         if affects_checked_out_branch {
                             if repo.storage.has_working_log(old) {
                                 let author =

@@ -3868,6 +3868,14 @@ fn read_reflog_record_ending_at(
     path: &Path,
     end_offset: u64,
 ) -> Result<Option<ReflogRecord>, GitAiError> {
+    read_reflog_record_ending_at_with_limit(path, end_offset, u64::MAX)
+}
+
+fn read_reflog_record_ending_at_with_limit(
+    path: &Path,
+    end_offset: u64,
+    byte_limit: u64,
+) -> Result<Option<ReflogRecord>, GitAiError> {
     if end_offset == 0 {
         return Ok(None);
     }
@@ -3889,10 +3897,11 @@ fn read_reflog_record_ending_at(
         return Ok(None);
     }
 
+    let lower_bound = end_offset.saturating_sub(byte_limit);
     let mut cursor = end_offset;
     let mut suffix = Vec::new();
-    loop {
-        let chunk_start = cursor.saturating_sub(8192);
+    while cursor > lower_bound {
+        let chunk_start = cursor.saturating_sub(8192).max(lower_bound);
         let chunk_len = (cursor - chunk_start) as usize;
         let mut chunk = vec![0; chunk_len];
         file.seek(SeekFrom::Start(chunk_start))
@@ -3927,6 +3936,54 @@ fn read_reflog_record_ending_at(
         }
         cursor = chunk_start;
     }
+    Ok(None)
+}
+
+pub(super) fn previous_unmirrored_branch_tip(
+    git_dir: &Path,
+    common_dir: &Path,
+    base: &str,
+    commit: Option<&str>,
+) -> Option<String> {
+    const RECORD_BYTE_LIMIT: u64 = 8192;
+
+    fn record_before_commit(path: &Path, base: &str, commit: Option<&str>) -> Option<ReflogRecord> {
+        let end = fs::metadata(path).ok()?.len();
+        let record =
+            read_reflog_record_ending_at_with_limit(path, end, RECORD_BYTE_LIMIT).ok()??;
+        let Some(commit) = commit else {
+            return Some(record);
+        };
+        // The commit itself appends a record; only step back over that exact transition.
+        if record.old != base || record.new != commit {
+            return None;
+        }
+        read_reflog_record_ending_at_with_limit(path, record.start_offset, RECORD_BYTE_LIMIT)
+            .ok()?
+    }
+
+    let HeadKind::Symbolic(reference) = FastRefReader::new(git_dir, common_dir).try_read_head()?
+    else {
+        return None;
+    };
+    if !reference.starts_with("refs/heads/")
+        || !Path::new(&reference)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let branch_log = common_dir.join("logs").join(reference);
+    let branch = record_before_commit(&branch_log, base, commit)?;
+    if branch.new != base || branch.old == base || !valid_non_zero_oid(&branch.old) {
+        return None;
+    }
+
+    // A branch update from another worktree does not append to this worktree's HEAD log.
+    // Require its last observed HEAD to match the old tip before adopting a log.
+    let head_log = git_dir.join("logs").join("HEAD");
+    let head = record_before_commit(&head_log, base, commit)?;
+    (head.new == branch.old).then_some(branch.old)
 }
 
 fn parse_reflog_line(line: &str, start_offset: u64, end_offset: u64) -> Option<ReflogRecord> {
