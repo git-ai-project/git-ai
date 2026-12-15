@@ -3,6 +3,11 @@
 use std::io::BufRead;
 use std::time::Duration;
 
+/// Soft source-byte target in addition to the JSONL event count. Always finish
+/// the current line: an edit can exceed the target and must not be truncated.
+/// Stop only after emitting an event; the worker treats an empty batch as EOF.
+pub(crate) const JSONL_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Result of reading a single line from a JSONL reader.
 pub enum JsonlLineState {
     /// End of file reached.

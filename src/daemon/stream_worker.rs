@@ -26,6 +26,34 @@ use tokio::time::{Duration, interval};
 
 const TRIGGERED_SWEEP_COOLDOWN: Duration = Duration::from_secs(30);
 
+/// Index at which to check upload pressure in this chunk. JSONL chunks can
+/// straddle a record limit but never exceed it. An empty read ends the group.
+fn pressure_boundary(limit: Option<usize>, processed: usize, count: usize) -> Option<usize> {
+    let Some(limit) = limit else {
+        return (count != 0).then_some(count);
+    };
+    let pending = processed % limit;
+    if count == 0 {
+        return (pending != 0).then_some(0);
+    }
+    let remaining = limit - pending;
+    (count >= remaining).then_some(remaining)
+}
+
+fn apply_backpressure(telemetry: &DaemonTelemetryWorkerHandle, shutdown_flag: &AtomicBool) {
+    // Give the upload loop up to four seconds to drain, checking for shutdown.
+    const BACKPRESSURE_THRESHOLD: usize = 5_000;
+    const BACKPRESSURE_MAX_WAITS: usize = 40;
+    for _ in 0..BACKPRESSURE_MAX_WAITS {
+        if shutdown_flag.load(Ordering::Relaxed)
+            || telemetry.metrics_buffer_len() < BACKPRESSURE_THRESHOLD
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Extract a Unix-epoch u32 timestamp from a raw JSON event's "timestamp" field.
 /// Handles both ISO 8601 strings (e.g. "2026-05-11T23:13:12.819Z") and numeric
 /// milliseconds (e.g. 1759845073835). Returns None if the field is missing or unparseable.
@@ -1009,9 +1037,8 @@ impl StreamWorker {
     /// Process a session (blocking I/O).
     ///
     /// Loops over bounded batches from `read_incremental`, saving the watermark
-    /// after each batch for crash resilience. Applies backpressure between
-    /// batches when the telemetry buffer is above a threshold, sleeping to let
-    /// the 3-second flush cycle drain it.
+    /// after each batch for crash resilience. For JSONL, throttle by record
+    /// count so smaller byte chunks don't multiply upload waits.
     fn process_session_blocking(
         db: &StreamsDatabase,
         telemetry: &DaemonTelemetryWorkerHandle,
@@ -1031,6 +1058,10 @@ impl StreamWorker {
             })?;
 
         let watermark_type: WatermarkType = stream.watermark_type.parse()?;
+        let record_limit = match watermark_type {
+            WatermarkType::ByteOffset | WatermarkType::Hybrid => Some(agent.batch_size_hint()),
+            _ => None,
+        };
 
         let mut current_watermark = watermark_type.deserialize(&stream.watermark_value)?;
         let path = PathBuf::from(&stream.stream_path);
@@ -1176,25 +1207,21 @@ impl StreamWorker {
                 })
                 .collect();
 
-            if let Err(e) = telemetry.persist_metrics_blocking(&metric_events) {
-                tracing::warn!(%e, "telemetry: failed to persist transcript metrics locally");
-            }
-
-            // Backpressure: after synchronous local persistence, this mainly
-            // throttles when metrics upload is available and pending DB rows
-            // are accumulating faster than the flush loop can deliver them.
-            // Short sleeps (~100ms) keep shutdown latency low since this runs
-            // inside spawn_blocking. Capped at ~4s to avoid blocking forever.
-            const BACKPRESSURE_THRESHOLD: usize = 5_000;
-            const BACKPRESSURE_MAX_WAITS: usize = 40;
-            for _ in 0..BACKPRESSURE_MAX_WAITS {
-                if telemetry.metrics_buffer_len() < BACKPRESSURE_THRESHOLD {
-                    break;
+            let persist = |events: &[MetricEvent]| {
+                if let Err(e) = telemetry.persist_metrics_blocking(events) {
+                    tracing::warn!(%e, "telemetry: failed to persist transcript metrics locally");
                 }
-                if shutdown_flag.load(Ordering::Relaxed) {
-                    break;
+            };
+            if let Some(index) = pressure_boundary(record_limit, total_events, batch_count) {
+                // Non-JSONL streams can filter out events (e.g. OTEL spans).
+                let (first, rest) = metric_events.split_at(index.min(metric_events.len()));
+                persist(first);
+                apply_backpressure(telemetry, shutdown_flag);
+                if !rest.is_empty() {
+                    persist(rest);
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            } else {
+                persist(&metric_events);
             }
 
             total_events += batch_count;
@@ -1221,6 +1248,11 @@ impl StreamWorker {
                 file_size,
                 modified,
             )?;
+        }
+
+        // Snapshot file metadata first so appends during the wait remain visible.
+        if pressure_boundary(record_limit, total_events, 0).is_some() {
+            apply_backpressure(telemetry, shutdown_flag);
         }
 
         tracing::debug!(
@@ -1484,6 +1516,27 @@ mod extract_event_timestamp_tests {
 mod scheduling_tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn backpressure_follows_record_groups_through_short_reads() {
+        let pauses = |limit, chunks: &[usize]| {
+            let mut processed = 0;
+            let mut pauses = Vec::new();
+            for count in chunks.iter().copied().chain([0]) {
+                if let Some(index) = pressure_boundary(limit, processed, count) {
+                    pauses.push(processed + index);
+                }
+                processed += count;
+            }
+            pauses
+        };
+
+        assert_eq!(pauses(Some(1000), &[16, 16, 8]), [40]);
+        assert_eq!(pauses(Some(3), &[1, 1, 1, 1]), [3, 4]);
+        assert_eq!(pauses(Some(3), &[2, 3, 1]), [3, 6]);
+        assert!(pauses(Some(3), &[]).is_empty());
+        assert_eq!(pauses(None, &[2, 1]), [2, 3]);
+    }
 
     fn make_worker() -> (
         TempDir,

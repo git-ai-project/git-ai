@@ -2,7 +2,7 @@
 
 use crate::streams::agent::{Agent, PathResolverKind, StreamDescriptor};
 use crate::streams::sweep::{DiscoveredSession, StreamFormat, SweepStrategy};
-use crate::streams::types::{StreamBatch, StreamError};
+use crate::streams::types::{JSONL_BATCH_BYTES, StreamBatch, StreamError};
 use crate::streams::watermark::{ByteOffsetWatermark, WatermarkStrategy};
 use std::fs::File;
 use std::io::{BufReader, Seek, SeekFrom};
@@ -128,7 +128,7 @@ impl Agent for PiAgent {
             };
 
             events.push(entry);
-            if events.len() >= batch_limit {
+            if events.len() >= batch_limit || current_offset - start_offset >= JSONL_BATCH_BYTES {
                 break;
             }
         }
