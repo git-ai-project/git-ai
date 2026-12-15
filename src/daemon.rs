@@ -6896,15 +6896,17 @@ impl ActorDaemonCoordinator {
         (old, new)
     }
 
-    fn stash_pathspecs_from_command(cmd: &crate::daemon::domain::NormalizedCommand) -> Vec<String> {
+    fn stash_push_options(cmd: &crate::daemon::domain::NormalizedCommand) -> (Vec<String>, bool) {
         let parsed = parsed_invocation_for_normalized_command(cmd);
         if parsed.command.as_deref() != Some("stash") {
-            return Vec::new();
+            return (Vec::new(), false);
         }
 
         let mut pathspecs = Vec::new();
         let mut found_separator = false;
         let mut skip_next = false;
+        let mut staged = false;
+        let mut patch = false;
 
         for (i, arg) in parsed.command_args.iter().enumerate() {
             if skip_next {
@@ -6919,12 +6921,31 @@ impl ActorDaemonCoordinator {
                 pathspecs.push(arg.clone());
                 continue;
             }
-            if arg.starts_with('-') {
-                if matches!(
-                    arg.as_str(),
-                    "-m" | "--message" | "--pathspec-from-file" | "--pathspec-file-nul"
-                ) {
-                    skip_next = true;
+            if arg.starts_with("--") {
+                match arg.as_str() {
+                    "--staged" => staged = true,
+                    "--no-staged" => staged = false,
+                    "--patch" => patch = true,
+                    "--no-patch" => patch = false,
+                    "--message" | "--pathspec-from-file" | "--unified" | "--inter-hunk-context" => {
+                        skip_next = true;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if let Some(short_options) = arg.strip_prefix('-') {
+                let mut options = short_options.chars().peekable();
+                while let Some(option) = options.next() {
+                    match option {
+                        'S' => staged = true,
+                        'p' => patch = true,
+                        'm' | 'U' => {
+                            skip_next = options.peek().is_none();
+                            break;
+                        }
+                        _ => {}
+                    }
                 }
                 continue;
             }
@@ -6938,7 +6959,7 @@ impl ActorDaemonCoordinator {
         }
 
         tracing::debug!("Extracted stash pathspecs: {:?}", pathspecs);
-        pathspecs
+        (pathspecs, staged && !patch)
     }
 
     /// Detects non-fast-forward ref moves and fires handle_rewrite_event.
@@ -7755,9 +7776,14 @@ impl ActorDaemonCoordinator {
                                     let push_head =
                                         stash_base_head(&repo, stash_sha).or_else(|| head.clone());
                                     if let Some(head_sha) = push_head.as_deref() {
-                                        let pathspecs = Self::stash_pathspecs_from_command(cmd);
+                                        let (pathspecs, staged_only) =
+                                            Self::stash_push_options(cmd);
                                         crate::authorship::rewrite_stash::handle_stash_create(
-                                            &repo, stash_sha, head_sha, pathspecs,
+                                            &repo,
+                                            stash_sha,
+                                            head_sha,
+                                            pathspecs,
+                                            staged_only,
                                         )?;
                                     }
                                 }

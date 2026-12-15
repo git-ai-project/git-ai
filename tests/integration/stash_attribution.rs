@@ -762,6 +762,70 @@ fn test_stash_mixed_staged_and_unstaged() {
 }
 
 #[test]
+fn test_stash_push_staged_preserves_unstaged_attribution() {
+    let repo = TestRepo::new();
+    let mut staged = repo.filename("f.txt");
+    let mut unstaged = repo.filename("g.txt");
+    fs::write(repo.path().join("f.txt"), "base f\n").unwrap();
+    fs::write(repo.path().join("g.txt"), "base g\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human"]).unwrap();
+    repo.stage_all_and_commit("initial commit").unwrap();
+    staged.assert_committed_lines(vec!["base f".human()]);
+    unstaged.assert_committed_lines(vec!["base g".human()]);
+
+    fs::write(repo.path().join("f.txt"), "base f\nstaged AI edit\n").unwrap();
+    fs::write(repo.path().join("g.txt"), "base g\nunstaged AI edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai"]).unwrap();
+    repo.git(&["add", "f.txt"]).unwrap();
+    repo.git(&["stash", "push", "--staged"]).unwrap();
+
+    assert_eq!(repo.read_file("f.txt").as_deref(), Some("base f\n"));
+    assert_eq!(
+        repo.read_file("g.txt").as_deref(),
+        Some("base g\nunstaged AI edit\n")
+    );
+    repo.git(&["add", "g.txt"]).unwrap();
+    repo.commit("commit untouched edit").unwrap();
+    staged.assert_committed_lines(vec!["base f".human()]);
+    unstaged.assert_committed_lines(vec!["base g".human(), "unstaged AI edit".ai()]);
+
+    repo.git(&["stash", "pop"]).unwrap();
+    repo.stage_all_and_commit("commit stashed edit").unwrap();
+    staged.assert_committed_lines(vec!["base f".human(), "staged AI edit".ai()]);
+    unstaged.assert_committed_lines(vec!["base g".human(), "unstaged AI edit".ai()]);
+}
+
+#[test]
+fn test_stash_push_staged_with_pathspec_preserves_unstaged_attribution() {
+    let repo = TestRepo::new();
+    let mut staged = repo.filename("dir/f.txt");
+    let mut unstaged = repo.filename("dir/g.txt");
+    fs::create_dir(repo.path().join("dir")).unwrap();
+    fs::write(repo.path().join("dir/f.txt"), "base f\n").unwrap();
+    fs::write(repo.path().join("dir/g.txt"), "base g\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human"]).unwrap();
+    repo.stage_all_and_commit("initial commit").unwrap();
+    staged.assert_committed_lines(vec!["base f".human()]);
+    unstaged.assert_committed_lines(vec!["base g".human()]);
+
+    fs::write(repo.path().join("dir/f.txt"), "base f\nstaged AI edit\n").unwrap();
+    fs::write(repo.path().join("dir/g.txt"), "base g\nunstaged AI edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai"]).unwrap();
+    repo.git(&["add", "dir/f.txt"]).unwrap();
+    repo.git(&["stash", "push", "-S", "--", "dir/"]).unwrap();
+
+    assert_eq!(repo.read_file("dir/f.txt").as_deref(), Some("base f\n"));
+    assert_eq!(
+        repo.read_file("dir/g.txt").as_deref(),
+        Some("base g\nunstaged AI edit\n")
+    );
+    repo.git(&["add", "dir/g.txt"]).unwrap();
+    repo.commit("commit untouched edit").unwrap();
+    staged.assert_committed_lines(vec!["base f".human()]);
+    unstaged.assert_committed_lines(vec!["base g".human(), "unstaged AI edit".ai()]);
+}
+
+#[test]
 fn test_stash_pop_onto_head_with_ai_changes() {
     // Test that popping stash onto a HEAD with AI changes preserves both attributions
     let repo = TestRepo::new();

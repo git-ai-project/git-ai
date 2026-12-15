@@ -80,10 +80,24 @@ fn path_matches_any(path: &str, pathspecs: &[String]) -> bool {
     })
 }
 
+enum StashPathFilter<'a> {
+    Pathspecs(&'a [String]),
+    ExactPaths(HashSet<String>),
+}
+
+impl StashPathFilter<'_> {
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            Self::Pathspecs(pathspecs) => path_matches_any(path, pathspecs),
+            Self::ExactPaths(paths) => paths.contains(path),
+        }
+    }
+}
+
 fn clean_working_log_for_stash(
     repo: &Repository,
     head_sha: &str,
-    pathspecs: &[String],
+    filter: Option<&StashPathFilter<'_>>,
 ) -> Result<(), GitAiError> {
     if !repo.storage.has_working_log(head_sha) {
         return Ok(());
@@ -92,24 +106,20 @@ fn clean_working_log_for_stash(
     let persisted = repo.storage.working_log_for_base_commit(head_sha)?;
     let mut initial = persisted.read_initial_attributions();
 
-    if pathspecs.is_empty() {
+    if let Some(filter) = filter {
+        initial.files.retain(|path, _| !filter.matches(path));
+        initial.file_blobs.retain(|path, _| !filter.matches(path));
+    } else {
         initial.files.clear();
         initial.file_blobs.clear();
-    } else {
-        initial
-            .files
-            .retain(|path, _| !path_matches_any(path, pathspecs));
-        initial
-            .file_blobs
-            .retain(|path, _| !path_matches_any(path, pathspecs));
     }
 
     trim_initial_metadata_to_referenced_authors(&mut initial);
     persisted.write_initial(initial)?;
 
-    if pathspecs.is_empty() {
+    let Some(filter) = filter else {
         return persisted.write_all_checkpoints(&[]);
-    }
+    };
 
     let checkpoints = persisted.read_all_checkpoints()?;
     let filtered = checkpoints
@@ -117,7 +127,7 @@ fn clean_working_log_for_stash(
         .map(|mut checkpoint| {
             checkpoint
                 .entries
-                .retain(|entry| !path_matches_any(&entry.file, pathspecs));
+                .retain(|entry| !filter.matches(&entry.file));
             checkpoint
         })
         .filter(|checkpoint| !checkpoint.entries.is_empty())
@@ -131,6 +141,7 @@ pub fn handle_stash_create(
     stash_sha: &str,
     head_sha: &str,
     pathspecs: Vec<String>,
+    staged_only: bool,
 ) -> Result<(), GitAiError> {
     cleanup_legacy_stashes_dir(repo);
 
@@ -140,7 +151,21 @@ pub fn handle_stash_create(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs(),
-        pathspecs: pathspecs.clone(),
+        pathspecs,
+    };
+    let filter = if staged_only {
+        let paths = repo.diff_changed_files_without_renames(
+            &format!("{stash_sha}^1"),
+            &format!("{stash_sha}^2"),
+        )?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        Some(StashPathFilter::ExactPaths(paths.into_iter().collect()))
+    } else if metadata.pathspecs.is_empty() {
+        None
+    } else {
+        Some(StashPathFilter::Pathspecs(&metadata.pathspecs))
     };
 
     let stash_dir = stash_entry_dir(repo, stash_sha);
@@ -151,9 +176,9 @@ pub fn handle_stash_create(
     fs::write(&metadata_path, json)?;
 
     // Save compact stashed file attributions before cleaning them from the working log.
-    save_stash_attributions(repo, stash_sha, head_sha, &pathspecs)?;
+    save_stash_attributions(repo, stash_sha, head_sha, filter.as_ref())?;
 
-    clean_working_log_for_stash(repo, head_sha, &pathspecs)?;
+    clean_working_log_for_stash(repo, head_sha, filter.as_ref())?;
 
     Ok(())
 }
@@ -202,22 +227,21 @@ fn save_stash_attributions(
     repo: &Repository,
     stash_sha: &str,
     head_sha: &str,
-    pathspecs: &[String],
+    filter: Option<&StashPathFilter<'_>>,
 ) -> Result<(), GitAiError> {
     if !repo.storage.has_working_log(head_sha) {
         return Ok(());
     }
 
-    let filtered_base = if pathspecs.is_empty() {
-        None
-    } else {
+    let filtered_base = if let Some(filter) = filter {
         let filtered_base = filtered_stash_working_log_base(stash_sha);
-        if let Err(err) = write_path_filtered_working_log(repo, head_sha, &filtered_base, pathspecs)
-        {
+        if let Err(err) = write_path_filtered_working_log(repo, head_sha, &filtered_base, filter) {
             let _ = fs::remove_dir_all(repo.storage.working_logs.join(&filtered_base));
             return Err(err);
         }
         Some(filtered_base)
+    } else {
+        None
     };
 
     let base_commit = filtered_base.as_deref().unwrap_or(head_sha);
@@ -271,7 +295,7 @@ fn write_path_filtered_working_log(
     repo: &Repository,
     source_base_commit: &str,
     filtered_base_commit: &str,
-    pathspecs: &[String],
+    filter: &StashPathFilter<'_>,
 ) -> Result<(), GitAiError> {
     let source_log = repo
         .storage
@@ -283,23 +307,19 @@ fn write_path_filtered_working_log(
         .working_log_for_base_commit(filtered_base_commit)?;
 
     let mut initial = source_log.read_initial_attributions();
-    initial
-        .files
-        .retain(|path, _| path_matches_any(path, pathspecs));
-    initial
-        .file_blobs
-        .retain(|path, _| path_matches_any(path, pathspecs));
+    initial.files.retain(|path, _| filter.matches(path));
+    initial.file_blobs.retain(|path, _| filter.matches(path));
     trim_initial_metadata_to_referenced_authors(&mut initial);
     copy_initial_blobs(&source_log, &filtered_log, &initial)?;
     filtered_log.write_initial(initial)?;
 
-    write_path_filtered_checkpoints(&source_log, &filtered_log, pathspecs)
+    write_path_filtered_checkpoints(&source_log, &filtered_log, filter)
 }
 
 fn write_path_filtered_checkpoints(
     source_log: &PersistedWorkingLog,
     filtered_log: &PersistedWorkingLog,
-    pathspecs: &[String],
+    filter: &StashPathFilter<'_>,
 ) -> Result<(), GitAiError> {
     let source_checkpoints = source_log.dir.join("checkpoints.jsonl");
     let filtered_checkpoints = filtered_log.dir.join("checkpoints.jsonl");
@@ -322,7 +342,7 @@ fn write_path_filtered_checkpoints(
         let mut checkpoint: Checkpoint = serde_json::from_str(&line)?;
         checkpoint
             .entries
-            .retain(|entry| path_matches_any(&entry.file, pathspecs));
+            .retain(|entry| filter.matches(&entry.file));
         if checkpoint.entries.is_empty() {
             continue;
         }

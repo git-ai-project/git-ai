@@ -1847,12 +1847,32 @@ impl Repository {
         from_ref: &str,
         to_ref: &str,
     ) -> Result<Vec<String>, GitAiError> {
+        self.diff_changed_files_with_rename_detection(from_ref, to_ref, true)
+    }
+
+    pub(crate) fn diff_changed_files_without_renames(
+        &self,
+        from_ref: &str,
+        to_ref: &str,
+    ) -> Result<Vec<String>, GitAiError> {
+        self.diff_changed_files_with_rename_detection(from_ref, to_ref, false)
+    }
+
+    fn diff_changed_files_with_rename_detection(
+        &self,
+        from_ref: &str,
+        to_ref: &str,
+        detect_renames: bool,
+    ) -> Result<Vec<String>, GitAiError> {
         let mut args = self.global_args_for_exec();
         args.push("diff".to_string());
         args.push("--name-only".to_string());
         args.push("-z".to_string()); // NUL-separated output for proper UTF-8 handling
-        // Use permissive rename detection to properly handle renames
-        args.push("--find-renames=1%".to_string());
+        args.push(if detect_renames {
+            "--find-renames=1%".to_string()
+        } else {
+            "--no-renames".to_string()
+        });
         args.push(from_ref.to_string());
         args.push(to_ref.to_string());
 
