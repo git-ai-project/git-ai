@@ -358,7 +358,13 @@ impl MetricsDatabase {
                 "Expected the primary metrics DB.".into(),
             ));
         }
-        let tx = self.conn.transaction()?;
+        // Reset skips initialization. A peer can also upgrade the file after open_primary.
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if !retention_schema_supported(&tx)? {
+            return Err(GitAiError::Generic("Unsupported metrics schema.".into()));
+        }
         if let Some(days) = days {
             tx.execute(
                 "INSERT INTO schema_metadata (key, value) VALUES (?1, ?2)
@@ -1008,6 +1014,10 @@ impl MetricsDatabase {
 
     /// An unreadable or untrusted policy must neither prune nor fail a committed save.
     fn prune_cutoff(conn: &Connection, now: u64, is_fallback: bool) -> Option<u64> {
+        // Check before scanning and again under the writer lock in case a peer upgraded.
+        if !retention_schema_supported(conn).unwrap_or(false) {
+            return None;
+        }
         let age = match saved_retention_days(conn).ok()? {
             None => Self::METRICS_RETENTION_SECS,
             Some(_) if is_fallback => return None,
@@ -1668,6 +1678,14 @@ fn parse_retention_days(value: &str) -> Result<NonZeroU32, GitAiError> {
     Err(GitAiError::Generic(
         "Invalid metrics retention days.".into(),
     ))
+}
+
+fn retention_schema_supported(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.prepare_cached(METADATA_VALUE_SQL)?
+        .query_row(["version"], |row| {
+            let version = row.get_ref(0)?.as_str()?.parse::<usize>().ok();
+            Ok(version == Some(SCHEMA_VERSION))
+        })
 }
 
 fn saved_retention_days(conn: &Connection) -> Result<Option<NonZeroU32>, GitAiError> {
@@ -3519,6 +3537,64 @@ mod tests {
         )
     }
 
+    fn check_retention_write_after_upgrade(days: Option<NonZeroU32>) {
+        let (peer, dir) = create_test_db();
+        let path = dir.path().join("test-metrics.db");
+        let mut db = MetricsDatabase::open_primary(path.clone()).unwrap();
+        db.set_retention_days(NonZeroU32::new(730)).unwrap();
+
+        // A peer upgrades after the setter has checked the schema on open.
+        let newer = (SCHEMA_VERSION + 1).to_string();
+        peer.conn
+            .execute(
+                "UPDATE schema_metadata SET value = ?1 WHERE key = 'version'",
+                [&newer],
+            )
+            .unwrap();
+        if days.is_none() {
+            // Reset opens the existing file directly, even on a newer schema.
+            let conn = crate::sqlite::open_with_flags_and_memory_limits(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )
+            .unwrap();
+            db = MetricsDatabase::from_connection(conn);
+        }
+        let result = db.set_retention_days(days);
+        let value = |key: &str| {
+            peer.conn
+                .query_row(METADATA_VALUE_SQL, [key], |row| row.get::<_, String>(0))
+                .optional()
+                .unwrap()
+        };
+        assert_eq!(value("version"), Some(newer));
+        assert_eq!(value(RETENTION_DAYS).as_deref(), Some("730"));
+        assert!(matches!(result, Err(GitAiError::Generic(_))));
+    }
+
+    #[test]
+    fn retention_reset_rejects_newer_schema() {
+        check_retention_write_after_upgrade(None);
+    }
+
+    #[test]
+    fn retention_set_rejects_schema_upgrade_after_open() {
+        check_retention_write_after_upgrade(NonZeroU32::new(7));
+    }
+
+    #[test]
+    fn retention_reset_clears_invalid_setting_on_supported_schema() {
+        let (mut db, _dir) = create_test_db();
+        db.conn
+            .execute_batch("INSERT INTO schema_metadata VALUES ('metrics_retention_days', '+7')")
+            .unwrap();
+        db.set_retention_days(None).unwrap();
+        assert_eq!(saved_retention_days(&db.conn).unwrap(), None);
+        let longer = NonZeroU32::new(730);
+        db.set_retention_days(longer).unwrap();
+        assert_eq!(saved_retention_days(&db.conn).unwrap(), longer);
+    }
+
     #[test]
     fn retention_reset_protects_history_in_both_connection_orders() {
         let now = 1_700_000_000_u32;
@@ -3903,6 +3979,112 @@ mod tests {
             (due, Some(5), vec![ids[0], ids[2], ids[5]])
         );
         assert_eq!(pending_event_jsons(&peer), [events[5].as_str(), "undated"]);
+    }
+
+    fn check_prune_after_peer_version_write(version: usize) {
+        let (mut db, dir) = create_test_db();
+        let peer = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        db.set_retention_days(NonZeroU32::new(7)).unwrap();
+        db.conn
+            .execute_batch(
+                r#"INSERT INTO metrics (event_json, event_ts, delivered_ts, attempts) VALUES
+                   ('{"t":1}', 1, NULL, 0),
+                   ('{}', NULL, 41, 1), ('{"t":42}', 42, NULL, 2),
+                   ('{"t":100000}', 100000, 110000, 1), ('{"t":120000}', 120000, NULL, 0)"#,
+            )
+            .unwrap();
+        let last = 7 * 86_400 + 10;
+        db.prune_old_metrics_at(last).unwrap();
+        let before = prune_state(&peer);
+        assert_eq!(before, (last, Some(1), vec![2, 3, 4, 5]));
+
+        // Compare every column, including delivery and retry state, from the peer.
+        let records = || {
+            let mut stmt = peer
+                .conn
+                .prepare("SELECT * FROM metrics ORDER BY id")
+                .unwrap();
+            let columns = stmt.column_count();
+            let rows = stmt
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap();
+            rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+        };
+        let saved = records();
+        let due = last + MetricsDatabase::METRICS_PRUNE_INTERVAL_SECS;
+        let selected = db.old_metric_row_ids(due - 7 * 86_400).unwrap();
+        assert_eq!(selected.ids, [2, 3]);
+        assert_eq!(selected.undated_len, 1);
+        peer.conn
+            .execute(
+                "UPDATE schema_metadata SET value = ?1 WHERE key = 'version'",
+                [version.to_string()],
+            )
+            .unwrap();
+        db.commit_prune(due, selected).unwrap();
+        let actual: String = peer
+            .conn
+            .query_row(METADATA_VALUE_SQL, ["version"], |row| row.get(0))
+            .unwrap();
+        assert_eq!(actual, version.to_string());
+        if version == SCHEMA_VERSION {
+            assert_eq!(prune_state(&peer), (due, Some(42), vec![4, 5]));
+            assert_eq!(records(), saved[2..]);
+        } else {
+            assert_eq!(prune_state(&peer), before);
+            assert_eq!(records(), saved);
+        }
+    }
+
+    #[test]
+    fn prune_preserves_history_after_peer_schema_upgrade() {
+        check_prune_after_peer_version_write(SCHEMA_VERSION + 1);
+    }
+
+    #[test]
+    fn prune_removes_expired_history_on_supported_schema() {
+        check_prune_after_peer_version_write(SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn prune_skips_scan_on_unsupported_or_unreadable_schema() {
+        let (mut db, dir) = create_test_db();
+        let peer = MetricsDatabase::open_at_path(&dir.path().join("test-metrics.db")).unwrap();
+        let due = MetricsDatabase::METRICS_RETENTION_SECS + 100;
+        db.prune_old_metrics_at(1).unwrap();
+        db.conn
+            .execute_batch("INSERT INTO metrics (event_json) VALUES (CAST(X'FF' AS TEXT))")
+            .unwrap();
+        let scan_steps = |db: &MetricsDatabase| {
+            db.conn
+                .prepare_cached(
+                    "SELECT id, event_json, event_ts, delivered_ts FROM metrics ORDER BY id ASC",
+                )
+                .unwrap()
+                .get_status(StatementStatus::VmStep)
+        };
+        // On the supported schema, the scan runs and rejects the invalid UTF-8.
+        let before = scan_steps(&db);
+        assert!(db.prune_old_metrics_at(due).is_err());
+        let after = scan_steps(&db);
+        assert!(after > before);
+
+        let newer = (SCHEMA_VERSION + 1).to_string();
+        for version in [newer.as_bytes(), b"\xff"] {
+            peer.conn
+                .execute(
+                    "UPDATE schema_metadata SET value = CAST(?1 AS TEXT) WHERE key = 'version'",
+                    [version],
+                )
+                .unwrap();
+            db.prune_old_metrics_at(due).unwrap();
+            assert_eq!(scan_steps(&db), after);
+            assert_eq!(prune_state(&peer), (1, None, vec![1]));
+        }
     }
 
     #[test]

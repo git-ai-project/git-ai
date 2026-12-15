@@ -168,7 +168,7 @@ fn handle_retention(args: &[String]) {
         Ok(None) => println!("{DEFAULT_RETENTION_DAYS} days (default)"),
         Err(_) => {
             eprintln!("Cannot read or update retention. Check the primary metrics database.");
-            eprintln!("Use show, positive whole days or reset.");
+            eprintln!("Update Git AI if needed. Use positive whole days when setting a limit.");
             std::process::exit(1);
         }
     }
