@@ -2655,6 +2655,32 @@ fn test_diff_json_deleted_hunks_same_content_but_different_origins() {
 }
 
 #[test]
+#[cfg(unix)]
+fn test_diff_json_preserves_trailing_space_and_ai_attribution() {
+    let repo = TestRepo::new();
+    let mut interior = repo.filename("a b.txt");
+    let mut trailing = repo.filename("trailing ");
+    write_lines(&repo, "a b.txt", &["AI interior"]);
+    write_lines(&repo, "trailing ", &["AI trailing"]);
+    repo.git_ai(&["checkpoint", "mock_ai"]).unwrap();
+    repo.stage_all_and_commit("Commit both AI-written lines")
+        .unwrap();
+
+    let json = diff_json(&repo, &["diff", "HEAD", "--json", "--include-stats"]);
+    let paths: Vec<_> = json["files"].as_object().unwrap().keys().collect();
+    assert_eq!(paths, ["a b.txt", "trailing "]);
+    assert!(
+        json["files"]["trailing "]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+AI trailing")
+    );
+    assert_eq!(json["commit_stats"]["ai_lines_added"], 2);
+    interior.assert_committed_lines(crate::lines!["AI interior".ai()]);
+    trailing.assert_committed_lines(crate::lines!["AI trailing".ai()]);
+}
+
+#[test]
 fn test_diff_json_commit_author_is_full_ident() {
     let repo = TestRepo::new();
     let mut file = repo.filename("author_ident.txt");

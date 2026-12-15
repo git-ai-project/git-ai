@@ -3182,7 +3182,7 @@ fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
     let mut total_deleted: usize = 0;
 
     for line in diff_output.lines() {
-        if let Some(path_opt) = parse_new_file_path_from_plus_header_line(line) {
+        if let Some(path_opt) = parse_file_path_from_header_line(line, "+++ ") {
             current_file = path_opt;
             current_hunk = None;
         } else if line.starts_with("@@ ") {
@@ -3254,8 +3254,8 @@ fn has_non_ascii_pathspec(paths: &HashSet<String>) -> bool {
     paths.iter().any(|s| !s.is_ascii())
 }
 
-fn normalize_diff_path_token(path: &str) -> String {
-    let unescaped = crate::utils::unescape_git_path(path.trim_end());
+pub(crate) fn normalize_diff_path_token(path: &str) -> String {
+    let unescaped = crate::utils::unescape_git_path(path);
     let prefixes = ["a/", "b/", "c/", "w/", "i/", "o/"];
     let stripped = prefixes
         .iter()
@@ -3266,12 +3266,11 @@ fn normalize_diff_path_token(path: &str) -> String {
     stripped.nfc().collect()
 }
 
-fn parse_new_file_path_from_plus_header_line(line: &str) -> Option<Option<String>> {
-    let raw = line.strip_prefix("+++ ")?;
-    if raw.trim_end() == "/dev/null" {
-        return Some(None);
-    }
-    Some(Some(normalize_diff_path_token(raw)))
+pub(crate) fn parse_file_path_from_header_line(line: &str, prefix: &str) -> Option<Option<String>> {
+    let path = line.strip_prefix(prefix)?.trim_end_matches(['\r', '\n']);
+    // Git appends a separator tab after unquoted paths containing spaces.
+    let path = path.strip_suffix('\t').unwrap_or(path);
+    Some((path != "/dev/null").then(|| normalize_diff_path_token(path)))
 }
 
 fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
@@ -3324,6 +3323,22 @@ fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_diff_path_preserves_trailing_space() {
+        assert_eq!(
+            parse_file_path_from_header_line("+++ b/trailing \t\r\n", "+++ "),
+            Some(Some("trailing ".to_string()))
+        );
+        assert_eq!(
+            parse_file_path_from_header_line("+++ \"b/trailing\\t\"\t\r\n", "+++ "),
+            Some(Some("trailing\t".to_string()))
+        );
+        assert_eq!(
+            parse_file_path_from_header_line("+++ /dev/null\r\n", "+++ "),
+            Some(None)
+        );
+    }
 
     fn explicit_command_env(cmd: &Command, key: &str) -> Option<Option<String>> {
         cmd.get_envs()
