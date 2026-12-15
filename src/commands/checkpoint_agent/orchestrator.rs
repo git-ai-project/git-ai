@@ -57,6 +57,7 @@ struct RepoContext {
 }
 
 const MAX_CHECKPOINT_FILES: usize = 1000;
+pub(crate) const AGENT_V1_EXPLICIT_EDIT: &str = "agent_v1_explicit_edit";
 
 fn apply_checkpoint_content_budget(files: &mut [CheckpointFile]) {
     let mut budget = CheckpointContentBudget::from_config(config::Config::get());
@@ -377,6 +378,9 @@ fn execute_post_file_edit(
         _ => CheckpointKind::AiAgent,
     };
     let mut metadata = e.context.metadata;
+    if preset_name == "agent-v1" {
+        metadata.insert(AGENT_V1_EXPLICIT_EDIT.to_string(), String::new());
+    }
     if let Some(tuid) = e.tool_use_id {
         metadata.entry("tool_use_id".to_string()).or_insert(tuid);
     }

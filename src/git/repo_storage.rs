@@ -490,8 +490,6 @@ impl PersistedWorkingLog {
 
         checkpoints.push(checkpoint);
 
-        // Prune char-level attributions from older checkpoints for the same files
-        // Only the most recent checkpoint per file needs char-level precision
         self.prune_old_char_attributions(checkpoints);
 
         // Write all checkpoints back
@@ -662,27 +660,31 @@ impl PersistedWorkingLog {
         Ok(true)
     }
 
-    /// Remove char-level attributions from all but the most recent checkpoint per file.
-    /// This reduces storage size while preserving precision for the entries that matter.
-    /// Only the most recent checkpoint entry for each file is used when computing new entries.
+    /// Keep char-level attributions for the latest checkpoint per file and, when
+    /// it is KnownHuman, its predecessor for same-content agent reconciliation.
     fn prune_old_char_attributions(&self, checkpoints: &mut [Checkpoint]) {
-        // Track which checkpoint index has the most recent entry for each file
-        // Iterate from newest to oldest
-        let mut newest_for_file: HashMap<String, usize> = HashMap::new();
+        let mut newest_for_file = HashMap::new();
 
         for (checkpoint_idx, checkpoint) in checkpoints.iter().enumerate().rev() {
             for entry in &checkpoint.entries {
-                newest_for_file
+                let (newest, before_known_human) = newest_for_file
                     .entry(entry.file.clone())
-                    .or_insert(checkpoint_idx);
+                    .or_insert((checkpoint_idx, None));
+                if *newest != checkpoint_idx
+                    && checkpoints[*newest].kind == CheckpointKind::KnownHuman
+                    && before_known_human.is_none()
+                {
+                    *before_known_human = Some(checkpoint_idx);
+                }
             }
         }
 
         // Clear attributions from entries that aren't the most recent for their file
         for (checkpoint_idx, checkpoint) in checkpoints.iter_mut().enumerate() {
             for entry in &mut checkpoint.entries {
-                if let Some(&newest_idx) = newest_for_file.get(&entry.file)
+                if let Some(&(newest_idx, before_known_human)) = newest_for_file.get(&entry.file)
                     && checkpoint_idx != newest_idx
+                    && Some(checkpoint_idx) != before_known_human
                 {
                     entry.attributions.clear();
                 }

@@ -9,15 +9,16 @@ use crate::authorship::imara_diff_utils::{
 };
 use crate::authorship::working_log::CheckpointKind;
 use crate::authorship::working_log::{Checkpoint, WorkingLogEntry};
-use crate::commands::checkpoint_agent::orchestrator::CheckpointRequest;
+use crate::commands::checkpoint_agent::orchestrator::{AGENT_V1_EXPLICIT_EDIT, CheckpointRequest};
 use crate::error::GitAiError;
 use crate::git::repo_storage::PersistedWorkingLog;
-use crate::git::repository::Repository;
+use crate::git::repository::{Repository, batch_read_paths_at_treeishes};
 use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 #[cfg(any(test, not(feature = "test-support")))]
 use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 #[cfg(any(test, not(feature = "test-support")))]
@@ -40,11 +41,29 @@ pub struct FileLineStats {
     pub deletions_sloc: u32,
 }
 
-/// Latest checkpoint state needed to process a file in the next checkpoint.
-#[derive(Debug, Clone)]
-struct PreviousFileState {
+struct CheckpointFileState {
     blob_sha: String,
     attributions: Vec<Attribution>,
+    line_attributions: Vec<LineAttribution>,
+}
+
+impl CheckpointFileState {
+    fn new(entry: &WorkingLogEntry, use_line_fallback: bool) -> Self {
+        Self {
+            blob_sha: entry.blob_sha.clone(),
+            attributions: entry.attributions.clone(),
+            line_attributions: if use_line_fallback && entry.attributions.is_empty() {
+                entry.line_attributions.clone()
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
+enum PreviousFileState {
+    Latest(CheckpointFileState),
+    BeforeKnownHuman(Option<CheckpointFileState>),
 }
 
 use crate::authorship::working_log::AgentId;
@@ -56,6 +75,7 @@ const AGENT_USAGE_LIMITER_CAPACITY: usize = 10_000;
 
 #[cfg(not(any(test, feature = "test-support")))]
 const KNOWN_HUMAN_MIN_SECS_AFTER_AI: u64 = 1;
+const KNOWN_HUMAN_BEFORE_AGENT_WINDOW_SECS: u64 = 5;
 
 #[cfg(any(test, not(feature = "test-support")))]
 struct AgentUsageLimiter {
@@ -283,7 +303,7 @@ fn execute_resolved_checkpoint(
     author: &str,
     kind: CheckpointKind,
     quiet: bool,
-    checkpoint_request: CheckpointRequest,
+    mut checkpoint_request: CheckpointRequest,
     mut resolved: ResolvedCheckpointExecution,
     checkpoint_start: Instant,
 ) -> Result<(usize, usize, usize), GitAiError> {
@@ -358,6 +378,12 @@ fn execute_resolved_checkpoint(
     );
 
     let trace_id = checkpoint_request.trace_id.clone();
+    let reclaim_known_human = checkpoint_request
+        .metadata
+        .remove(AGENT_V1_EXPLICIT_EDIT)
+        .is_some()
+        && kind == CheckpointKind::AiAgent
+        && checkpoint_request.path_role == PreparedPathRole::Edited;
 
     let entries_start = Instant::now();
     let (entries, file_stats) = crate::tokio_runtime::block_on(get_checkpoint_entries(
@@ -369,6 +395,7 @@ fn execute_resolved_checkpoint(
         &file_content_hashes,
         &checkpoints,
         &checkpoint_request,
+        reclaim_known_human,
         resolved.ts,
         Some(resolved.base_commit.as_str()),
         trace_id.clone(),
@@ -638,20 +665,36 @@ fn working_log_entry_has_non_human_attribution(entry: &WorkingLogEntry) -> bool 
 fn build_previous_file_state_maps(
     previous_checkpoints: &[Checkpoint],
     initial_attributions: &HashMap<String, Vec<LineAttribution>>,
+    matching_file_hashes: Option<&HashMap<String, String>>,
+    timestamp_secs: u64,
 ) -> (HashMap<String, PreviousFileState>, HashSet<String>) {
     let mut previous_file_state_by_file: HashMap<String, PreviousFileState> = HashMap::new();
     let mut ai_touched_files: HashSet<String> = initial_attributions.keys().cloned().collect();
 
-    // Keep only the latest entry for each file.
-    for checkpoint in previous_checkpoints {
+    for checkpoint in previous_checkpoints.iter().rev() {
+        let recent_known_human = checkpoint.kind == CheckpointKind::KnownHuman
+            && timestamp_secs
+                .checked_sub(checkpoint.timestamp)
+                .is_some_and(|age| age < KNOWN_HUMAN_BEFORE_AGENT_WINDOW_SECS);
         for entry in &checkpoint.entries {
-            previous_file_state_by_file.insert(
-                entry.file.clone(),
-                PreviousFileState {
-                    blob_sha: entry.blob_sha.clone(),
-                    attributions: entry.attributions.clone(),
-                },
-            );
+            match previous_file_state_by_file.entry(entry.file.clone()) {
+                Entry::Vacant(slot) => {
+                    let same_bytes = recent_known_human
+                        && !entry.file.contains('\n')
+                        && matching_file_hashes.and_then(|hashes| hashes.get(&entry.file))
+                            == Some(&entry.blob_sha);
+                    slot.insert(if same_bytes {
+                        PreviousFileState::BeforeKnownHuman(None)
+                    } else {
+                        PreviousFileState::Latest(CheckpointFileState::new(entry, false))
+                    });
+                }
+                Entry::Occupied(mut slot) => {
+                    if let PreviousFileState::BeforeKnownHuman(prior @ None) = slot.get_mut() {
+                        *prior = Some(CheckpointFileState::new(entry, true));
+                    }
+                }
+            }
 
             if checkpoint.kind.is_ai() || working_log_entry_has_non_human_attribution(entry) {
                 ai_touched_files.insert(entry.file.clone());
@@ -673,6 +716,7 @@ fn get_checkpoint_entry_for_file(
     file_content_hash: String,
     author_id: Arc<String>,
     head_tree_id: Arc<Option<String>>,
+    reclaimed_head_content: Option<Arc<str>>,
     initial_attributions: Arc<HashMap<String, Vec<LineAttribution>>>,
     initial_snapshot_contents: Arc<HashMap<String, Arc<str>>>,
     parent_note_attributions: Arc<HashMap<String, Vec<LineAttribution>>>,
@@ -693,7 +737,11 @@ fn get_checkpoint_entry_for_file(
         .unwrap_or_default();
     let initial_snapshot_content = initial_snapshot_contents.get(&file_path).cloned();
 
-    let previous_state = previous_file_state_by_file.get(&file_path).cloned();
+    let (previous_state, reclaim_known_human) = match previous_file_state_by_file.get(&file_path) {
+        Some(PreviousFileState::Latest(state)) => (Some(state), false),
+        Some(PreviousFileState::BeforeKnownHuman(state)) => (state.as_ref(), true),
+        None => (None, false),
+    };
     let has_prior_ai_edits = ai_touched_files.contains(&file_path);
 
     let current_content = working_log
@@ -706,7 +754,7 @@ fn get_checkpoint_entry_for_file(
     // KnownHuman checkpoints must bypass this path so they record h_<hash> attributions
     // that later AI checkpoints can use to identify human-written lines.
     if kind == CheckpointKind::Human && !has_prior_ai_edits && initial_attrs_for_file.is_empty() {
-        let previous_content = if let Some(state) = previous_state.as_ref() {
+        let previous_content = if let Some(state) = previous_state {
             Arc::<str>::from(
                 working_log
                     .get_file_version(&state.blob_sha)
@@ -725,24 +773,31 @@ fn get_checkpoint_entry_for_file(
         return Ok(Some((entry, stats)));
     }
 
-    let from_checkpoint = previous_state.as_ref().map(|state| {
-        (
-            Arc::<str>::from(
-                working_log
-                    .get_file_version(&state.blob_sha)
-                    .unwrap_or_default(),
-            ),
-            state.attributions.clone(),
-        )
-    });
-
-    let is_from_checkpoint = from_checkpoint.is_some();
-    let (previous_content, prev_attributions) = if let Some((content, attrs)) = from_checkpoint {
+    let is_from_checkpoint = previous_state.is_some();
+    let (previous_content, prev_attributions) = if let Some(state) = previous_state {
+        let content = working_log.get_file_version(&state.blob_sha);
+        let content = Arc::<str>::from(if reclaim_known_human {
+            content?
+        } else {
+            content.unwrap_or_default()
+        });
+        let attrs = if state.line_attributions.is_empty() {
+            state.attributions.clone()
+        } else {
+            crate::authorship::attribution_tracker::line_attributions_to_attributions(
+                &state.line_attributions,
+                &content,
+                INITIAL_ATTRIBUTION_TS,
+            )
+        };
         (content, attrs)
     } else {
         // File doesn't exist in any previous checkpoint - need to initialize from git + INITIAL
-        let previous_content =
-            get_previous_content_from_head(&repo, &file_path, head_tree_id.as_ref());
+        let previous_content = if reclaim_known_human {
+            reclaimed_head_content.unwrap_or_default()
+        } else {
+            get_previous_content_from_head(&repo, &file_path, head_tree_id.as_ref())
+        };
 
         // Skip if no changes, UNLESS we have INITIAL attributions for this file
         // (in which case we need to create an entry to record those attributions)
@@ -836,6 +891,11 @@ fn get_checkpoint_entry_for_file(
         (adjusted_previous, prev_attributions)
     };
 
+    if reclaim_known_human && content_eq_ignoring_line_endings(&current_content, &previous_content)
+    {
+        return Ok(None);
+    }
+
     // Skip if no changes (but we already checked this earlier, accounting for INITIAL attributions)
     // For files from previous checkpoints, check if content has changed
     if is_from_checkpoint && content_eq_ignoring_line_endings(&current_content, &previous_content) {
@@ -898,6 +958,7 @@ async fn get_checkpoint_entries(
     file_content_hashes: &HashMap<String, String>,
     previous_checkpoints: &[Checkpoint],
     checkpoint_request: &CheckpointRequest,
+    reclaim_known_human: bool,
     ts: u128,
     head_commit_override: Option<&str>,
     trace_id: String,
@@ -925,8 +986,12 @@ async fn get_checkpoint_entries(
     );
 
     let precompute_start = Instant::now();
-    let (previous_file_state_by_file, ai_touched_files) =
-        build_previous_file_state_maps(previous_checkpoints, &initial_attributions);
+    let (previous_file_state_by_file, ai_touched_files) = build_previous_file_state_maps(
+        previous_checkpoints,
+        &initial_attributions,
+        reclaim_known_human.then_some(file_content_hashes),
+        (ts / 1000) as u64,
+    );
     tracing::debug!(
         "[BENCHMARK] Precomputing previous state maps took {:?}",
         precompute_start.elapsed()
@@ -966,6 +1031,22 @@ async fn get_checkpoint_entries(
         .and_then(|c| c.tree().ok())
         .map(|t| t.id().to_string());
 
+    let reclaimed_head_contents: HashMap<_, _> = if let Some(tree) = &head_tree_id
+        && reclaim_known_human
+    {
+        let requests: Vec<_> = previous_file_state_by_file
+            .iter()
+            .filter(|(_, state)| matches!(state, PreviousFileState::BeforeKnownHuman(None)))
+            .map(|(file, _)| (tree.clone(), file.clone()))
+            .collect();
+        batch_read_paths_at_treeishes(repo, &requests)?
+            .into_iter()
+            .map(|((_, file), content)| (file, Arc::<str>::from(content)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let parent_note_attributions: HashMap<String, Vec<LineAttribution>> = HashMap::new();
 
     const MAX_CONCURRENT: usize = 30;
@@ -994,6 +1075,7 @@ async fn get_checkpoint_entries(
         let ai_touched_files = Arc::clone(&ai_touched_files);
         let author_id = Arc::clone(&author_id);
         let head_tree_id = Arc::clone(&head_tree_id);
+        let reclaimed_head_content = reclaimed_head_contents.get(&file_path).cloned();
         let blob_sha = file_content_hashes
             .get(&file_path)
             .cloned()
@@ -1020,6 +1102,7 @@ async fn get_checkpoint_entries(
                     blob_sha,
                     author_id.clone(),
                     head_tree_id.clone(),
+                    reclaimed_head_content,
                     initial_attributions.clone(),
                     initial_snapshot_contents.clone(),
                     parent_note_attributions.clone(),
