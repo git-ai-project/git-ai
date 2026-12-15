@@ -1,3 +1,4 @@
+use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{TestRepo, real_git_executable};
 use std::io::Write;
 use std::path::Path;
@@ -142,6 +143,99 @@ fn test_ci_github_run_noops_when_synchronize_has_no_previous_head() {
         "Expected no-op output, got: {}",
         output
     );
+}
+
+#[test]
+fn test_ci_github_run_rewrites_squash_merge_after_stacked_base_is_deleted() {
+    let (work, remote) = TestRepo::new_with_remote();
+    let ci = TestRepo::new();
+    let mut main = work.filename("main.txt");
+    main.set_contents(crate::lines!["main"]);
+    work.stage_all_and_commit("main").unwrap();
+    main.assert_committed_lines(crate::lines!["main".human()]);
+    work.git_og(&["push", "origin", "HEAD:main"]).unwrap();
+
+    work.git_og(&["checkout", "-b", "a"]).unwrap();
+    let mut lower = work.filename("lower.txt");
+    lower.set_contents(crate::lines!["lower PR"]);
+    let base_sha = work.stage_all_and_commit("lower PR").unwrap().commit_sha;
+    lower.assert_committed_lines(crate::lines!["lower PR".human()]);
+    work.git_og(&["push", "origin", "a"]).unwrap();
+
+    work.git_og(&["checkout", "-b", "b"]).unwrap();
+    let mut upper = work.filename("upper.txt");
+    upper.set_contents(crate::lines!["upper PR".ai()]);
+    let head_sha = work.stage_all_and_commit("upper PR").unwrap().commit_sha;
+    upper.assert_committed_lines(crate::lines!["upper PR".ai()]);
+    work.git_og(&["push", "origin", "HEAD:refs/pull/2/head", "refs/notes/ai"])
+        .unwrap();
+
+    work.git_og(&["checkout", "a"]).unwrap();
+    work.git_og(&["merge", "--squash", "b"]).unwrap();
+    work.git_og(&["commit", "-m", "squash upper PR"]).unwrap();
+    let merge_sha = work.git_og(&["rev-parse", "HEAD"]).unwrap();
+    let merge_sha = merge_sha.trim();
+    upper.assert_committed_lines(crate::lines!["upper PR".unattributed_human()]);
+    work.git_og(&["push", "origin", "a"]).unwrap();
+    work.git_og(&["checkout", "main"]).unwrap();
+    work.git_og(&["merge", "--squash", "a"]).unwrap();
+    work.git_og(&["commit", "-m", "squash lower PR"]).unwrap();
+    upper.assert_committed_lines(crate::lines!["upper PR".unattributed_human()]);
+    work.git_og(&["push", "origin", "main", ":a"]).unwrap();
+
+    let remote_url =
+        url::Url::from_directory_path(remote.path()).expect("remote path should be file URL");
+    let mut event_file = tempfile::NamedTempFile::new().expect("event file");
+    serde_json::to_writer(
+        &mut event_file,
+        &serde_json::json!({
+            "action": "closed",
+            "pull_request": {
+                "number": 2,
+                "merged": true,
+                "merge_commit_sha": merge_sha,
+                "base": {
+                    "ref": "a",
+                    "sha": base_sha,
+                    "repo": { "clone_url": remote_url.as_str() }
+                },
+                "head": {
+                    "ref": "b",
+                    "sha": head_sha,
+                    "repo": { "clone_url": remote_url.as_str() }
+                }
+            }
+        }),
+    )
+    .expect("write event");
+    event_file.flush().expect("flush event");
+
+    let output = ci
+        .git_ai_command_without_pre_sync_for_test(
+            &["ci", "github", "run"],
+            &[
+                ("GITHUB_EVENT_NAME", "pull_request"),
+                ("GITHUB_EVENT_PATH", path_str(event_file.path())),
+                ("GIT_AUTHOR_NAME", "Test User"),
+                ("GIT_AUTHOR_EMAIL", "test@example.com"),
+                ("GIT_COMMITTER_NAME", "Test User"),
+                ("GIT_COMMITTER_EMAIL", "test@example.com"),
+            ],
+        )
+        .output()
+        .expect("run GitHub CI");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("GitHub CI: authorship rewritten successfully"),
+        "expected GitHub CI to rewrite the squash commit, got {}:\n{stdout}\n{stderr}",
+        output.status
+    );
+
+    work.git_og(&["fetch", "origin", "refs/notes/ai:refs/notes/ai"])
+        .unwrap();
+    work.git_og(&["checkout", "--detach", merge_sha]).unwrap();
+    upper.assert_committed_lines(crate::lines!["upper PR".ai()]);
 }
 
 #[test]
