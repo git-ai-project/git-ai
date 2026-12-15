@@ -198,7 +198,21 @@ fn fetch_metric_history(
     let db_lock = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.get_metric_history(since_ts, repo_filter, USAGE_EVENT_IDS)
+    // A newer token bucket revision can change repo_url, including to NULL.
+    // Select revisions from the full snapshot before applying any repo filter.
+    let mut records = db_lock.get_metric_history(since_ts, None, USAGE_EVENT_IDS)?;
+    drop(db_lock);
+    retain_latest_token_usage(&mut records);
+    if let Some(filter) = repo_filter {
+        records.retain(|record| match filter {
+            "" => record.repo_url.is_none(),
+            _ => record
+                .repo_url
+                .as_deref()
+                .is_some_and(|url| url.contains(filter)),
+        });
+    }
+    Ok(records)
 }
 
 /// Aggregate metric history since `since_ts` (Unix seconds) into activity stats.
@@ -552,15 +566,9 @@ impl TokenBucket {
     }
 }
 
-/// Fold a TokenUsage event into the per-bucket map. Buckets are re-emitted
-/// with a strictly increasing `emitted_seq` whenever their aggregate changes
-/// (including corrections down to zero), so only the highest revision per
-/// bucket key is authoritative.
-fn aggregate_token_usage(event: &MetricEvent, buckets: &mut HashMap<TokenBucketKey, TokenBucket>) {
-    let Some(bucket_ts) = sparse_get_u64(&event.values, token_usage_pos::BUCKET_TS).flatten()
-    else {
-        return;
-    };
+/// Extract the same identity for aggregation and snapshot revision selection.
+fn token_bucket_key(event: &MetricEvent) -> Option<TokenBucketKey> {
+    let bucket_ts = sparse_get_u64(&event.values, token_usage_pos::BUCKET_TS).flatten()?;
     let session_id = sparse_get_string(&event.attrs, attr_pos::SESSION_ID)
         .flatten()
         .unwrap_or_default();
@@ -571,6 +579,45 @@ fn aggregate_token_usage(event: &MetricEvent, buckets: &mut HashMap<TokenBucketK
         .flatten()
         .unwrap_or(0);
 
+    Some((session_id, model, speed, bucket_ts))
+}
+
+/// Keep authoritative token revisions before grouping or selecting repositories.
+/// A newer revision can change repo_url, including a correction to NULL.
+fn retain_latest_token_usage(records: &mut Vec<MetricHistoryRecord>) {
+    let mut latest: HashMap<TokenBucketKey, (u64, usize)> = HashMap::new();
+    for (index, record) in records.iter().enumerate() {
+        if record.event_id != 9 {
+            continue;
+        }
+        if let Some(key) = token_bucket_key(&record.event) {
+            let seq = sparse_get_u64(&record.event.values, token_usage_pos::EMITTED_SEQ)
+                .flatten()
+                .unwrap_or(0);
+            let entry = latest.entry(key).or_insert((seq, index));
+            // Match aggregate_token_usage: the last record wins equal revisions.
+            if seq >= entry.0 {
+                *entry = (seq, index);
+            }
+        }
+    }
+    let selected: HashSet<usize> = latest.values().map(|(_, index)| *index).collect();
+    let mut index = 0;
+    records.retain(|record| {
+        let keep = record.event_id != 9 || selected.contains(&index);
+        index += 1;
+        keep
+    });
+}
+
+/// Fold a TokenUsage event into the per-bucket map. Buckets are re-emitted
+/// with a strictly increasing `emitted_seq` whenever their aggregate changes
+/// (including corrections down to zero), so only the highest revision per
+/// bucket key is authoritative.
+fn aggregate_token_usage(event: &MetricEvent, buckets: &mut HashMap<TokenBucketKey, TokenBucket>) {
+    let Some(key) = token_bucket_key(event) else {
+        return;
+    };
     let get = |pos: usize| sparse_get_u64(&event.values, pos).flatten().unwrap_or(0);
     let revision = TokenBucket {
         emitted_seq: get(token_usage_pos::EMITTED_SEQ),
@@ -581,9 +628,7 @@ fn aggregate_token_usage(event: &MetricEvent, buckets: &mut HashMap<TokenBucketK
         cost_micro_usd: get(token_usage_pos::EST_COST_MICRO_USD),
     };
 
-    let entry = buckets
-        .entry((session_id, model, speed, bucket_ts))
-        .or_default();
+    let entry = buckets.entry(key).or_default();
     if revision.emitted_seq >= entry.emitted_seq {
         *entry = revision;
     }
