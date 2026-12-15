@@ -3182,8 +3182,8 @@ fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
     let mut total_deleted: usize = 0;
 
     for line in diff_output.lines() {
-        if let Some(path_opt) = parse_new_file_path_from_plus_header_line(line) {
-            current_file = path_opt;
+        if line.starts_with("diff --git ") {
+            current_file = None;
             current_hunk = None;
         } else if line.starts_with("@@ ") {
             // Parse hunk header: @@ -old_start,old_count +new_start,new_count @@
@@ -3214,6 +3214,8 @@ fn parse_diff_added_lines_internal(diff_output: &str) -> ParsedDiffAddedLines {
             } else {
                 hunk.new_line += 1;
             }
+        } else if let Some(path_opt) = parse_new_file_path_from_plus_header_line(line) {
+            current_file = path_opt;
         }
     }
 
@@ -3324,6 +3326,59 @@ fn parse_hunk_header_counts(line: &str) -> Option<(u32, u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_added_lines_keeps_header_like_content_in_its_hunk() {
+        let diff = r#"diff --git a/counter.cpp b/counter.cpp
+--- a/counter.cpp
++++ b/counter.cpp
+@@ -1,0 +2,2 @@
++++ count;
++return count;
+@@ -5 +7 @@
+--- count;
++++ count;
+diff --git a/deleted.txt b/deleted.txt
+--- a/deleted.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-deleted
+diff --git a/next.txt b/next.txt
+--- /dev/null
++++ b/next.txt
+@@ -0,0 +1 @@
++next"#;
+
+        let parsed = parse_diff_added_lines_internal(diff);
+        assert_eq!(
+            parsed.all_lines,
+            HashMap::from([
+                ("counter.cpp".to_string(), vec![2, 3, 7]),
+                ("next.txt".to_string(), vec![1]),
+            ])
+        );
+        assert_eq!(
+            parsed.insertion_lines,
+            HashMap::from([
+                ("counter.cpp".to_string(), vec![2, 3]),
+                ("next.txt".to_string(), vec![1]),
+            ])
+        );
+        assert_eq!(parsed.total_deleted, 2);
+    }
+
+    #[test]
+    fn diff_added_lines_ignores_empty_and_malformed_diffs() {
+        for diff in [
+            "",
+            "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -0,0 +invalid @@\n+text",
+        ] {
+            let parsed = parse_diff_added_lines_internal(diff);
+            assert!(parsed.all_lines.is_empty());
+            assert!(parsed.insertion_lines.is_empty());
+            assert_eq!(parsed.total_deleted, 0);
+        }
+    }
 
     fn explicit_command_env(cmd: &Command, key: &str) -> Option<Option<String>> {
         cmd.get_envs()
