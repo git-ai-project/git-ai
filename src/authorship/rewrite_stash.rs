@@ -154,10 +154,14 @@ pub fn handle_stash_create(
         pathspecs,
     };
     let filter = if staged_only {
-        let paths = repo.diff_changed_files_without_renames(
+        let mut paths = repo.diff_changed_files_without_renames(
             &format!("{stash_sha}^1"),
             &format!("{stash_sha}^2"),
         )?;
+        // A staged stash can record the full index even when the push resets only a pathspec.
+        if !metadata.pathspecs.is_empty() {
+            paths.retain(|path| path_matches_any(path, &metadata.pathspecs));
+        }
         if paths.is_empty() {
             return Ok(());
         }

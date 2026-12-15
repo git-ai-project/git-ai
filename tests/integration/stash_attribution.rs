@@ -826,6 +826,38 @@ fn test_stash_push_staged_with_pathspec_preserves_unstaged_attribution() {
 }
 
 #[test]
+fn test_stash_push_staged_with_pathspec_preserves_other_staged_attribution() {
+    let repo = TestRepo::new();
+    let mut stashed = repo.filename("f.txt");
+    let mut kept = repo.filename("g.txt");
+    fs::write(repo.path().join("f.txt"), "base f\n").unwrap();
+    fs::write(repo.path().join("g.txt"), "base g\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_known_human"]).unwrap();
+    repo.stage_all_and_commit("initial commit").unwrap();
+    stashed.assert_committed_lines(vec!["base f".human()]);
+    kept.assert_committed_lines(vec!["base g".human()]);
+
+    fs::write(repo.path().join("f.txt"), "base f\nselected AI edit\n").unwrap();
+    fs::write(repo.path().join("g.txt"), "base g\nother AI edit\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai"]).unwrap();
+    repo.git(&["add", "f.txt", "g.txt"]).unwrap();
+    repo.git(&["stash", "push", "-S", "--", "f.txt"]).unwrap();
+
+    assert_eq!(repo.read_file("f.txt").as_deref(), Some("base f\n"));
+    assert_eq!(
+        repo.git(&["diff", "--cached", "--name-only"])
+            .unwrap()
+            .trim(),
+        "g.txt"
+    );
+    repo.commit("commit staged edit outside stash pathspec")
+        .unwrap();
+    repo.git(&["restore", "--worktree", "--", "g.txt"]).unwrap();
+    stashed.assert_committed_lines(vec!["base f".human()]);
+    kept.assert_committed_lines(vec!["base g".human(), "other AI edit".ai()]);
+}
+
+#[test]
 fn test_stash_pop_onto_head_with_ai_changes() {
     // Test that popping stash onto a HEAD with AI changes preserves both attributions
     let repo = TestRepo::new();
