@@ -1,0 +1,17 @@
+{
+  "skill": "git-ai-validate",
+  "positive": [
+    "Run fmt lint and tests with the contribution preflight",
+    "Verify whether this preflight report still matches HEAD",
+    "Execute the full Git AI Taskfile quality checks",
+    "Revalidate the focused test evidence after push",
+    "Lance les contrôles fmt lint et tests Git AI",
+    "Vérifie que le rapport de validation correspond encore au commit",
+    "Exécute le préflight complet et rapporte les échecs",
+    "Contrôle les preuves et les versions des outils sans corriger le code"
+  ],
+  "negative": [
+    "Implement a new parser branch with TDD",
+    "Review the frozen diff for code defects without running commands"
+  ]
+}

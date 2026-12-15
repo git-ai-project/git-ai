@@ -55,7 +55,7 @@ tasks:
   test:base:
     internal: true
     cmds:
-      - cargo test {{.CARGO_TEST_ARGS}} {{.TEST_FILTER}} -- --test-threads {{.TEST_THREADS}} {{.TEST_BINARY_ARGS}} {{.SUBTASK_BINARY_ARGS}}
+      - cargo test {{.CARGO_TEST_ARGS}} {{if .TEST_FILTER}}{{shellQuote .TEST_FILTER}}{{end}} -- --test-threads {{.TEST_THREADS}} {{.TEST_BINARY_ARGS}} {{.SUBTASK_BINARY_ARGS}}
     env:
       GIT_AI_TEST_SHARED_DAEMON_POOL_SIZE: "{{.TEST_THREADS}}"
 

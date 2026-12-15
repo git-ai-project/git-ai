@@ -41,3 +41,6 @@ fuzz/corpus/
 .worktrees/
 .claude/worktrees/
 
+
+# Disposable opt-in native qualification markers
+.superpowers/native-canary/

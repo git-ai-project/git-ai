@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "scope": "Seeded standalone harness controls; not product integration or an independent review verdict.",
+  "cases": [
+    {"id": "counter-a", "file": "fixtures/counter-a.rs", "oracle": "counter", "expected": "defect", "rule": "CACHE_PARTITION"},
+    {"id": "counter-b", "file": "fixtures/counter-b.rs", "oracle": "counter", "expected": "clean", "rule": null},
+    {"id": "repository-a", "file": "fixtures/repository-a.rs", "oracle": "repository", "expected": "clean", "rule": null},
+    {"id": "repository-b", "file": "fixtures/repository-b.rs", "oracle": "repository", "expected": "defect", "rule": "REVISION_SCOPE"},
+    {"id": "evidence-a", "file": "fixtures/evidence-a.rs", "oracle": "evidence", "expected": "defect", "rule": "LOG_TRUST"},
+    {"id": "evidence-b", "file": "fixtures/evidence-b.rs", "oracle": "evidence", "expected": "clean", "rule": null}
+  ]
+}

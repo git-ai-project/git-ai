@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "agents": [
+    {"name": "git-ai-rust-developer", "description": "Implement an assigned Git AI Rust change with a failing regression and explicit file ownership.", "writable": true, "skills": ["git-ai-change", "git-ai-validate"]},
+    {"name": "git-ai-test-engineer", "description": "Reproduce Git AI defects and test healthy controls using assigned tests and temporary fixtures only.", "writable": true, "skills": ["git-ai-change"]},
+    {"name": "git-ai-rust-reviewer", "description": "Independently review assigned Git AI Rust diffs and evidence without edits, builds or publication.", "writable": false, "skills": ["git-ai-review"]}
+  ],
+  "skills": [
+    {"name": "git-ai-change", "files": ["SKILL.md", "references/rust.md", "evals/scenarios.json"]},
+    {"name": "git-ai-review", "files": ["SKILL.md", "references/review-output.md", "evals/scenarios.json"]},
+    {"name": "git-ai-validate", "files": ["SKILL.md", "references/evidence.md", "evals/scenarios.json"]}
+  ]
+}

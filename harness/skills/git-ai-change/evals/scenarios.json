@@ -1,0 +1,17 @@
+{
+  "skill": "git-ai-change",
+  "positive": [
+    "Fix the Codex cache-write counter with a regression test",
+    "Implement a scoped Rust bug fix in Git AI",
+    "Reproduce the stale repository revision with TestRepo",
+    "Add a failing Git AI integration regression before the fix",
+    "Corrige ce bug Rust avec un test rouge puis vert",
+    "Reproduis cette régression Git AI dans TestRepo",
+    "Implémente la correction sur les fichiers attribués",
+    "Écris un test qui échoue avant de corriger le compteur"
+  ],
+  "negative": [
+    "Review this diff independently without editing",
+    "Run fmt lint and the full test preflight"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "skill": "git-ai-review",
+  "positive": [
+    "Review this frozen Rust diff for concrete defects",
+    "Trace callers and review the Git AI patch without edits",
+    "Check acceptance evidence as an independent reviewer",
+    "Find correctness defects in this assigned Git AI diff",
+    "Relis ce diff Rust sans modifier le code",
+    "Fais une revue indépendante du correctif Git AI",
+    "Vérifie les appelants et signale les défauts concrets",
+    "Analyse les risques de régression de cette PR sans exécuter de tests"
+  ],
+  "negative": [
+    "Implement the Rust fix with a failing regression",
+    "Run the Taskfile quality checks and verify the report"
+  ]
+}

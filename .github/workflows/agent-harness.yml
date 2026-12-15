@@ -1,0 +1,70 @@
+name: Agent harness
+
+on:
+  pull_request:
+    paths:
+      - 'harness/**'
+      - '.agents/skills/**'
+      - '.claude/agents/**'
+      - '.claude/skills/**'
+      - '.codex/**'
+      - '.harness-generated.json'
+      - 'scripts/sync-ai.py'
+      - 'scripts/harness_eval.py'
+      - 'scripts/harness_native.py'
+      - 'scripts/native_qualification.py'
+      - 'scripts/contribution_preflight.py'
+      - 'scripts/tests/**'
+      - '.github/workflows/agent-harness.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c
+        with:
+          toolchain: stable
+      - uses: go-task/setup-task@01a4adf9db2d14c1de7a560f09170b6e0df736aa
+      - name: Check projections and regression tests
+        run: |
+          python -B scripts/sync-ai.py --check
+          python -B -m unittest discover -s scripts/tests -p 'test_*.py' -v
+      - name: Run reference routing and seeded controls
+        run: python -B scripts/harness_eval.py --output "$RUNNER_TEMP/harness-eval.json"
+      - name: Diagnose failed synthetic preflight
+        if: failure()
+        run: |
+          python -B - <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          sys.path.insert(0, 'scripts/tests')
+          from test_contribution_preflight import PreflightTests
+          fixture = PreflightTests('test_pass_is_bound_to_real_head_and_revalidates')
+          fixture.setUp()
+          try:
+              result = fixture.run_preflight()
+              print('Synthetic fixture exit:', result.returncode)
+              print(result.stderr)
+              if result.stdout.strip():
+                  path = Path(result.stdout.strip())
+                  report = json.loads(path.read_text())
+                  print('Report status:', report['status'])
+                  print('Changed snapshot keys:', [k for k in report['before'] if report['before'][k] != report['after'][k]])
+                  for step in report['steps']:
+                      print({k: step.get(k) for k in ('status', 'reason', 'exit_code', 'tests_passed')})
+                      print((path.parent / step['log']).read_text()[-2000:])
+          finally:
+              fixture.doCleanups()
+          PY
