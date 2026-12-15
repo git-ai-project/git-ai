@@ -7,6 +7,7 @@ use crate::git::cli_parser::{
 use crate::git::fast_reader::{FastRefReader, HeadKind};
 use crate::git::find_repository_in_path;
 use crate::git::repo_state::{common_dir_for_worktree, git_dir_for_worktree, is_valid_git_oid};
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -53,12 +54,6 @@ struct CursorEntry {
     timestamp_secs: Option<i64>,
     start_offset: u64,
     end_offset: u64,
-}
-
-enum EntryHint<'a> {
-    Ignore,
-    Use,
-    PreferPredecessor(&'a str, ReflogTimestampWindow),
 }
 
 #[derive(Debug, Clone)]
@@ -613,7 +608,7 @@ impl RefCursor {
         let expected = self
             .head_expected_transition(cmd, state)
             .with_reflog_messages(commit_reflog_messages(&args, amend));
-        let entry = self.find_commit_head_entry(cmd, prefixes, expected.clone(), amend)?;
+        let entry = self.find_commit_head_entry(cmd, prefixes, expected.clone())?;
         crate::wltrace::wltrace(
             "ref_cursor.commit_entry",
             cmd.worktree.as_deref().unwrap_or(Path::new("")),
@@ -665,39 +660,82 @@ impl RefCursor {
         &mut self,
         cmd: &NormalizedCommand,
         message_prefixes: &[&str],
-        mut expected: ExpectedTransition,
-        amend: bool,
+        expected: ExpectedTransition,
     ) -> Result<Option<CursorEntry>, GitAiError> {
-        let bases = std::mem::take(&mut expected.old_oids);
-        let hint = match bases.iter().next() {
-            Some(base) if !amend && !expected.messages.is_empty() && bases.len() == 1 => {
-                EntryHint::PreferPredecessor(base, reflog_timestamp_window(cmd))
+        let Some(git_dir) = cmd.worktree.as_deref().and_then(git_dir_for_worktree) else {
+            return Ok(None);
+        };
+        let key = head_key(&git_dir);
+        let path = git_dir.join("logs").join("HEAD");
+        let start = self.reflog_start_offset(&key, &path)?;
+        let entries = read_reflog_entries(key.clone(), &path, "HEAD", start)?;
+        let known_base = if self.offsets.contains_key(&key) || expected.old_oids.len() != 1 {
+            None
+        } else {
+            expected.old_oids.iter().next().cloned()
+        };
+        let exact = expected.without_old_oid_constraint();
+        let window = reflog_timestamp_window(cmd);
+        let matches = |entry: &CursorEntry, exact_match| {
+            !self.entry_consumed(entry)
+                && message_matches(&entry.message, message_prefixes)
+                && exact.matches_oids(entry)
+                && if exact_match {
+                    exact.matches_message(entry)
+                } else {
+                    entry.timestamp_secs.is_some_and(|t| window.contains(t))
+                }
+        };
+        let candidates = |exact_match| {
+            entries
+                .iter()
+                .filter(move |entry| matches(entry, exact_match))
+        };
+        let select = |exact_match| {
+            let chosen = self.select_candidate_with_hint(&key, candidates(exact_match))?;
+            if let (Some(base), Some(&hint)) =
+                (known_base.as_ref(), self.command_start_hints.get(&key))
+                && chosen.start_offset < hint
+                && &chosen.old != base
+                && let Ok(idx) =
+                    entries.binary_search_by_key(&chosen.start_offset, |e| e.start_offset)
+                && let Some(entry) = idx.checked_sub(1).and_then(|idx| entries.get(idx))
+                && &entry.old == base
+                && entry.new == chosen.old
+                && entry.end_offset == chosen.start_offset
+                && entry.timestamp_secs.is_some_and(|t| window.contains(t))
+                && matches(entry, exact_match)
+            {
+                // EOF can include the next commit, even with the same subject.
+                // Prefer a recent row that starts at the known pre-commit base.
+                return Some(entry);
             }
-            _ => EntryHint::Use,
+            Some(chosen)
         };
         // Prefer the exact argv-derived reflog message when possible: it is the
         // strongest discriminator for untraced duplicate commit entries. A
         // commit-msg hook can rewrite the subject after argv is fixed, though, and
         // git records that final subject in the reflog. In that case fall back to a
         // command-window match below instead of dropping the HEAD transition.
-        if let Some(entry) = self.find_head_entry_with_hint(
-            cmd.worktree.as_deref(),
-            message_prefixes,
-            expected.clone(),
-            hint,
-        )? {
-            return Ok(Some(entry));
+        if let Some(entry) = select(true) {
+            return Ok(Some(entry.clone()));
         }
 
-        if expected.messages.is_empty() {
+        if exact.messages.is_empty() {
             return Ok(None);
         }
 
-        self.find_head_entry_in_command_window(
-            cmd,
-            message_prefixes,
-            expected.without_reflog_message_constraint(),
-        )
+        Ok(if self.command_start_hints.contains_key(&key) {
+            select(false).cloned()
+        } else {
+            let mut candidates = candidates(false);
+            let entry = candidates.next();
+            if candidates.next().is_none() {
+                entry.cloned()
+            } else {
+                None
+            }
+        })
     }
 
     fn enrich_cherry_pick(
@@ -1661,58 +1699,33 @@ impl RefCursor {
         Ok(latest_before_hint)
     }
 
-    fn find_head_entry_in_command_window(
-        &mut self,
-        cmd: &NormalizedCommand,
-        message_prefixes: &[&str],
-        expected: ExpectedTransition,
-    ) -> Result<Option<CursorEntry>, GitAiError> {
-        let Some(worktree) = cmd.worktree.as_deref() else {
-            return Ok(None);
-        };
-        let Some(git_dir) = git_dir_for_worktree(worktree) else {
-            return Ok(None);
-        };
-        let key = head_key(&git_dir);
-        let path = git_dir.join("logs").join("HEAD");
-        let start = self.reflog_start_offset(&key, &path)?;
-        let command_window = reflog_timestamp_window(cmd);
-        let candidates = read_reflog_entries(key.clone(), &path, "HEAD", start)?
-            .into_iter()
-            .filter(|entry| {
-                !self.entry_consumed(entry)
-                    && expected.matches(entry)
-                    && message_matches(&entry.message, message_prefixes)
-                    && entry
-                        .timestamp_secs
-                        .is_some_and(|timestamp| command_window.contains(timestamp))
-            })
-            .collect::<Vec<_>>();
-
-        if self.command_start_hints.contains_key(&key) {
-            return Ok(self.select_candidate_with_hint(&key, candidates, None));
-        }
-        Ok(match candidates.as_slice() {
-            [entry] => Some(entry.clone()),
-            _ => None,
-        })
-    }
-
     fn find_head_entry(
         &mut self,
         worktree: Option<&Path>,
         message_prefixes: &[&str],
         expected: ExpectedTransition,
     ) -> Result<Option<CursorEntry>, GitAiError> {
-        self.find_head_entry_with_hint(worktree, message_prefixes, expected, EntryHint::Use)
+        let Some(worktree) = worktree else {
+            return Ok(None);
+        };
+        let Some(git_dir) = git_dir_for_worktree(worktree) else {
+            return Ok(None);
+        };
+        let path = git_dir.join("logs").join("HEAD");
+        self.find_entry_in_log(
+            head_key(&git_dir),
+            &path,
+            "HEAD",
+            expected,
+            message_prefixes,
+        )
     }
 
-    fn find_head_entry_with_hint(
+    fn find_head_entry_without_hint(
         &mut self,
         worktree: Option<&Path>,
         message_prefixes: &[&str],
         expected: ExpectedTransition,
-        hint: EntryHint<'_>,
     ) -> Result<Option<CursorEntry>, GitAiError> {
         let Some(worktree) = worktree else {
             return Ok(None);
@@ -1727,17 +1740,8 @@ impl RefCursor {
             "HEAD",
             expected,
             message_prefixes,
-            hint,
+            false,
         )
-    }
-
-    fn find_head_entry_without_hint(
-        &mut self,
-        worktree: Option<&Path>,
-        message_prefixes: &[&str],
-        expected: ExpectedTransition,
-    ) -> Result<Option<CursorEntry>, GitAiError> {
-        self.find_head_entry_with_hint(worktree, message_prefixes, expected, EntryHint::Ignore)
     }
 
     fn find_head_entry_after(
@@ -1881,7 +1885,7 @@ impl RefCursor {
             reference,
             expected,
             message_prefixes,
-            EntryHint::Ignore,
+            false,
         )
     }
 
@@ -1912,14 +1916,7 @@ impl RefCursor {
         expected: ExpectedTransition,
         message_prefixes: &[&str],
     ) -> Result<Option<CursorEntry>, GitAiError> {
-        self.find_entry_in_log_with_hint(
-            key,
-            path,
-            reference,
-            expected,
-            message_prefixes,
-            EntryHint::Use,
-        )
+        self.find_entry_in_log_with_hint(key, path, reference, expected, message_prefixes, true)
     }
 
     fn find_entry_in_log_with_hint(
@@ -1929,7 +1926,7 @@ impl RefCursor {
         reference: &str,
         expected: ExpectedTransition,
         message_prefixes: &[&str],
-        hint: EntryHint<'_>,
+        use_hint: bool,
     ) -> Result<Option<CursorEntry>, GitAiError> {
         let start = self.reflog_start_offset(&key, path)?;
         let entries = read_reflog_entries(key.clone(), path, reference, start)?;
@@ -1938,13 +1935,11 @@ impl RefCursor {
                 && expected.matches(entry)
                 && message_matches(&entry.message, message_prefixes)
         });
-        Ok(match hint {
-            EntryHint::Ignore => candidates.next(),
-            EntryHint::PreferPredecessor(base, window) if start.is_none() => {
-                self.select_candidate_with_hint(&key, candidates, Some((base, window)))
-            }
-            _ => self.select_candidate_with_hint(&key, candidates, None),
-        })
+        if use_hint {
+            Ok(self.select_candidate_with_hint(&key, candidates))
+        } else {
+            Ok(candidates.next())
+        }
     }
 
     /// Choose among reflog entries that match a command's expected transition,
@@ -1962,42 +1957,26 @@ impl RefCursor {
     /// match before the hint. That still preserves the single-candidate case, and
     /// it avoids consuming an older untraced duplicate-message commit when both
     /// the untraced commit and this command's commit sit before the late hint.
-    fn select_candidate_with_hint<I>(
-        &self,
-        key: &str,
-        candidates: I,
-        preferred_predecessor: Option<(&str, ReflogTimestampWindow)>,
-    ) -> Option<CursorEntry>
+    fn select_candidate_with_hint<I>(&self, key: &str, candidates: I) -> Option<I::Item>
     where
-        I: IntoIterator<Item = CursorEntry>,
+        I: IntoIterator,
+        I::Item: Borrow<CursorEntry>,
     {
         let Some(hint) = self.command_start_hints.get(key).copied() else {
             return candidates.into_iter().next();
         };
-        let mut latest_before_hint: Option<CursorEntry> = None;
-        let mut predecessor = None;
+        let mut latest_before_hint = None;
         for entry in candidates {
             // An entry "at/after the hint" is one whose start offset is >= the
             // hint. Prefer the first such entry (skips an untraced collision the
             // hint was captured after). If the hint raced past the command's own
             // entry, remember the latest matching entry before the hint.
-            if entry.start_offset >= hint {
+            if entry.borrow().start_offset >= hint {
                 return Some(entry);
             }
-            predecessor = latest_before_hint.take().filter(|previous| {
-                preferred_predecessor.is_some_and(|(base, window)| {
-                    previous.old == base
-                        && entry.old != base
-                        && previous.new == entry.old
-                        && previous.end_offset == entry.start_offset
-                        && previous
-                            .timestamp_secs
-                            .is_some_and(|time| window.contains(time))
-                })
-            });
             latest_before_hint = Some(entry);
         }
-        predecessor.or(latest_before_hint)
+        latest_before_hint
     }
 
     fn consume_common_refs_matching_transition(
@@ -3188,11 +3167,6 @@ impl ExpectedTransition {
         self
     }
 
-    fn without_reflog_message_constraint(mut self) -> Self {
-        self.messages.clear();
-        self
-    }
-
     fn without_old_oid_constraint(mut self) -> Self {
         self.old_oids.clear();
         self
@@ -3223,10 +3197,15 @@ impl ExpectedTransition {
     }
 
     fn matches(&self, entry: &CursorEntry) -> bool {
+        self.matches_message(entry) && self.matches_oids(entry)
+    }
+
+    fn matches_message(&self, entry: &CursorEntry) -> bool {
+        self.messages.is_empty() || self.messages.contains(&entry.message)
+    }
+
+    fn matches_oids(&self, entry: &CursorEntry) -> bool {
         if !valid_ref_transition(&entry.old, &entry.new) {
-            return false;
-        }
-        if !self.messages.is_empty() && !self.messages.contains(&entry.message) {
             return false;
         }
         if !self.old_oids.is_empty() && !self.old_oids.contains(&entry.old) {
