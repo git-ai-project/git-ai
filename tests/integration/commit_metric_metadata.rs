@@ -83,7 +83,7 @@ fn new_metrics_db_vacuums_and_prunes_delivered_and_pending_rows_after_seven_days
 }
 
 #[test]
-fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
+fn metrics_db_compact_requires_daemon_and_leaves_database_untouched() {
     let (_dir, source) = isolated_metrics_db_path();
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     drop(
@@ -94,6 +94,31 @@ fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
         "INSERT INTO metrics (event_json, event_ts) VALUES ('{}', unixepoch() - 400*86400);",
     )
     .unwrap();
+    drop(db);
+    let before = fs::read(&source).unwrap();
+
+    let result = repo.git_ai_with_env_without_pre_sync_for_test(
+        &["metrics-db", "compact"],
+        &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
+    );
+
+    assert!(result.unwrap_err().contains("git-ai bg start"));
+    assert!(fs::read(&source).unwrap() == before);
+}
+
+#[test]
+fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
+    let (_dir, source) = isolated_metrics_db_path();
+    drop(
+        git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
+    );
+    let db = open_with_memory_limits(&source).unwrap();
+    db.execute_batch(
+        "INSERT INTO metrics (event_json, event_ts) VALUES ('{}', unixepoch() - 400*86400);
+         INSERT OR REPLACE INTO schema_metadata VALUES ('metrics_last_prune_ts', unixepoch());",
+    )
+    .unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", &source)]);
     let config = repo.test_home_path().join(".git-ai/config.json");
     fs::write(config, r#"{"metrics_retention_days": 730"#).unwrap();
 
@@ -113,12 +138,6 @@ fn metrics_db_compact_preserves_rows_when_retention_config_is_unreadable() {
 #[test]
 fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     let (_dir, source) = isolated_metrics_db_path();
-    let mut repo = TestRepo::new_dedicated_daemon();
-    let mut file = repo.filename("tracked.txt");
-    file.set_contents(lines!["already attributed".ai()]);
-    let commit = repo.stage_all_and_commit("Tracked").unwrap();
-    let note = repo.read_authorship_note(&commit.commit_sha).unwrap();
-    file.assert_committed_lines(lines!["already attributed".ai()]);
     let db = open_with_memory_limits(&source).unwrap();
     db.execute_batch(
         "PRAGMA auto_vacuum=NONE; CREATE TABLE legacy (id INTEGER); DROP TABLE legacy; VACUUM;",
@@ -144,14 +163,16 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
     .unwrap();
     drop(db);
     let before = fs::metadata(&source).unwrap().len();
-    repo.shutdown_dedicated_daemon_for_test();
-    repo.git_ai(&["config", "set", "metrics_retention_days", "7"])
-        .unwrap();
-    repo.git_ai_with_env(
-        &["metrics-db", "compact"],
-        &[("GIT_AI_TEST_METRICS_DB_PATH", &source)],
-    )
-    .unwrap();
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &source),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "7"),
+    ]);
+    let mut file = repo.filename("tracked.txt");
+    file.set_contents(lines!["already attributed".ai()]);
+    let commit = repo.stage_all_and_commit("Tracked").unwrap();
+    let note = repo.read_authorship_note(&commit.commit_sha).unwrap();
+    file.assert_committed_lines(lines!["already attributed".ai()]);
+    repo.git_ai(&["metrics-db", "compact"]).unwrap();
     assert!(fs::metadata(&source).unwrap().len() < before / 2);
     let db = open_with_memory_limits(&source).unwrap();
     assert_eq!(
@@ -165,15 +186,21 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
         "ok"
     );
     assert_eq!(
-        db.query_row("SELECT event_json FROM metrics", [], |row| row
-            .get::<_, String>(0))
-            .unwrap(),
+        db.query_row(
+            "SELECT event_json FROM metrics WHERE event_json = '{}'",
+            [],
+            |row| row.get::<_, String>(0)
+        )
+        .unwrap(),
         "{}"
     );
     assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM metrics", [], |row| row
-            .get::<_, i64>(0))
-            .unwrap(),
+        db.query_row(
+            "SELECT COUNT(*) FROM metrics WHERE event_ts < unixepoch() - 5*86400",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
         1
     );
     assert_eq!(repo.read_authorship_note(&commit.commit_sha), Some(note));

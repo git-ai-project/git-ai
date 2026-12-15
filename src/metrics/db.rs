@@ -277,17 +277,6 @@ impl MetricsDatabase {
         Ok(home.join(".git-ai").join("internal").join("metrics-db"))
     }
 
-    pub(crate) fn compact_without_daemon(retention_days: u32) -> Result<usize, GitAiError> {
-        let conn = crate::sqlite::open_with_flags_and_memory_limits(
-            Self::database_path()?,
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )?;
-        let mut db = Self { conn };
-        db.conn.prepare("SELECT id FROM metrics LIMIT 0")?;
-        db.initialize_schema()?;
-        db.compact_with_retention(retention_days)
-    }
-
     pub(crate) fn compact(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
         let expected = std::fs::canonicalize(Self::database_path()?)?;
         if self
