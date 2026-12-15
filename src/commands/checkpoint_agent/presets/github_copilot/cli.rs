@@ -42,12 +42,9 @@ pub(super) fn parse_cli_hooks(
     let extracted_paths =
         super::extract_filepaths_from_vscode_hook_payload(tool_input, tool_result, cwd);
 
-    // tool_use_id is absent in CopilotCLI payloads; synthesize a stable id from session+tool_name.
-    // CLI bash invocations are sync (one in flight per session) so this id is enough for Pre/Post
-    // pairing within the same session.
-    let tool_use_id = parse::optional_str_multi(data, &["tool_use_id", "toolUseId"])
+    let tool_use_id = parse::optional_str_multi(data, &["tool_use_id", "toolUseId", "toolCallId"])
         .map(str::to_string)
-        .unwrap_or_else(|| format!("cli-{}-{}", session_id, tool_name));
+        .unwrap_or_else(|| format!("cli-{}-{}", session_id, tool_name.to_ascii_lowercase()));
 
     let session_state_path = resolve_copilot_cli_session_path(&session_id);
 
@@ -193,6 +190,64 @@ mod tests {
     use super::super::GithubCopilotPreset;
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cli_native_bash_preserves_tool_call_ids_across_phases() {
+        for id in ["call-first", "call-second"] {
+            let mut input = json!({
+                "sessionId": "sess-cli",
+                "cwd": "/Users/a/project",
+                "toolName": "bash",
+                "toolCallId": id,
+                "toolArgs": {"command": "echo hello"}
+            });
+            let pre = GithubCopilotPreset
+                .parse(&input.to_string(), "t_pre")
+                .unwrap();
+            input["toolResult"] = json!({"resultType": "success"});
+            let post = GithubCopilotPreset
+                .parse(&input.to_string(), "t_post")
+                .unwrap();
+            assert!(matches!(&pre[..], [ParsedHookEvent::PreBashCall(e)] if e.tool_use_id == id));
+            assert!(matches!(&post[..], [ParsedHookEvent::PostBashCall(e)] if e.tool_use_id == id));
+        }
+    }
+
+    #[test]
+    fn cli_shell_fallback_pairs_mixed_payload_formats_without_call_ids() {
+        for (legacy, native, command) in [
+            ("Bash", "bash", "echo hello"),
+            ("PowerShell", "powershell", "Write-Output hello"),
+        ] {
+            let pre = json!({
+                "hook_event_name": "PreToolUse",
+                "session_id": "sess-cli",
+                "cwd": "/Users/a/project",
+                "tool_name": legacy,
+                "tool_input": {"command": command}
+            });
+            let post = json!({
+                "sessionId": "sess-cli",
+                "cwd": "/Users/a/project",
+                "toolName": native,
+                "toolArgs": {"command": command},
+                "toolResult": {"resultType": "success"}
+            });
+            let pre = GithubCopilotPreset
+                .parse(&pre.to_string(), "t_pre")
+                .unwrap();
+            let post = GithubCopilotPreset
+                .parse(&post.to_string(), "t_post")
+                .unwrap();
+            let expected = format!("cli-sess-cli-{native}");
+            assert!(
+                matches!(&pre[..], [ParsedHookEvent::PreBashCall(e)] if e.tool_use_id == expected)
+            );
+            assert!(
+                matches!(&post[..], [ParsedHookEvent::PostBashCall(e)] if e.tool_use_id == expected)
+            );
+        }
+    }
 
     #[test]
     fn cli_bash_pre() {
@@ -549,7 +604,7 @@ mod tests {
             .unwrap();
         match &events[0] {
             ParsedHookEvent::PreBashCall(e) => {
-                assert_eq!(e.tool_use_id, "cli-sess-cli-Bash");
+                assert_eq!(e.tool_use_id, "cli-sess-cli-bash");
             }
             other => panic!("Expected PreBashCall, got {:?}", other),
         }
@@ -570,7 +625,7 @@ mod tests {
             .unwrap();
         match &events[0] {
             ParsedHookEvent::PreBashCall(e) => {
-                assert_eq!(e.tool_use_id, "cli-sess-cli-PowerShell");
+                assert_eq!(e.tool_use_id, "cli-sess-cli-powershell");
             }
             other => panic!("Expected PreBashCall, got {:?}", other),
         }
