@@ -82,8 +82,8 @@ pub fn entry_cost_micro_usd(entry: &UsageEntry) -> Option<u64> {
 /// marginal breakpoint). The context sum is per shape: Claude counts the
 /// full input side — uncached input, cache reads, and cache writes (ccusage
 /// `calculate_cost_from_pricing`) — while Codex compares the raw per-turn
-/// input, which is uncached input plus cache reads in git-ai's normalized
-/// counts (ccusage's codex aggregation splits on `event.input_tokens`;
+/// input, which is uncached input plus cache reads and writes in git-ai's
+/// normalized counts (ccusage's codex aggregation splits on `event.input_tokens`;
 /// output never selects the tier).
 fn is_long_context(entry: &UsageEntry, pricing: &ModelPricing) -> bool {
     let Some(threshold) = pricing.long_context_threshold else {
@@ -93,10 +93,7 @@ fn is_long_context(entry: &UsageEntry, pricing: &ModelPricing) -> bool {
         .tokens
         .input
         .saturating_add(entry.tokens.cache_read)
-        .saturating_add(match entry.pricing_shape {
-            PricingShape::Claude => entry.tokens.cache_write,
-            PricingShape::Codex => 0,
-        });
+        .saturating_add(entry.tokens.cache_write);
     context > threshold
 }
 
@@ -161,8 +158,8 @@ fn claude_cost_usd(entry: &UsageEntry, pricing: &ModelPricing, long_context: boo
 /// ccusage `calculate_codex_bucket_cost`, per entry (a request is entirely
 /// long- or short-context, so the two-bucket split collapses): an
 /// unpublished cache-read rate bills at the FULL input rate of the selected
-/// tier — not the Claude path's 0.1x default — and Codex reports no cache
-/// writes, so there are no write terms.
+/// tier, rather than the Claude path's 0.1x default. Cache writes use their
+/// published rate, falling back to the selected input rate when unpublished.
 fn codex_cost_usd(entry: &UsageEntry, pricing: &ModelPricing, long_context: bool) -> f64 {
     let rate = |base: f64, above: Option<f64>| tier_rate(long_context, base, above);
     // An unpublished cache-read rate bills like uncached input at the
@@ -172,7 +169,13 @@ fn codex_cost_usd(entry: &UsageEntry, pricing: &ModelPricing, long_context: bool
     } else {
         rate(pricing.input, pricing.input_above)
     };
+    let cache_write_rate = if pricing.cache_write.is_some() {
+        rate(pricing.cache_write_rate(), pricing.cache_write_above)
+    } else {
+        rate(pricing.input, pricing.input_above)
+    };
     entry.tokens.input as f64 * rate(pricing.input, pricing.input_above)
+        + entry.tokens.cache_write as f64 * cache_write_rate
         + entry.tokens.cache_read as f64 * cache_read_rate
         + entry.tokens.output as f64 * rate(pricing.output, pricing.output_above)
 }
@@ -230,6 +233,29 @@ mod tests {
             cache_write_above: Some(7.5),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn codex_cache_writes_select_context_tiers_and_use_published_rates() {
+        let e = codex_entry(
+            "m",
+            TokenCounts {
+                input: 100_001,
+                cache_read: 50_000,
+                cache_write: 50_000,
+                output: 1_000,
+                ..Default::default()
+            },
+        );
+        // Full input is 200,001, so every class uses the above-threshold rate.
+        assert_eq!(cost_from_pricing(&e, &tiered_pricing()), 1_035_006);
+        let unpublished = ModelPricing {
+            cache_write: None,
+            cache_write_above: None,
+            ..tiered_pricing()
+        };
+        // No published write rate: retain the Codex input-rate fallback.
+        assert_eq!(cost_from_pricing(&e, &unpublished), 960_006);
     }
 
     #[test]
