@@ -314,6 +314,10 @@ impl MetricsDatabase {
             Err(GitAiError::SqliteError(ref error))
                 if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) =>
             {
+                // A failed VACUUM can leave rolled-back frames occupying the remaining disk space.
+                if let Err(checkpoint_error) = self.truncate_wal() {
+                    tracing::warn!(%checkpoint_error, "Could not reclaim metrics WAL space after failed compaction");
+                }
                 Err(GitAiError::Generic(format!(
                     "{error}. Free disk space and retry; retention deletions may already have been applied."
                 )))
@@ -324,6 +328,8 @@ impl MetricsDatabase {
 
     fn compact_and_checkpoint(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
         let pruned = self.prune_old_metrics(current_unix_ts(), retention_days)?;
+        // Publish retention before VACUUM can exhaust the space needed to checkpoint it.
+        self.truncate_wal()?;
         self.conn.pragma_update(None, "auto_vacuum", "FULL")?;
         #[cfg(feature = "test-support")]
         self.wait_at_compact_test_barrier()?;
@@ -335,6 +341,11 @@ impl MetricsDatabase {
         let restore = self.conn.pragma_update(None, "temp_store", temp_store);
         vacuum?;
         restore?;
+        self.truncate_wal()?;
+        Ok(pruned)
+    }
+
+    fn truncate_wal(&self) -> Result<(), GitAiError> {
         let busy: i64 = self
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -343,7 +354,7 @@ impl MetricsDatabase {
                 "Could not truncate the metrics WAL because another connection is using it. Retry when it is idle.".into(),
             ));
         }
-        Ok(pruned)
+        Ok(())
     }
 
     #[cfg(feature = "test-support")]

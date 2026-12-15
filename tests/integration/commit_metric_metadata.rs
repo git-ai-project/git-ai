@@ -293,6 +293,8 @@ fn metrics_db_compact_via_daemon_persists_events_submitted_during_maintenance() 
         std::thread::sleep(Duration::from_millis(10));
     }
 
+    assert_eq!(fs::metadata(format!("{source}-wal")).unwrap().len(), 0);
+
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
