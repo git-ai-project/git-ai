@@ -3946,6 +3946,7 @@ pub(super) fn previous_unmirrored_branch_tip(
     commit: Option<&str>,
 ) -> Option<String> {
     const RECORD_BYTE_LIMIT: u64 = 8192;
+    const MAX_BRANCH_MOVES: usize = 4;
 
     fn record_before_commit(path: &Path, base: &str, commit: Option<&str>) -> Option<ReflogRecord> {
         let end = fs::metadata(path).ok()?.len();
@@ -3974,16 +3975,40 @@ pub(super) fn previous_unmirrored_branch_tip(
         return None;
     }
     let branch_log = common_dir.join("logs").join(reference);
-    let branch = record_before_commit(&branch_log, base, commit)?;
-    if branch.new != base || branch.old == base || !valid_non_zero_oid(&branch.old) {
+    let mut branch = record_before_commit(&branch_log, base, commit)?;
+    if branch.new != base {
         return None;
     }
 
-    // A branch update from another worktree does not append to this worktree's HEAD log.
-    // Require its last observed HEAD to match the old tip before adopting a log.
+    // Updates from another worktree leave this worktree's HEAD log untouched.
+    // Follow only a short, contiguous branch reflog suffix back to that HEAD.
     let head_log = git_dir.join("logs").join("HEAD");
     let head = record_before_commit(&head_log, base, commit)?;
-    (head.new == branch.old).then_some(branch.old)
+    if head.new == base {
+        return None;
+    }
+    for move_index in 0..MAX_BRANCH_MOVES {
+        if branch.old == branch.new || !valid_non_zero_oid(&branch.old) {
+            return None;
+        }
+        if head.new == branch.old {
+            return Some(branch.old);
+        }
+        if move_index + 1 == MAX_BRANCH_MOVES {
+            break;
+        }
+        let previous = read_reflog_record_ending_at_with_limit(
+            &branch_log,
+            branch.start_offset,
+            RECORD_BYTE_LIMIT,
+        )
+        .ok()??;
+        if previous.new != branch.old {
+            return None;
+        }
+        branch = previous;
+    }
+    None
 }
 
 fn parse_reflog_line(line: &str, start_offset: u64, end_offset: u64) -> Option<ReflogRecord> {

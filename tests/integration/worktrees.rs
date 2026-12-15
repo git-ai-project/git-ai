@@ -497,9 +497,15 @@ fn cross_worktree_update_ref_preserves_working_log_after_status() {
     assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Status);
 }
 
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_across_successive_moves() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::FastForward);
+}
+
 enum AfterRefUpdate {
     Commit,
     Status,
+    FastForward,
 }
 
 fn assert_cross_worktree_update_ref_attribution(checkpoint_after_update: bool, fast_forward: bool) {
@@ -553,9 +559,21 @@ fn assert_cross_worktree_update_ref_attribution_with(
         .unwrap();
     repo.sync_daemon();
 
-    if matches!(after_update, AfterRefUpdate::Status) {
-        repo.git_ai_from_working_dir(&linked_wt, &["status", "--json"])
-            .unwrap();
+    match after_update {
+        AfterRefUpdate::Status => {
+            repo.git_ai_from_working_dir(&linked_wt, &["status", "--json"])
+                .unwrap();
+        }
+        AfterRefUpdate::FastForward => {
+            repo.git(&["commit", "--allow-empty", "-m", "second destination"])
+                .unwrap();
+            seed.assert_committed_lines(crate::lines!["seed".human()]);
+            let destination = repo.git(&["rev-parse", "HEAD"]).unwrap();
+            repo.git(&["update-ref", "refs/heads/feature", destination.trim()])
+                .unwrap();
+            repo.sync_daemon();
+        }
+        AfterRefUpdate::Commit => {}
     }
 
     if checkpoint_after_update {
