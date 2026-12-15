@@ -109,14 +109,19 @@ impl GitHubCopilotInstaller {
     }
 
     fn hook_event_keys(hooks: &Value) -> impl Iterator<Item = (&'static str, &'static str)> {
-        let use_legacy = TOOL_EVENTS.iter().any(|(_, legacy)| {
-            hooks[*legacy].as_array().is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|hook| !Self::is_github_copilot_checkpoint_hook(hook))
-            })
-        });
         TOOL_EVENTS.into_iter().map(move |(event, legacy)| {
+            let hook_counts = |key: &str| {
+                hooks[key].as_array().map_or((0, 0), |entries| {
+                    let managed = entries
+                        .iter()
+                        .filter(|hook| Self::is_github_copilot_checkpoint_hook(hook))
+                        .count();
+                    (managed, entries.len() - managed)
+                })
+            };
+            let (managed, user) = hook_counts(event);
+            let (legacy_managed, legacy_user) = hook_counts(legacy);
+            let use_legacy = legacy_user > 0 && (user == 0 || (managed == 0 && legacy_managed > 0));
             if use_legacy {
                 (legacy, event)
             } else {
@@ -616,15 +621,15 @@ mod tests {
             let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
                 .expect("valid json");
             let legacy_pre = content["hooks"]["PreToolUse"].as_array().unwrap();
-            let post = content["hooks"]["PostToolUse"].as_array().unwrap();
+            let post = content["hooks"]["postToolUse"].as_array().unwrap();
 
             assert_eq!(legacy_pre.len(), 2);
             assert_eq!(legacy_pre[0]["command"], "echo keep-me");
             assert_eq!(legacy_pre[1]["matcher"], "Edit|Write");
             assert!(content["hooks"].get("preToolUse").is_none());
             assert_eq!(post.len(), 1);
-            assert_eq!(post[0]["matcher"], "Edit|Write");
-            assert!(content["hooks"].get("postToolUse").is_none());
+            assert!(post[0].get("matcher").is_none());
+            assert!(content["hooks"].get("PostToolUse").is_none());
             for hook in [&legacy_pre[1], &post[0]] {
                 assert_eq!(hook["timeoutSec"], 15);
                 assert_eq!(
