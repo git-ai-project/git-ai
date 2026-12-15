@@ -2080,19 +2080,8 @@ impl RefCursor {
         &self,
         target: Option<&String>,
     ) -> Result<Option<String>, GitAiError> {
-        let target = target.map(String::as_str).unwrap_or("stash@{0}");
-        if is_valid_git_oid(target) {
-            return Ok(Some(target.to_string()));
-        }
-        if matches!(target, "stash" | "refs/stash") {
-            return self.resolve_stash_target_at_cursor(Some(&"stash@{0}".to_string()));
-        }
-        let Some(index) = target
-            .strip_prefix("stash@{")
-            .and_then(|value| value.strip_suffix('}'))
-            .and_then(|value| value.parse::<usize>().ok())
-        else {
-            return Ok(None);
+        let Some(index) = stash_target_index(target) else {
+            return Ok(target.filter(|value| is_valid_git_oid(value)).cloned());
         };
         if let Some(oid) = self.stash_stack.get(index) {
             return Ok(Some(oid.clone()));
@@ -4480,14 +4469,21 @@ fn stash_reflog_message_matches(reflog_message: &str, stash_message: &str) -> bo
 }
 
 fn stash_target_index(target: Option<&String>) -> Option<usize> {
-    let target = target.map(String::as_str).unwrap_or("stash@{0}");
+    let target = target.map(String::as_str).unwrap_or("stash");
     if matches!(target, "stash" | "refs/stash") {
         return Some(0);
     }
     target
         .strip_prefix("stash@{")
         .and_then(|value| value.strip_suffix('}'))
-        .and_then(|value| value.parse::<usize>().ok())
+        .or_else(|| {
+            target
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+                .then_some(target)
+        })?
+        .parse()
+        .ok()
 }
 
 fn rebase_command_args(cmd: &NormalizedCommand) -> Vec<String> {
