@@ -1,5 +1,7 @@
 use crate::authorship::authorship_log_serialization::AuthorshipLog;
-use crate::authorship::rewrite::{RewriteEvent, handle_rewrite_event};
+use crate::authorship::rewrite::{
+    MissingRenameProof, RewriteEvent, handle_rewrite_event, handle_squash_merge,
+};
 use crate::error::GitAiError;
 use crate::git::notes_api::{read_authorship_v3, read_note};
 use crate::git::refs::{
@@ -341,13 +343,14 @@ impl CiContext {
                     } else {
                         base_sha.to_string()
                     };
-                    handle_rewrite_event(
+                    // CI skips existing notes on retry. Don't lock in a partial
+                    // note if a remap can't be checked against the parent.
+                    handle_squash_merge(
                         &self.repo,
-                        RewriteEvent::SquashMerge {
-                            source_head: head_sha.to_string(),
-                            squash_commit: merge_commit_sha.to_string(),
-                            onto,
-                        },
+                        head_sha,
+                        merge_commit_sha,
+                        &onto,
+                        MissingRenameProof::FailForRetry,
                     )?;
                 }
                 println!("Rewrote authorship.");

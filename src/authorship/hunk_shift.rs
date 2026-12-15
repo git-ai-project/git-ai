@@ -75,6 +75,21 @@ fn build_preserved_segments(hunks: &[DiffHunk]) -> Vec<(u32, u32, i64)> {
     segments
 }
 
+/// Check for any surviving range without cloning entries or shifting them twice.
+pub(super) fn has_preserved_line(entries: &[AttestationEntry], hunks: &[DiffHunk]) -> bool {
+    let segments = build_preserved_segments(hunks);
+    entries.iter().flat_map(|e| &e.line_ranges).any(|r| {
+        let (start, end) = match *r {
+            LineRange::Single(line) => (line, line),
+            LineRange::Range(start, end) => (start, end),
+        };
+        let next = segments.partition_point(|&(_, last, _)| last < start);
+        segments
+            .get(next)
+            .is_some_and(|&(first, _, _)| first.max(start) <= end)
+    })
+}
+
 pub fn apply_hunk_shifts_to_attestation_entries(
     entries: &[AttestationEntry],
     hunks: &[DiffHunk],
