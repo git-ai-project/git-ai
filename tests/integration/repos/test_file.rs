@@ -198,17 +198,18 @@ impl<'a> TestFile<'a> {
 
     /// Helper function to check if an author string indicates AI authorship.
     /// Strips email (angle-bracket portion) before matching to avoid false positives
-    /// like "amp" inside "example.com".
+    /// like "amp" inside "example.com" or "pi" inside names like "Spike".
     fn is_ai_author_helper(author: &str) -> bool {
         let name_only = if let Some(bracket) = author.find('<') {
             &author[..bracket]
         } else {
             author
         };
-        let name_lower = name_only.to_lowercase();
-        AI_AUTHOR_NAMES
-            .iter()
-            .any(|&ai_name| name_lower.contains(ai_name))
+        let name_lower = name_only.trim().to_lowercase();
+        name_lower == "pi"
+            || AI_AUTHOR_NAMES
+                .iter()
+                .any(|&ai_name| name_lower.contains(ai_name))
     }
 
     /// Static version of parse_blame_line for use in from_existing_file

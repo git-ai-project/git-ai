@@ -20,9 +20,13 @@ impl PiInstaller {
             .join("git-ai.ts")
     }
 
-    fn generate_extension_content(binary_path: &Path) -> String {
-        let path_str = binary_path.display().to_string().replace('\\', "\\\\");
-        PI_EXTENSION_CONTENT.replace("__GIT_AI_BINARY_PATH__", &path_str)
+    pub fn generate_extension_content(binary_path: &Path) -> String {
+        let path_str = binary_path.display().to_string();
+        let js_literal = serde_json::to_string(&path_str)
+            .expect("serializing UTF-8 path string to JSON cannot fail")
+            .replace('\u{2028}', "\\u2028")
+            .replace('\u{2029}', "\\u2029");
+        PI_EXTENSION_CONTENT.replace("'__GIT_AI_BINARY_PATH__'", &js_literal)
     }
 }
 
@@ -158,7 +162,17 @@ mod tests {
         assert!(content.contains("tool_name"));
         assert!(content.contains("will_edit_filepaths"));
         assert!(content.contains("edited_filepaths"));
-        assert!(content.contains(r#"const GIT_AI_BIN = '/usr/local/bin/git-ai'"#));
+        assert!(content.contains(r#"const GIT_AI_BIN = "/usr/local/bin/git-ai""#));
+    }
+
+    #[test]
+    fn test_pi_extension_content_escapes_special_characters_in_binary_path() {
+        let content = PiInstaller::generate_extension_content(Path::new(
+            "/Users/O'Brien/\"quoted\"\r\n\\bin/git-ai",
+        ));
+        assert!(
+            content.contains(r#"const GIT_AI_BIN = "/Users/O'Brien/\"quoted\"\r\n\\bin/git-ai";"#)
+        );
     }
 
     #[test]
