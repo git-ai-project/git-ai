@@ -294,6 +294,30 @@ fn copilot_camelcase_install_hooks_migrates_only_managed_entries() {
 }
 
 #[test]
+fn copilot_install_refuses_to_overwrite_invalid_hook_configuration() {
+    let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    let dir = repo.test_home_path().join(".copilot/hooks");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("git-ai.json");
+    for content in [
+        r#"[1,2]"#,
+        r#"{"hooks":[1,2]}"#,
+        r#"{"hooks":{"preToolUse":{"custom":[1,2]}}}"#,
+        r#"{"hooks":{"PreToolUse":null}}"#,
+        r#"{"custom":{"foo":1,"\u0066oo":2},"hooks":{}}"#,
+    ] {
+        fs::write(&path, content).unwrap();
+        let stdout = repo.git_ai(&["install-hooks"]).unwrap();
+        assert!(
+            stdout.contains("GitHub Copilot: Hook check failed"),
+            "{stdout}"
+        );
+        repo.git_ai(&["uninstall-hooks"]).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), content);
+    }
+}
+
+#[test]
 fn copilot_uninstall_preserves_commands_with_custom_platform_overrides() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let dir = repo.test_home_path().join(".copilot/hooks");

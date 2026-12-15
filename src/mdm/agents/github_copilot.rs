@@ -6,7 +6,9 @@ use crate::mdm::utils::{
     settings_paths_for_products, should_process_settings_target, version_meets_requirement,
     write_atomic,
 };
+use jsonc_parser::{ast, parse_to_ast};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -79,6 +81,61 @@ impl GitHubCopilotInstaller {
                 cmd.as_str()
                     .is_some_and(Self::is_github_copilot_checkpoint_command)
             })
+    }
+
+    fn require_unique_keys(node: &ast::Value<'_>) -> Result<(), GitAiError> {
+        match node {
+            ast::Value::Object(object) => {
+                let mut keys = HashSet::new();
+                for property in &object.properties {
+                    if !keys.insert(property.name.as_str()) {
+                        return Err(GitAiError::Generic(format!(
+                            "Duplicate Copilot hook configuration key {:?}",
+                            property.name.as_str()
+                        )));
+                    }
+                    Self::require_unique_keys(&property.value)?;
+                }
+            }
+            ast::Value::Array(array) => {
+                for element in &array.elements {
+                    Self::require_unique_keys(element)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn parse_hook_file(content: &str) -> Result<Value, GitAiError> {
+        if content.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        let config: Value = serde_json::from_str(content)?;
+        let root = config.as_object().ok_or_else(|| {
+            GitAiError::Generic("Copilot hook configuration must be an object".into())
+        })?;
+        if let Some(hooks) = root.get("hooks") {
+            let hooks = hooks.as_object().ok_or_else(|| {
+                GitAiError::Generic("Copilot hooks field must be an object".into())
+            })?;
+            for event in TOOL_EVENTS
+                .into_iter()
+                .flat_map(|(event, legacy)| [event, legacy])
+            {
+                if hooks.get(event).is_some_and(|value| !value.is_array()) {
+                    return Err(GitAiError::Generic(format!(
+                        "Copilot hooks for {event} must be an array"
+                    )));
+                }
+            }
+        }
+        let ast = parse_to_ast(content, &Default::default(), &Default::default())
+            .map_err(|error| GitAiError::Generic(error.to_string()))?;
+        if let Some(node) = ast.value {
+            Self::require_unique_keys(&node)?;
+        }
+        Ok(config)
     }
 
     fn shell_quote_path(path: &str) -> String {
@@ -193,7 +250,7 @@ impl HookInstaller for GitHubCopilotInstaller {
         }
 
         let content = fs::read_to_string(&hooks_path)?;
-        let existing: Value = serde_json::from_str(&content).unwrap_or_else(|_| json!({}));
+        let existing = Self::parse_hook_file(&content)?;
 
         let desired_hook =
             Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_CHECKPOINT_CMD);
@@ -242,20 +299,12 @@ impl HookInstaller for GitHubCopilotInstaller {
             String::new()
         };
 
-        let existing: Value = if existing_content.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&existing_content)?
-        };
+        let existing = Self::parse_hook_file(&existing_content)?;
 
         let desired_hook =
             Self::checkpoint_hook(&params.binary_path, GITHUB_COPILOT_CHECKPOINT_CMD);
 
         let mut merged = existing.clone();
-        if !merged.is_object() {
-            merged = json!({});
-        }
-
         let mut hooks = merged["hooks"].as_object().cloned().unwrap_or_default();
         for (event, legacy) in TOOL_EVENTS {
             let mut migrated_hook = None;
@@ -349,7 +398,7 @@ impl HookInstaller for GitHubCopilotInstaller {
         }
 
         let existing_content = fs::read_to_string(&hooks_path)?;
-        let existing: Value = serde_json::from_str(&existing_content)?;
+        let existing = Self::parse_hook_file(&existing_content)?;
 
         let mut merged = existing.clone();
         let mut hooks_obj = match merged.get("hooks").cloned() {
@@ -658,7 +707,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_install_hooks_repairs_non_object_hooks_field() {
+    fn test_install_hooks_preserves_non_object_hooks_field() {
         with_temp_home(|home| {
             let hooks_path = home.join(".copilot").join("hooks").join("git-ai.json");
             fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
@@ -669,32 +718,17 @@ mod tests {
                 binary_path: test_binary_path(),
             };
 
-            let diff = installer.install_hooks(&params, false).unwrap();
-            assert!(diff.is_some());
-
-            let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
-                .expect("valid json");
-            assert_eq!(content.get("extra").and_then(|v| v.as_str()), Some("keep"));
-
-            let pre = content
-                .get("hooks")
-                .and_then(|h| h.get("preToolUse"))
-                .and_then(|v| v.as_array())
-                .unwrap();
-            let post = content
-                .get("hooks")
-                .and_then(|h| h.get("postToolUse"))
-                .and_then(|v| v.as_array())
-                .unwrap();
-
-            assert_eq!(pre.len(), 1);
-            assert_eq!(post.len(), 1);
+            assert!(installer.install_hooks(&params, false).is_err());
+            assert_eq!(
+                fs::read_to_string(&hooks_path).unwrap(),
+                r#"{"hooks":"invalid","extra":"keep"}"#
+            );
         });
     }
 
     #[test]
     #[serial]
-    fn test_install_hooks_repairs_non_object_root() {
+    fn test_install_hooks_preserves_non_object_root() {
         with_temp_home(|home| {
             let hooks_path = home.join(".copilot").join("hooks").join("git-ai.json");
             fs::create_dir_all(hooks_path.parent().unwrap()).unwrap();
@@ -705,15 +739,8 @@ mod tests {
                 binary_path: test_binary_path(),
             };
 
-            let diff = installer.install_hooks(&params, false).unwrap();
-            assert!(diff.is_some());
-
-            let content: Value = serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap())
-                .expect("valid json");
-            let hooks = content.get("hooks").and_then(|v| v.as_object());
-            assert!(hooks.is_some());
-            assert!(hooks.unwrap().contains_key("preToolUse"));
-            assert!(hooks.unwrap().contains_key("postToolUse"));
+            assert!(installer.install_hooks(&params, false).is_err());
+            assert_eq!(fs::read_to_string(&hooks_path).unwrap(), "[]");
         });
     }
 
