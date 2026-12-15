@@ -57,10 +57,7 @@ enum MetricsMaintenanceRequest {
         to_ts: Option<u32>,
         completion: oneshot::Sender<Result<usize, String>>,
     },
-    Compact {
-        retention_days: u32,
-        completion: oneshot::Sender<Result<usize, GitAiError>>,
-    },
+    Compact(oneshot::Sender<Result<(usize, u32), GitAiError>>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -242,10 +239,7 @@ const METRICS_PERSIST_DRAIN_DEADLINE: Duration = Duration::from_secs(10);
 /// Work items for the metrics persistence worker.
 enum MetricsPersistRequest {
     Store(Vec<MetricEvent>, Option<OwnedSemaphorePermit>),
-    Compact {
-        retention_days: u32,
-        completion: oneshot::Sender<Result<usize, GitAiError>>,
-    },
+    Compact(oneshot::Sender<Result<(usize, u32), GitAiError>>),
     /// Flush marker: when the ack fires, every `Store` enqueued before this
     /// marker has been written to SQLite.
     Flush(oneshot::Sender<()>),
@@ -274,13 +268,10 @@ impl MetricsPersistQueue {
         self.tx.send(MetricsPersistRequest::Flush(ack_tx)).is_ok() && ack_rx.await.is_ok()
     }
 
-    async fn compact(&self, retention_days: u32) -> Result<usize, GitAiError> {
+    async fn compact(&self) -> Result<(usize, u32), GitAiError> {
         let (tx, rx) = oneshot::channel();
         self.tx
-            .send(MetricsPersistRequest::Compact {
-                retention_days,
-                completion: tx,
-            })
+            .send(MetricsPersistRequest::Compact(tx))
             .map_err(|_| GitAiError::Generic("metrics persistence worker has stopped".into()))?;
         let result = rx
             .await
@@ -445,13 +436,10 @@ impl DaemonTelemetryWorkerHandle {
             .map_err(GitAiError::Generic)
     }
 
-    pub async fn compact_metrics(&self, retention_days: u32) -> Result<usize, GitAiError> {
+    pub async fn compact_metrics(&self) -> Result<(usize, u32), GitAiError> {
         let (tx, rx) = oneshot::channel();
         self.metrics_maintenance_tx
-            .send(MetricsMaintenanceRequest::Compact {
-                retention_days,
-                completion: tx,
-            })
+            .send(MetricsMaintenanceRequest::Compact(tx))
             .map_err(|_| GitAiError::Generic("telemetry worker has stopped".into()))?;
         rx.await
             .map_err(|_| GitAiError::Generic("metrics compaction was cancelled".into()))?
@@ -718,19 +706,15 @@ async fn metrics_persist_loop(
                     tracing::warn!(%e, "telemetry: failed to persist metrics locally");
                 }
             }
-            MetricsPersistRequest::Compact {
-                retention_days,
-                completion,
-            } => {
+            MetricsPersistRequest::Compact(completion) => {
                 compacting.store(true, Ordering::Release);
-                let result =
-                    tokio::task::spawn_blocking(move || compact_metrics_in_db(retention_days))
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(GitAiError::Generic(format!(
-                                "metrics compaction task panicked: {e}"
-                            )))
-                        });
+                let result = tokio::task::spawn_blocking(compact_metrics_in_db)
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(GitAiError::Generic(format!(
+                            "metrics compaction task panicked: {e}"
+                        )))
+                    });
                 compacting.store(false, Ordering::Release);
                 let _ = completion.send(result);
             }
@@ -810,8 +794,8 @@ async fn telemetry_flush_loop(
                         };
                         let _ = completion.send(result);
                     }
-                    MetricsMaintenanceRequest::Compact { retention_days, completion } => {
-                        let _ = completion.send(metrics_persist_queue.compact(retention_days).await);
+                    MetricsMaintenanceRequest::Compact(completion) => {
+                        let _ = completion.send(metrics_persist_queue.compact().await);
                     }
                 }
             }
@@ -909,12 +893,13 @@ fn reingest_metrics_in_db(from_ts: Option<u32>, to_ts: Option<u32>) -> Result<us
     db_lock.reingest_metrics(from_ts, to_ts)
 }
 
-fn compact_metrics_in_db(retention_days: u32) -> Result<usize, GitAiError> {
+fn compact_metrics_in_db() -> Result<(usize, u32), GitAiError> {
+    let retention_days = Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
     let db = MetricsDatabase::global()?;
     let mut db_lock = db
         .lock()
         .map_err(|_| GitAiError::Generic("metrics DB lock poisoned".to_string()))?;
-    db_lock.compact(retention_days)
+    Ok((db_lock.compact(retention_days)?, retention_days))
 }
 
 fn take_telemetry_flush_snapshot(

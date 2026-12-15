@@ -8644,14 +8644,20 @@ impl ActorDaemonCoordinator {
                     ))
                 }
             }
-            ControlRequest::CompactMetrics { retention_days: 0 } => Err(GitAiError::Generic(
-                "metrics retention days must be positive".into(),
-            )),
-            ControlRequest::CompactMetrics { retention_days } => {
+            ControlRequest::CompactMetrics => {
                 if let Some(worker) = &self.telemetry_worker {
-                    worker.compact_metrics(retention_days).await.map(|deleted| {
-                        ControlResponse::ok(None, Some(json!({ "deleted": deleted })))
-                    })
+                    worker
+                        .compact_metrics()
+                        .await
+                        .map(|(deleted, retention_days)| {
+                            ControlResponse::ok(
+                                None,
+                                Some(json!({
+                                    "deleted": deleted,
+                                    "retention_days": retention_days,
+                                })),
+                            )
+                        })
                 } else {
                     Err(GitAiError::Generic(
                         "telemetry worker is not available".into(),
@@ -11110,7 +11116,7 @@ fn checkpoint_control_response_timeout(
             Duration::from_secs(timeout_secs.saturating_add(5))
         }
         ControlRequest::ReingestMetrics { .. } => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
-        ControlRequest::CompactMetrics { .. } => Duration::from_secs(3600),
+        ControlRequest::CompactMetrics => Duration::from_secs(3600),
         ControlRequest::Shutdown => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
     }

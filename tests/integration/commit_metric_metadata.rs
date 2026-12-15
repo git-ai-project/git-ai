@@ -180,7 +180,7 @@ fn metrics_db_compact_applies_retention_to_legacy_db_and_preserves_note() {
 }
 
 #[test]
-fn metrics_db_compact_via_daemon_honors_cli_retention_override() {
+fn metrics_db_compact_via_daemon_uses_and_reports_daemon_retention() {
     let (_dir, source) = isolated_metrics_db_path();
     drop(
         git_ai::metrics::db::MetricsDatabase::open_at_path(std::path::Path::new(&source)).unwrap(),
@@ -192,14 +192,18 @@ fn metrics_db_compact_via_daemon_honors_cli_retention_override() {
     )
     .unwrap();
     drop(db);
-    let repo = TestRepo::new_with_daemon_env(&[("GIT_AI_TEST_METRICS_DB_PATH", &source)]);
+    let repo = TestRepo::new_with_daemon_env(&[
+        ("GIT_AI_TEST_METRICS_DB_PATH", &source),
+        ("GIT_AI_METRICS_RETENTION_DAYS", "730"),
+    ]);
     let output = repo
         .git_ai_with_env_without_pre_sync_for_test(
             &["metrics-db", "compact"],
-            &[("GIT_AI_METRICS_RETENTION_DAYS", "730")],
+            &[("GIT_AI_METRICS_RETENTION_DAYS", "365")],
         )
         .unwrap();
     assert!(output.contains("Deleted 0 expired event(s)."), "{output}");
+    assert!(output.contains("Retention: 730 days."), "{output}");
     let db = open_with_memory_limits(&source).unwrap();
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM metrics", [], |row| row

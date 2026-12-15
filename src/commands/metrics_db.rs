@@ -19,7 +19,7 @@ struct Args {
 enum Command {
     /// Apply configured retention and reclaim disk space in place
     #[command(
-        after_help = "The background service handles compaction if it is running.\n\
+        after_help = "The background service handles compaction using its own retention setting if it is running.\n\
         Events older than metrics_retention_days are deleted even if not uploaded.\n\
         VACUUM may need up to twice the database size in free disk space."
     )]
@@ -33,9 +33,12 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
     .unwrap_or_else(|error| error.exit());
     match args.command {
         Command::Compact => {
-            let pruned = compact()?;
+            let CompactResponse {
+                deleted,
+                retention_days,
+            } = compact()?;
             println!(
-                "Compacted metrics database and enabled auto-vacuum. Deleted {pruned} expired event(s)."
+                "Compacted metrics database and enabled auto-vacuum. Deleted {deleted} expired event(s). Retention: {retention_days} days."
             );
         }
     }
@@ -45,19 +48,23 @@ pub fn handle(args: &[String]) -> Result<(), GitAiError> {
 #[derive(Deserialize)]
 struct CompactResponse {
     deleted: usize,
+    retention_days: u32,
 }
 
-fn compact() -> Result<usize, GitAiError> {
-    let retention_days = Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
+fn compact() -> Result<CompactResponse, GitAiError> {
     let config = DaemonConfig::from_env_or_default_paths()?;
     if let Ok(_lock) = DaemonLock::acquire(&config.lock_path) {
-        return MetricsDatabase::compact_without_daemon(retention_days);
+        let retention_days =
+            Config::metrics_retention_days_for_prune().map_err(GitAiError::Generic)?;
+        let deleted = MetricsDatabase::compact_without_daemon(retention_days)?;
+        return Ok(CompactResponse {
+            deleted,
+            retention_days,
+        });
     }
 
-    let response = send_control_request(
-        &config.control_socket_path,
-        &ControlRequest::CompactMetrics { retention_days },
-    )?;
+    let response =
+        send_control_request(&config.control_socket_path, &ControlRequest::CompactMetrics)?;
     if !response.ok {
         let error = response.error.unwrap_or_else(|| "compaction failed".into());
         if error.contains("invalid control request") && error.contains("metrics.compact") {
@@ -69,8 +76,7 @@ fn compact() -> Result<usize, GitAiError> {
     }
     response
         .data
-        .and_then(|data| serde_json::from_value::<CompactResponse>(data).ok())
-        .map(|data| data.deleted)
+        .and_then(|data| serde_json::from_value(data).ok())
         .ok_or_else(|| {
             GitAiError::Generic("background service returned an invalid response".into())
         })
