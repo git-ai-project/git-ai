@@ -225,7 +225,6 @@ fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
             "--no-textconv",
             "--src-prefix=a/",
             "--dst-prefix=b/",
-            "--no-relative",
             "--no-color",
             "--diff-algorithm=default",
             "--indent-heuristic",
@@ -235,15 +234,9 @@ fn profile_options(profile: InternalGitProfile) -> &'static [&'static str] {
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
-            "--no-relative",
             "--no-renames",
         ],
-        InternalGitProfile::RawDiffParse => &[
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--no-relative",
-        ],
+        InternalGitProfile::RawDiffParse => &["--no-ext-diff", "--no-textconv", "--no-color"],
     }
 }
 
@@ -263,8 +256,12 @@ pub fn args_with_internal_git_profile(args: &[String], profile: InternalGitProfi
         return args;
     }
 
-    let mut out = Vec::with_capacity(args.len() + options.len());
-    out.extend(args[..=command_index].iter().cloned());
+    let mut out = Vec::with_capacity(args.len() + options.len() + 2);
+    out.extend(args[..command_index].iter().cloned());
+    // Git 2.22 lacks --no-relative. Override diff.relative after any caller config.
+    out.push("-c".to_string());
+    out.push("diff.relative=false".to_string());
+    out.push(args[command_index].clone());
     for option in options {
         if !args.iter().any(|arg| arg == option) {
             out.push((*option).to_string());
@@ -3498,7 +3495,6 @@ mod tests {
         assert!(rewritten.iter().any(|arg| arg == "--no-textconv"));
         assert!(rewritten.iter().any(|arg| arg == "--src-prefix=a/"));
         assert!(rewritten.iter().any(|arg| arg == "--dst-prefix=b/"));
-        assert!(rewritten.iter().any(|arg| arg == "--no-relative"));
         assert!(rewritten.iter().any(|arg| arg == "--no-color"));
         assert!(
             rewritten
@@ -3521,7 +3517,6 @@ mod tests {
         assert!(rewritten.iter().any(|arg| arg == "--no-ext-diff"));
         assert!(rewritten.iter().any(|arg| arg == "--no-textconv"));
         assert!(rewritten.iter().any(|arg| arg == "--no-color"));
-        assert!(rewritten.iter().any(|arg| arg == "--no-relative"));
         assert!(rewritten.iter().any(|arg| arg == "--no-renames"));
     }
 
@@ -3615,6 +3610,29 @@ mod tests {
     }
 
     #[test]
+    fn diff_profiles_override_relative_paths_on_git_2_22() {
+        let args = "-C src -c diff.relative=true diff --relative --relative=src/ -- --relative"
+            .split_whitespace()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let general = args_with_internal_git_profile(&args, InternalGitProfile::General);
+        assert_eq!(general, args);
+        for profile in [
+            InternalGitProfile::PatchParse,
+            InternalGitProfile::NumstatParse,
+            InternalGitProfile::RawDiffParse,
+        ] {
+            let rewritten = args_with_internal_git_profile(&args, profile);
+            assert_eq!(rewritten[..4], args[..4]);
+            assert_eq!(rewritten[4..7], ["-c", "diff.relative=false", "diff"]);
+            let separator = rewritten.iter().position(|arg| arg == "--").unwrap();
+            let options = &rewritten[7..separator];
+            assert!(!options.iter().any(|arg| arg.contains("relative")));
+            assert_eq!(rewritten[separator + 1..], ["--relative"]);
+        }
+    }
+
+    #[test]
     fn raw_diff_profile_keeps_rename_flags_untouched() {
         let args = vec![
             "diff".to_string(),
@@ -3629,6 +3647,5 @@ mod tests {
         assert!(rewritten.iter().any(|arg| arg == "--no-ext-diff"));
         assert!(rewritten.iter().any(|arg| arg == "--no-textconv"));
         assert!(rewritten.iter().any(|arg| arg == "--no-color"));
-        assert!(rewritten.iter().any(|arg| arg == "--no-relative"));
     }
 }

@@ -103,6 +103,25 @@ fn test_simple_additions_with_diff_relative_enabled() {
 }
 
 #[test]
+fn nested_commit_with_relative_diffs_records_sibling_edits() {
+    let repo = TestRepo::new();
+    configure_diff_settings(&repo, &[("diff.relative", "true")]);
+    let cwd = repo.path().join("src");
+    fs::create_dir(&cwd).unwrap();
+    fs::create_dir(repo.path().join("docs")).unwrap();
+    fs::write(cwd.join("edit.txt"), "local\n").unwrap();
+    fs::write(repo.path().join("docs/edit.txt"), "sibling\n").unwrap();
+    let checkpoint = ["checkpoint", "mock_ai", "edit.txt", "../docs/edit.txt"];
+    repo.git_ai_from_working_dir(&cwd, &checkpoint).unwrap();
+    repo.git_from_working_dir(&cwd, &["add", "-A"]).unwrap();
+    repo.commit_from_working_dir(&cwd, "Nested edits").unwrap();
+    repo.filename("src/edit.txt")
+        .assert_committed_lines(crate::lines!["local".ai()]);
+    repo.filename("docs/edit.txt")
+        .assert_committed_lines(crate::lines!["sibling".ai()]);
+}
+
+#[test]
 fn test_simple_additions_with_custom_diff_prefixes() {
     run_simple_additions_with_diff_settings(&[
         ("diff.srcPrefix", "SRC/"),
