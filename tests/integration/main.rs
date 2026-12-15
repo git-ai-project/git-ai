@@ -93,6 +93,7 @@ mod merge_rebase;
 mod metrics_retry_idle;
 mod multi_repo_workspace;
 mod non_utf8_files;
+mod note_filters;
 mod notes_merge_mixed_fanout;
 mod opencode;
 mod opencode_v2;
