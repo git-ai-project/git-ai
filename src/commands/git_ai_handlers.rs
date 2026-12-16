@@ -54,6 +54,7 @@ pub fn handle_git_ai(args: &[String]) {
             | "uninstall"
             | "uninstall-hooks"
             | "usage"
+            | "metrics-db"
     );
     if needs_daemon {
         use crate::daemon::telemetry_handle::{
@@ -191,6 +192,12 @@ pub fn handle_git_ai(args: &[String]) {
         }
         "flush-metrics-db" => {
             commands::flush_metrics_db::handle_flush_metrics_db(&args[1..]);
+        }
+        "metrics-db" => {
+            if let Err(error) = commands::metrics_db::handle(&args[1..]) {
+                eprintln!("metrics-db: {error}");
+                std::process::exit(1);
+            }
         }
         "reingest" => {
             commands::reingest::handle_reingest(&args[1..]);
@@ -391,6 +398,7 @@ fn print_help() {
     eprintln!("    --all                  Reingest all retained events");
     eprintln!("    --from <time> --to <time>  Reingest an RFC3339 [from, to) range");
     eprintln!("    --since <duration>      Reingest a recent s/m/h/d/w duration");
+    eprintln!("  metrics-db         Compact the local metrics database");
     eprintln!("  upgrade            Check for updates and install if available");
     eprintln!("    --force               Reinstall latest version even if already up to date");
     eprintln!("  fetch-notes [remote] Synchronously fetch AI authorship notes");

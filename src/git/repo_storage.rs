@@ -14,6 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 pub const MAX_CHECKPOINTS_JSONL_BYTES: u64 = 1024 * 1024 * 1024;
+const CHECKPOINTS_FILE: &str = "checkpoints.jsonl";
+const INITIAL_FILE: &str = "INITIAL";
 
 #[cfg(feature = "test-support")]
 const TEST_CHECKPOINTS_JSONL_MAX_BYTES_ENV: &str = "GIT_AI_TEST_CHECKPOINTS_JSONL_MAX_BYTES";
@@ -88,6 +90,12 @@ impl RepoStorage {
 
     pub fn has_working_log(&self, sha: &str) -> bool {
         self.working_logs.join(sha).exists()
+    }
+
+    pub(crate) fn has_working_log_data(&self, sha: &str) -> bool {
+        let dir = self.working_logs.join(sha);
+        fs::metadata(dir.join(CHECKPOINTS_FILE)).is_ok_and(|metadata| metadata.len() > 0)
+            || dir.join(INITIAL_FILE).is_file()
     }
 
     pub fn working_log_for_base_commit(
@@ -313,7 +321,7 @@ impl PersistedWorkingLog {
         canonical_workdir: PathBuf,
         dirty_files: Option<HashMap<String, Arc<str>>>,
     ) -> Self {
-        let initial_file = dir.join("INITIAL");
+        let initial_file = dir.join(INITIAL_FILE);
         Self {
             dir,
             base_commit: base_commit.to_string(),
@@ -360,7 +368,7 @@ impl PersistedWorkingLog {
     }
 
     pub fn checkpoints_file(&self) -> PathBuf {
-        self.dir.join("checkpoints.jsonl")
+        self.dir.join(CHECKPOINTS_FILE)
     }
 
     /* blob storage */

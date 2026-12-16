@@ -750,11 +750,21 @@ mod tests {
 
             let check = ClineInstaller.check_hooks(&params).unwrap();
             assert!(check.tool_installed);
-            assert!(check.hooks_installed);
+            assert_eq!(check.hooks_installed, !cfg!(windows));
             assert!(!check.hooks_up_to_date);
 
-            ClineInstaller.uninstall_hooks(&params, false).unwrap();
-            assert!(!ClineInstaller::hook_path(PRE_HOOK_NAME).exists());
+            let diff = ClineInstaller.uninstall_hooks(&params, false).unwrap();
+            let pre = ClineInstaller::hook_path(PRE_HOOK_NAME);
+            if cfg!(windows) {
+                // Hooks are unsupported: uninstall must leave both files untouched.
+                assert!(diff.is_none());
+                assert_eq!(
+                    fs::read_to_string(pre).unwrap(),
+                    ClineInstaller::generate_hook_script(&params.binary_path)
+                );
+            } else {
+                assert!(!pre.exists());
+            }
             assert_eq!(
                 fs::read_to_string(ClineInstaller::hook_path(POST_HOOK_NAME)).unwrap(),
                 "#!/bin/sh\necho 'user hook'\n"

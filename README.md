@@ -82,10 +82,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://usegitai.com
 - 🔒 **Secure Prompt Storage** — Git AI links each line of AI-code back to the prompt that generated it. These sessions are scanned and redacted, and saved outside of Git -- keeping repos lean, enabling fine-grained access control, and preventing PII or secrets from leaking. 
 - 🌐 **Git native and open standard** — Git AI built the [open standard](https://github.com/git-ai-project/git-ai/blob/main/specs/git_ai_standard_v3.0.0.md) for tracking AI-generated code with Git Notes.
 
-Want to learn more? 
-
-<a href="https://calendly.com/d/cxjh-z79-ktm/meeting-with-git-ai-authors" target="_blank"><img src="assets/docs/buttons/meet-the-maintainers.svg" alt="Meet the maintainers" height="40" /></a>
-
 ### Documentation  
 
 - [CI Actions](https://usegitai.com/docs/guides/ci-workflows) preserves attribution through Rebase and Merge & Square and Merge.
@@ -161,22 +157,6 @@ There are community plugins that display AI-attribution in popular IDEs, color-c
 
 <br clear="all" />
 
-## For teams and enterprises
-
-<a href="https://calendly.com/d/cxjh-z79-ktm/meeting-with-git-ai-authors" target="_blank"><img src="assets/docs/buttons/get-early-access.svg" alt="Get early access" height="40" /></a>
-
-We built Git AI for Teams to make it easy to roll out Git AI across your organization. Just connect GitHub, GitLab, Bitbucket, or Azure DevOps and get aggregate insights across all your repositories, plus the full trace of every agent session—from prompt all the way to production.
-
-- See how much AI-code makes it all the way to production
-- Measure **% AI** and token cost by Pull Request, Repo, Team, and Contributor
-- Measure and improve agent autonomy and token efficiency
-- Measure AI-code durability and how much rework AI-code requires before and after deployment
-- Tie incidents back to AI-sessions
-- Save prompts behind every generated hunk of code for harness engineering and code review
-
-<img width="1229" height="783" alt="Screenshot 2026-07-29 at 3 48 26 PM" src="https://github.com/user-attachments/assets/be4d5c3b-b37f-48d9-9e9e-69808c94a0f8" />
-
-
 ## FAQs
 
 #### How does it work?
@@ -209,7 +189,7 @@ Hundreds of engineering teams (including many in the Fortune 100) use Git AI to 
 The CLI accurately attributes AI code on every commit. The teams version adds a secure prompt store and joins in data from across the SDLC — tying token spend to individual Pull Requests, calculating % AI by PR, team, and repo, and connecting signals like amount of rework during code review, and even tying incidents back to the AI session that caused them. Self-host it or run it in our cloud: connect your SCM and get aggregate stats across thousands of repos plus full observability into everything your coding agents do.
 
 #### Who built this?
-[Aidan](https://github.com/acunniffe) and [Sasha](https://github.com/svarlamov) — say hi in [Discord](https://discord.gg/XJStYvkb5U) or set up a [Meet the maintainers call](https://calendly.com/d/cxjh-z79-ktm/meeting-with-git-ai-authors).
+[Aidan](https://github.com/acunniffe) and [Sasha](https://github.com/svarlamov)
 
 #### What are the capabilities and known limitations?
 Git AI provides line-level attribution for AI-generated code - whether it is written with an edit tool or a bash command. When a Git rewrite operation is run (`rebase`, `stash`, `squash --merge`, etc) Git AI will move and merge attributions so nothing is lost. 
@@ -251,16 +231,6 @@ Git Rewrite Operations:
 | `git mv`                                                        | ❌      | Renames are not yet tracked; attribution does not follow the moved file.     |
 | `git filter-branch` / `git filter-repo`                        | ❌      | Bulk history rewrites are not tracked.                                        |
 | `git replace`                                                  | ❌      | Object replacements are not tracked.                                         |
-
-
-GitHub, GitLab, Bitbucket, Azure DevOps:
-
-| Capability                                                      | Status | Notes                                                                        |
-| --------------------------------------------------------------- | ------ | ---------------------------------------------------------------------------- |
-| Squash and Merge                                                | ✅      | Requires [Git AI for Teams](https://calendly.com/d/cxjh-z79-ktm/meeting-with-git-ai-authors) or [Open Source CI Actions](https://usegitai.com/docs/guides/ci-workflows) to preserve attribution. |
-| Rebase and Merge                                                | ✅      | Requires [Git AI for Teams](https://calendly.com/d/cxjh-z79-ktm/meeting-with-git-ai-authors) or [Open Source CI Actions](https://usegitai.com/docs/guides/ci-workflows) to preserve attribution. |
-
-
 
 
 ## License

@@ -1,3 +1,4 @@
+use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
 use std::fs;
 
@@ -13,6 +14,65 @@ fn extract_json(output: &str) -> serde_json::Value {
         }
     }
     panic!("no valid JSON object found in output:\n{}", output);
+}
+
+#[test]
+fn fetch_notes_preserves_unpublished_notes_with_mirrored_refspec() {
+    check_mirrored_notes_refspec(false);
+}
+
+#[test]
+fn push_preserves_unpublished_notes_with_mirrored_refspec() {
+    check_mirrored_notes_refspec(true);
+}
+
+fn check_mirrored_notes_refspec(push: bool) {
+    let (local, upstream) = TestRepo::new_with_remote();
+    let mut shared = local.filename("shared.txt");
+    shared.set_contents(vec!["remote edit".ai()]);
+    let remote_sha = local.stage_all_and_commit("remote").unwrap().commit_sha;
+    shared.assert_committed_lines(vec!["remote edit".ai()]);
+    let remote_note = local.read_authorship_note(&remote_sha).unwrap();
+    local
+        .git_og(&["push", "origin", "HEAD", "refs/notes/ai"])
+        .unwrap();
+    // Start a separate notes history so each side has a note the other lacks.
+    local
+        .git_og(&["update-ref", "-d", "refs/notes/ai"])
+        .unwrap();
+
+    let mut private = local.filename("private.txt");
+    private.set_contents(vec!["local edit".ai()]);
+    let local_sha = local.stage_all_and_commit("local").unwrap().commit_sha;
+    private.assert_committed_lines(vec!["local edit".ai()]);
+    let local_note = local.read_authorship_note(&local_sha).unwrap();
+    assert!(local.read_authorship_note(&remote_sha).is_none());
+    local
+        .git_og(&[
+            "config",
+            "--add",
+            "remote.origin.fetch",
+            "+refs/notes/*:refs/notes/*",
+        ])
+        .unwrap();
+
+    if push {
+        // The daemon fetches and merges remote notes after the branch push.
+        local.git(&["push", "origin", "HEAD"]).unwrap();
+    } else {
+        local.git_ai(&["fetch-notes", "origin"]).unwrap();
+    }
+    for (sha, note) in [(&local_sha, &local_note), (&remote_sha, &remote_note)] {
+        if push {
+            assert_eq!(
+                local
+                    .read_authorship_note_in_git_dir(upstream.path(), sha)
+                    .as_ref(),
+                Some(note)
+            );
+        }
+        assert_eq!(local.read_authorship_note(sha).as_ref(), Some(note));
+    }
 }
 
 #[test]

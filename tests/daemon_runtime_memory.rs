@@ -1,3 +1,10 @@
+// Keep the wall-clock throughput guard in its own Cargo target, serialized
+// with the other daemon workloads so concurrent integration tests cannot
+// contend for the same runner during the timed checkpoint.
+#[macro_use]
+#[path = "integration/repos/mod.rs"]
+mod repos;
+
 use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::TestRepo;
 use std::fs;
@@ -9,6 +16,7 @@ fn runtime_build_count(path: &std::path::Path) -> usize {
 
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 #[test]
+#[serial_test::serial]
 fn daemon_limits_glibc_allocator_arenas() {
     let temp = tempfile::tempdir().unwrap();
     let allocator_policy_log = temp.path().join("allocator-policy.log");
@@ -28,8 +36,13 @@ fn daemon_limits_glibc_allocator_arenas() {
 }
 
 #[test]
+#[serial_test::serial]
 fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
-    const FILE_COUNT: usize = 12;
+    // Amortize fixed CLI startup and sync delays on loaded runners. With
+    // four helpers the injected work takes 2.4s; two already use the full
+    // 4.8s budget before overhead, so a two-worker regression still fails.
+    const FILE_COUNT: usize = 48;
+    const BLAME_CHECKS: usize = 12;
     const FILE_WORK_MILLIS: u64 = 200;
     const MIN_FILES_PER_SECOND: f64 = 10.0;
 
@@ -46,7 +59,7 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
         fs::write(repo.path().join(filename), "base\n").unwrap();
     }
     repo.stage_all_and_commit("throughput base").unwrap();
-    for filename in &filenames {
+    for filename in filenames.iter().take(BLAME_CHECKS) {
         repo.filename(filename)
             .assert_committed_lines(lines!["base".unattributed_human()]);
     }
@@ -81,8 +94,10 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
          ({FILE_COUNT} files in {elapsed:?}, minimum {MIN_FILES_PER_SECOND:.1} files/s)"
     );
 
-    repo.stage_all_and_commit("throughput checkpoint").unwrap();
-    for (index, filename) in filenames.iter().enumerate() {
+    let commit = repo.stage_all_and_commit("throughput checkpoint").unwrap();
+    assert_eq!(commit.authorship_log.attestations.len(), FILE_COUNT);
+    // Check the full batch above without adding per-file blame processes.
+    for (index, filename) in filenames.iter().take(BLAME_CHECKS).enumerate() {
         repo.filename(filename).assert_committed_lines(lines![
             "base".unattributed_human(),
             format!("AI throughput line {index}").ai(),
@@ -91,6 +106,7 @@ fn bounded_helper_pool_sustains_multifile_checkpoint_throughput() {
 }
 
 #[test]
+#[serial_test::serial]
 fn repeated_agent_commits_reuse_the_daemon_helper_runtime() {
     let temp = tempfile::tempdir().unwrap();
     let runtime_build_log = temp.path().join("runtime-builds.log");

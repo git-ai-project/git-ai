@@ -125,7 +125,8 @@ jobs:
           node-version: '22'
 
       - name: Install Graphite CLI
-        run: npm install -g @withgraphite/graphite-cli@stable
+        # 1.8.7's bundled Windows executable fails to load its V8 snapshot.
+        run: npm install -g @withgraphite/graphite-cli@${{ runner.os == 'Windows' && '1.8.6' || 'stable' }}
 
       - name: Install Task
         uses: go-task/setup-task@01a4adf9db2d14c1de7a560f09170b6e0df736aa # v2
@@ -253,7 +254,7 @@ jobs:
 
           $mode = $env:MATRIX_MODE
           if ($mode -eq "windows-core") {
-            $testTargets = @("--lib", "--bins")
+            $testTargets = @("--no-fail-fast", "--lib", "--bins")
             Get-ChildItem -Path "tests" -Filter "*.rs" -File |
               Sort-Object Name |
               ForEach-Object {
@@ -261,8 +262,10 @@ jobs:
               }
 
             task test CARGO_TEST_ARGS="$($testTargets -join ' ')" TEST_THREADS="$env:MATRIX_TEST_THREADS"
-            task test CARGO_TEST_ARGS="--doc" TEST_THREADS="$MATRIX_TEST_THREADS"
-            exit 0
+            $coreExit = $LASTEXITCODE
+            task test CARGO_TEST_ARGS="--doc" TEST_THREADS="$env:MATRIX_TEST_THREADS"
+            if ($coreExit -ne 0) { exit $coreExit }
+            exit $LASTEXITCODE
           }
 
           if ($mode -ne "windows-integration") {

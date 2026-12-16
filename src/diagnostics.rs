@@ -1455,8 +1455,9 @@ mod tests {
     #[test]
     fn test_run_logged_command_with_timeout_reports_partial_output() {
         let (program, args) = stdout_stderr_sleep_command();
-        let record =
-            run_logged_command_with_timeout(program, &args, None, Duration::from_millis(300));
+        // Allow powershell.exe to start and write both streams on busy CI runners.
+        let timeout = Duration::from_millis(if cfg!(windows) { 5_000 } else { 300 });
+        let record = run_logged_command_with_timeout(program, &args, None, timeout);
 
         assert!(record.timed_out, "{record:?}");
         assert_eq!(record.stdout, "out");

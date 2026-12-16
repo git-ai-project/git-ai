@@ -134,6 +134,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn test_pi_extension_output_path() {
         assert_eq!(
             PiInstaller::extension_path(),

@@ -3,6 +3,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/"
     target-branch: "main"
+    open-pull-requests-limit: 0
     schedule:
       interval: "weekly"
     # Wait for new releases to age before proposing them, so a compromised
@@ -15,6 +16,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/agent-support/vscode"
     target-branch: "main"
+    open-pull-requests-limit: 0
     schedule:
       interval: "weekly"
     # Wait for new releases to age before proposing them, so a compromised
@@ -27,6 +29,7 @@ updates:
   - package-ecosystem: "npm"
     directory: "/agent-support/opencode"
     target-branch: "main"
+    open-pull-requests-limit: 0
     schedule:
       interval: "weekly"
     # Wait for new releases to age before proposing them, so a compromised
@@ -39,6 +42,7 @@ updates:
   - package-ecosystem: "gradle"
     directory: "/agent-support/intellij"
     target-branch: "main"
+    open-pull-requests-limit: 0
     schedule:
       interval: "weekly"
     # Wait for new releases to age before proposing them, so a compromised
@@ -51,6 +55,7 @@ updates:
   - package-ecosystem: "github-actions"
     directory: "/"
     target-branch: "main"
+    open-pull-requests-limit: 0
     schedule:
       interval: "weekly"
     # Wait for new releases to age before proposing them, so a compromised
