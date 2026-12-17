@@ -18,6 +18,7 @@ pub struct PendingTraceCommand {
     pub raw_argv: Vec<String>,
     pub root_cmd_name: Option<String>,
     pub observed_child_commands: Vec<String>,
+    pub saw_nested_trace: bool,
     pub invocation_worktree: Option<PathBuf>,
     pub worktree: Option<PathBuf>,
     pub family_key: Option<FamilyKey>,
@@ -265,6 +266,12 @@ impl<B: GitBackend> TraceNormalizer<B> {
         if self.is_completed_root(&root_sid) {
             return Ok(None);
         }
+        // A read-only child's cmd_name may have been filtered at ingress.
+        if sid != root_sid
+            && let Some(root) = self.state.pending.get_mut(&root_sid)
+        {
+            root.saw_nested_trace = true;
+        }
         let ts = payload_timestamp_ns(payload)?;
 
         match event {
@@ -324,6 +331,7 @@ impl<B: GitBackend> TraceNormalizer<B> {
             raw_argv,
             root_cmd_name: None,
             observed_child_commands: Vec::new(),
+            saw_nested_trace: false,
             invocation_worktree: worktree.clone(),
             worktree,
             family_key,

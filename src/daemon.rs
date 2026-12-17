@@ -827,6 +827,38 @@ fn trace_invocation_command_args(primary_command: Option<&str>, argv: &[String])
         .unwrap_or_default()
 }
 
+// Check the completed root so aliases and nested Git retain their normal handling.
+fn is_read_only_poll(cmd: &crate::daemon::domain::NormalizedCommand) -> bool {
+    let primary = cmd.primary_command.as_deref();
+    if !matches!(primary, Some("config" | "reflog"))
+        || !cmd.observed_child_commands.is_empty()
+        || !cmd.ref_changes.is_empty()
+    {
+        return false;
+    }
+    let args = match trace_invocation_args(&cmd.raw_argv) {
+        [flag, _, args @ ..] if flag == "-C" => args,
+        args => args,
+    };
+    match (primary, cmd.exit_code, args) {
+        (Some("config"), 0 | 1, [name, action, key]) => {
+            use gix_config::{AsKey, parse::section};
+            name == "config"
+                && action == "--get"
+                && !key.starts_with('-')
+                && !key.is_empty()
+                // --get returns 1 for both missing and malformed keys.
+                && (cmd.exit_code == 0 || key.try_as_key().is_some_and(|key| {
+                    section::Name::try_from(key.section_name).is_ok()
+                        && section::ValueName::try_from(key.value_name).is_ok()
+                        && key.subsection_name.is_none_or(section::header::is_valid_subsection)
+                }))
+        }
+        (Some("reflog"), 0, [name, action]) => name == "reflog" && action == "show",
+        _ => false,
+    }
+}
+
 fn matches_any_pathspec(file: &str, pathspecs: &[String]) -> bool {
     pathspecs.iter().any(|pathspec| {
         file == pathspec
@@ -1118,6 +1150,7 @@ fn apply_checkpoint_side_effect(mut request: CheckpointRequest) -> Result<(), Gi
         return Ok(());
     };
 
+    recover_cross_worktree_working_log(&repo, &resolved.base_commit, None)?;
     crate::daemon::checkpoint::execute_resolved_checkpoint_from_daemon(
         &repo,
         &author,
@@ -1418,16 +1451,6 @@ fn apply_clone_notes_sync_side_effect(worktree: &str) -> Result<(), GitAiError> 
     Ok(())
 }
 
-fn apply_pull_fast_forward_working_log_side_effect(
-    worktree: &str,
-    old_head: &str,
-    new_head: &str,
-) -> Result<(), GitAiError> {
-    let repo = find_repository_in_path(worktree)?;
-    repo.storage.rename_working_log(old_head, new_head)?;
-    Ok(())
-}
-
 fn remove_working_log_attributions_for_pathspecs(
     repository: &Repository,
     head: &str,
@@ -1600,6 +1623,28 @@ fn is_ancestor_commit(repository: &Repository, ancestor: &str, descendant: &str)
     args.push(ancestor.to_string());
     args.push(descendant.to_string());
     crate::git::repository::exec_git(&args).is_ok()
+}
+
+fn recover_cross_worktree_working_log(
+    repo: &Repository,
+    base: &str,
+    commit: Option<&str>,
+) -> Result<(), GitAiError> {
+    if !is_valid_oid(base) || is_zero_oid(base) || repo.storage.has_working_log_data(base) {
+        return Ok(());
+    }
+    if let Some(tips) =
+        ref_cursor::unmirrored_branch_tips(repo.path(), repo.common_dir(), base, commit)
+        && let Some(old) = tips.last()
+        && repo.storage.has_working_log_data(old)
+        && tips
+            .windows(2)
+            .rev()
+            .all(|pair| is_ancestor_commit(repo, &pair[1], &pair[0]))
+    {
+        repo.storage.rename_working_log(old, base)?;
+    }
+    Ok(())
 }
 
 fn repo_is_ancestor(
@@ -7872,6 +7917,13 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             run_blocking_side_effect(|| {
+                                if let Some(base) = base_opt.as_deref() {
+                                    recover_cross_worktree_working_log(
+                                        &repo,
+                                        base,
+                                        Some(new_head),
+                                    )?;
+                                }
                                 crate::authorship::post_commit::post_commit_from_working_log_with_recovery_timestamps(
                                     &repo,
                                     base_opt.clone(),
@@ -7939,6 +7991,11 @@ impl ActorDaemonCoordinator {
                             // and may briefly wait for transcript recovery. Mark it as blocking
                             // so the transcript worker can process the recovery sweep promptly.
                             let amend_result = run_blocking_side_effect(|| {
+                                recover_cross_worktree_working_log(
+                                    &repo,
+                                    old_head,
+                                    Some(new_head),
+                                )?;
                                 crate::authorship::post_commit::post_commit_amend_with_recovery_timestamps_detailed(
                                     &repo,
                                     old_head,
@@ -7979,25 +8036,24 @@ impl ActorDaemonCoordinator {
                                     crate::authorship::rewrite_reset::reconstruct_working_log_after_backward_reset(
                                         &repo, old_head, new_head,
                                     )?;
-                                } else if is_ancestor_commit(&repo, old_head, new_head) {
-                                    // Forward reset (e.g. syncing onto a newer upstream
-                                    // commit): carry the working log to the new base,
-                                    // matching the pull fast-forward side effect.
+                                } else {
                                     repo.storage.rename_working_log(old_head, new_head)?;
-                                } else if !lite_mode {
-                                    let outcome =
-                                        crate::authorship::rewrite::handle_rewrite_event_with_metrics(
-                                        &repo,
-                                        crate::authorship::rewrite::RewriteEvent::NonFastForward {
-                                            old_tip: old_head.to_string(),
-                                            new_tip: new_head.to_string(),
-                                            onto: None,
-                                        },
-                                    )?;
-                                    crate::daemon::rewrite_metrics::spawn_rewrite_commit_metrics(
-                                        &repo,
-                                        outcome.metric_commits,
-                                    );
+                                    if !lite_mode && !is_ancestor_commit(&repo, old_head, new_head)
+                                    {
+                                        let outcome =
+                                            crate::authorship::rewrite::handle_rewrite_event_with_metrics(
+                                                &repo,
+                                                crate::authorship::rewrite::RewriteEvent::NonFastForward {
+                                                    old_tip: old_head.to_string(),
+                                                    new_tip: new_head.to_string(),
+                                                    onto: None,
+                                                },
+                                            )?;
+                                        crate::daemon::rewrite_metrics::spawn_rewrite_commit_metrics(
+                                            &repo,
+                                            outcome.metric_commits,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -8023,16 +8079,14 @@ impl ActorDaemonCoordinator {
             apply_checkout_switch_working_log_side_effect(cmd)?;
         }
 
-        if saw_pull_event && let Some(worktree) = cmd.worktree.as_ref() {
+        if (saw_pull_event || applied.merge_fast_forward)
+            && let Some(worktree) = cmd.worktree.as_ref()
+        {
             let (old_head, new_head) = Self::resolve_heads_for_command(cmd);
             if !old_head.is_empty() && !new_head.is_empty() && old_head != new_head {
                 let repo = find_repository_in_path(&worktree.to_string_lossy())?;
-                if repo_is_ancestor(&repo, &old_head, &new_head) {
-                    apply_pull_fast_forward_working_log_side_effect(
-                        &worktree.to_string_lossy(),
-                        &old_head,
-                        &new_head,
-                    )?;
+                if applied.merge_fast_forward || repo_is_ancestor(&repo, &old_head, &new_head) {
+                    repo.storage.rename_working_log(&old_head, &new_head)?;
                 }
             }
         }
@@ -8164,9 +8218,14 @@ impl ActorDaemonCoordinator {
                 .unwrap_or_default(),
             payload_root_sid.as_deref().unwrap_or_default(),
         );
-        let emitted = {
+        let (emitted, standalone) = {
             let mut normalizer = self.normalizer.lock().await;
-            normalizer.ingest_payload(&payload)
+            let standalone = terminal
+                && payload_root_sid
+                    .as_ref()
+                    .and_then(|sid| normalizer.state().pending.get(sid))
+                    .is_some_and(|root| !root.saw_nested_trace);
+            (normalizer.ingest_payload(&payload), standalone)
         };
         let command = match emitted {
             Ok(Some(command)) => command,
@@ -8184,7 +8243,7 @@ impl ActorDaemonCoordinator {
         };
         let root_sid = command.root_sid.clone();
 
-        let sequenced = self.sequence_emitted_command(command).await;
+        let sequenced = self.sequence_emitted_command(command, standalone).await;
         let fenced = self.clear_trace_root_tracking(&root_sid)?;
         self.schedule_ready_family_drains_after_root_cleared(fenced);
         // The family that gained the entry (coalesced: a drain already
@@ -8201,6 +8260,7 @@ impl ActorDaemonCoordinator {
     async fn sequence_emitted_command(
         self: &Arc<Self>,
         command: crate::daemon::domain::NormalizedCommand,
+        standalone: bool,
     ) -> Result<Option<String>, GitAiError> {
         if let Some(family) = command.family_key.as_ref().map(|family| family.0.clone())
             && Self::trace_invocation_participates_in_family_sequencer(
@@ -8219,6 +8279,11 @@ impl ActorDaemonCoordinator {
         }
 
         let applied = self.coordinator.route_command(command).await?;
+        // Routing registers the family for untraced commit recovery. Keep its
+        // first completion, but don't queue more idle passes behind a write.
+        if standalone && applied.seq > 1 && is_read_only_poll(&applied.command) {
+            return Ok(None);
+        }
         let Some(family) = applied.command.family_key.as_ref().map(|key| key.0.clone()) else {
             return Ok(None);
         };
@@ -8641,6 +8706,26 @@ impl ActorDaemonCoordinator {
                 } else {
                     Err(GitAiError::Generic(
                         "telemetry worker is not available".to_string(),
+                    ))
+                }
+            }
+            ControlRequest::CompactMetrics => {
+                if let Some(worker) = &self.telemetry_worker {
+                    worker
+                        .compact_metrics()
+                        .await
+                        .map(|(deleted, retention_days)| {
+                            ControlResponse::ok(
+                                None,
+                                Some(json!({
+                                    "deleted": deleted,
+                                    "retention_days": retention_days,
+                                })),
+                            )
+                        })
+                } else {
+                    Err(GitAiError::Generic(
+                        "telemetry worker is not available".into(),
                     ))
                 }
             }
@@ -11096,6 +11181,7 @@ fn checkpoint_control_response_timeout(
             Duration::from_secs(timeout_secs.saturating_add(5))
         }
         ControlRequest::ReingestMetrics { .. } => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
+        ControlRequest::CompactMetrics => Duration::from_secs(3600),
         ControlRequest::Shutdown => DAEMON_CHECKPOINT_RESPONSE_TIMEOUT,
         _ => DAEMON_CONTROL_RESPONSE_TIMEOUT,
     }

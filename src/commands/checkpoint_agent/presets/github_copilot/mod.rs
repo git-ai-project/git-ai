@@ -11,39 +11,62 @@ pub struct GithubCopilotPreset;
 
 impl AgentPreset for GithubCopilotPreset {
     fn parse(&self, hook_input: &str, trace_id: &str) -> Result<Vec<ParsedHookEvent>, GitAiError> {
-        let data: serde_json::Value = serde_json::from_str(hook_input)
+        let mut data: serde_json::Value = serde_json::from_str(hook_input)
             .map_err(|e| GitAiError::PresetError(format!("Invalid JSON in hook_input: {}", e)))?;
 
-        let hook_event_name =
-            parse::optional_str_multi(&data, &["hook_event_name", "hookEventName"])
-                .unwrap_or("after_edit");
-
-        if hook_event_name == "before_edit" || hook_event_name == "after_edit" {
-            return ide::parse_legacy_extension_hooks(&data, hook_event_name, trace_id);
-        }
-
-        if hook_event_name == "PreToolUse" || hook_event_name == "PostToolUse" {
-            let has_transcript_path = parse::optional_str_multi(
-                &data,
-                &[
-                    "transcript_path",
-                    "transcriptPath",
-                    "chat_session_path",
-                    "chatSessionPath",
-                ],
-            )
-            .is_some();
-
-            if !has_transcript_path {
-                return cli::parse_cli_hooks(&data, hook_event_name, trace_id);
+        let hook_event_name = match parse::optional_str_multi(
+            &data,
+            &["hook_event_name", "hookEventName"],
+        ) {
+            Some("preToolUse" | "PreToolUse") => "PreToolUse",
+            Some("postToolUse" | "PostToolUse") => "PostToolUse",
+            Some(name @ ("before_edit" | "after_edit")) => {
+                return ide::parse_legacy_extension_hooks(&data, name, trace_id);
             }
-            return ide::parse_vscode_native_hooks(&data, hook_event_name, trace_id);
+            Some(name) => {
+                return Err(GitAiError::PresetError(format!(
+                    "Invalid hook_event_name: {}. Expected one of 'before_edit', 'after_edit', 'preToolUse', 'postToolUse', 'PreToolUse', or 'PostToolUse'",
+                    name
+                )));
+            }
+            // Native Copilot payloads omit the event name; only postToolUse has a result.
+            None if data.get("toolArgs").is_some() => {
+                if data.get("toolResult").is_some() {
+                    "PostToolUse"
+                } else {
+                    "PreToolUse"
+                }
+            }
+            None => return ide::parse_legacy_extension_hooks(&data, "after_edit", trace_id),
+        };
+
+        if data.get("tool_input").is_none()
+            && data.get("toolInput").is_none()
+            && let Some(args) = data.get("toolArgs")
+        {
+            let args = args
+                .as_str()
+                .and_then(|text| serde_json::from_str(text).ok())
+                .unwrap_or_else(|| args.clone());
+            data["tool_input"] = args;
         }
 
-        Err(GitAiError::PresetError(format!(
-            "Invalid hook_event_name: {}. Expected one of 'before_edit', 'after_edit', 'PreToolUse', or 'PostToolUse'",
-            hook_event_name
-        )))
+        let has_transcript_path = parse::optional_str_multi(
+            &data,
+            &[
+                "transcript_path",
+                "transcriptPath",
+                "chat_session_path",
+                "chatSessionPath",
+            ],
+        )
+        .is_some();
+
+        if has_transcript_path {
+            ide::parse_vscode_native_hooks(&data, hook_event_name, trace_id)
+        } else {
+            cli::parse_cli_hooks(&data, hook_event_name, trace_id)
+        }
     }
 }
 
