@@ -28,6 +28,16 @@ pub fn str_or_default_multi<'a>(data: &'a Value, keys: &[&str], default: &'a str
         .unwrap_or(default)
 }
 
+/// Drop a leading `provider/` segment from a model name
+/// (`anthropic/claude-x` -> `claude-x`). A name with nothing after the last
+/// `/` stays as given.
+pub fn strip_provider_prefix(model: &str) -> String {
+    match model.rsplit_once('/') {
+        Some((_, name)) if !name.is_empty() => name.to_string(),
+        _ => model.to_string(),
+    }
+}
+
 pub fn required_file_stem(data: &Value, path_key: &str) -> Result<String, GitAiError> {
     let path_str = required_str(data, path_key)?;
     Path::new(path_str)
@@ -114,23 +124,39 @@ pub fn bash_command_from_hook_input(data: &Value) -> Option<String> {
 ///
 /// Several presets (Codex/OpenAI-style) embed edited paths in the patch text
 /// rather than in JSON keys. Parses `*** Update File:`, `*** Add File:`,
-/// `*** Delete File:`, and `*** Move to:` prefixes, trimming surrounding
-/// whitespace and any wrapping quotes, and appends each unique path to `out`.
+/// `*** Delete File:`, `*** Move to:` and Hermes's `*** Move File: a -> b`
+/// headers, trimming surrounding whitespace and any wrapping quotes, and
+/// appends each unique path to `out`. Whitespace around the keywords is
+/// optional or repeated as in Hermes's V4A parser.
 pub fn collect_apply_patch_paths_from_text(raw: &str, out: &mut Vec<String>) {
     for line in raw.lines() {
-        let trimmed = line.trim();
-        let maybe_path = trimmed
-            .strip_prefix("*** Update File: ")
-            .or_else(|| trimmed.strip_prefix("*** Add File: "))
-            .or_else(|| trimmed.strip_prefix("*** Delete File: "))
-            .or_else(|| trimmed.strip_prefix("*** Move to: "));
-
-        if let Some(path) = maybe_path {
+        for path in patch_header_paths(line.trim()) {
             let path = path.trim().trim_matches('"').trim_matches('\'');
             if !path.is_empty() && !out.iter().any(|existing| existing == path) {
                 out.push(path.to_string());
             }
         }
+    }
+}
+
+/// The raw paths named by one trimmed patch header line, or none.
+fn patch_header_paths(line: &str) -> Vec<&str> {
+    let Some(header) = line.strip_prefix("***") else {
+        return Vec::new();
+    };
+    let Some((verb, rest)) = header.trim_start().split_once(char::is_whitespace) else {
+        return Vec::new();
+    };
+    let rest = rest.trim_start();
+    match verb {
+        "Update" | "Add" | "Delete" => rest.strip_prefix("File:").into_iter().collect(),
+        "Move" => match rest.strip_prefix("File:") {
+            Some(paths) => paths
+                .split_once("->")
+                .map_or_else(Vec::new, |(from, to)| vec![from, to]),
+            None => rest.strip_prefix("to:").into_iter().collect(),
+        },
+        _ => Vec::new(),
     }
 }
 
@@ -340,6 +366,29 @@ mod tests {
             paths,
             vec!["src/main.rs".to_string(), "src/other.rs".to_string()]
         );
+    }
+
+    #[test]
+    fn test_collect_apply_patch_paths_accepts_hermes_v4a_headers() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "*** Move File: src/a.rs -> src/b.rs",
+                &["src/a.rs", "src/b.rs"],
+            ),
+            ("*** Move File: a.rs->b.rs", &["a.rs", "b.rs"]),
+            (
+                "*** Update File: a.rs\n*** Move File: a.rs -> b.rs",
+                &["a.rs", "b.rs"],
+            ),
+            ("***Update File:c.rs", &["c.rs"]),
+            ("*** Add  File:   d.rs", &["d.rs"]),
+            ("*** Delete File:e.rs", &["e.rs"]),
+        ];
+        for (text, expected) in cases {
+            let mut paths = Vec::new();
+            collect_apply_patch_paths_from_text(text, &mut paths);
+            assert_eq!(paths, *expected, "headers: {text:?}");
+        }
     }
 
     #[test]

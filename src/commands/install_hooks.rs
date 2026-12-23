@@ -1200,6 +1200,7 @@ mod tests {
         let temp = tempdir().unwrap();
         fs::write(temp.path().join(".zshrc"), "# zshrc\n").unwrap();
         let _home = EnvVarGuard::set("HOME", temp.path().to_str().unwrap());
+        let _hermes_home = EnvVarGuard::remove("HERMES_HOME");
 
         let _ = run(&["--env".to_string(), "--dry-run".to_string()]);
 
@@ -1245,6 +1246,7 @@ mod tests {
         fs::write(temp.path().join("Documents"), "not a directory").unwrap();
 
         let _home = EnvVarGuard::set("HOME", temp.path().to_str().unwrap());
+        let _hermes_home = EnvVarGuard::remove("HERMES_HOME");
         let _cline_storage =
             EnvVarGuard::set("GIT_AI_CLINE_STORAGE_PATH", storage.to_str().unwrap());
 
@@ -1263,6 +1265,7 @@ mod tests {
         fs::write(temp.path().join("Documents"), "not a directory").unwrap();
 
         let _home = EnvVarGuard::set("HOME", temp.path().to_str().unwrap());
+        let _hermes_home = EnvVarGuard::remove("HERMES_HOME");
         let _cline_storage =
             EnvVarGuard::set("GIT_AI_CLINE_STORAGE_PATH", storage.to_str().unwrap());
 

@@ -2,8 +2,9 @@ use crate::authorship::imara_diff_utils::{LineChangeTag, compute_line_changes};
 use crate::error::GitAiError;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::CstRootNode;
+use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -87,38 +88,55 @@ pub fn version_meets_requirement(version: (u32, u32), min_version: (u32, u32)) -
 
 /// Check if a binary with the given name exists in the system PATH
 pub fn binary_exists(name: &str) -> bool {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            // First check exact name as provided
-            let candidate = dir.join(name);
-            if candidate.exists() && candidate.is_file() {
-                return true;
-            }
+    find_binary(name).is_some()
+}
 
-            // On Windows, executables usually have extensions listed in PATHEXT
-            #[cfg(windows)]
-            {
-                let pathext =
-                    std::env::var("PATHEXT").unwrap_or_else(|_| ".EXE;.BAT;.CMD;.COM".to_string());
-                for ext in pathext.split(';') {
-                    let ext = ext.trim();
-                    if ext.is_empty() {
-                        continue;
-                    }
-                    let ext = if ext.starts_with('.') {
-                        ext.to_string()
-                    } else {
-                        format!(".{}", ext)
-                    };
-                    let candidate = dir.join(format!("{}{}", name, ext));
-                    if candidate.exists() && candidate.is_file() {
-                        return true;
-                    }
-                }
-            }
-        }
+/// The path of the binary with the given name in the system PATH. On Windows
+/// the path can end in an extension of PATHEXT, such as `.cmd`, that the name
+/// lacks, and a program started by the bare name would not find it.
+pub fn find_binary(name: &str) -> Option<PathBuf> {
+    find_binary_in(name, std::env::var_os("PATH"), &executable_extensions())
+}
+
+/// The extensions of PATHEXT with their leading dot. Empty off Windows, where
+/// a file starts by its own name.
+fn executable_extensions() -> Vec<String> {
+    if !cfg!(windows) {
+        return Vec::new();
     }
-    false
+    std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.BAT;.CMD;.COM".to_string())
+        .split(';')
+        .map(str::trim)
+        .filter(|ext| !ext.is_empty())
+        .map(|ext| {
+            if ext.starts_with('.') {
+                ext.to_string()
+            } else {
+                format!(".{ext}")
+            }
+        })
+        .collect()
+}
+
+fn find_binary_in(
+    name: &str,
+    path_var: Option<OsString>,
+    extensions: &[String],
+) -> Option<PathBuf> {
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var?).collect();
+    // The bare name comes after the names with an extension, in every folder: a
+    // file without one, such as a Git Bash shim, is not a program that Windows
+    // starts, and it must not hide a launcher in the same or a later folder.
+    let with_extension = dirs.iter().flat_map(|dir| {
+        extensions
+            .iter()
+            .map(move |ext| dir.join(format!("{name}{ext}")))
+    });
+    let bare = dirs.iter().map(|dir| dir.join(name));
+    with_extension
+        .chain(bare)
+        .find(|candidate| candidate.is_file())
 }
 
 /// Represents a resolved command for running an editor's CLI.
@@ -447,6 +465,111 @@ pub fn codex_home_dir() -> PathBuf {
     home_dir().join(".codex")
 }
 
+/// Default Hermes root: `~/.hermes`, or `%LOCALAPPDATA%\hermes` on Windows.
+/// Profiles live in `<root>/profiles/<name>`.
+pub fn hermes_root_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(dir) = std::env::var("LOCALAPPDATA")
+            && !dir.is_empty()
+        {
+            return PathBuf::from(dir).join("hermes");
+        }
+        home_dir().join("AppData").join("Local").join("hermes")
+    }
+    #[cfg(not(windows))]
+    {
+        home_dir().join(".hermes")
+    }
+}
+
+/// What `$HERMES_HOME` holds.
+pub enum HermesHomeEnv {
+    /// Unset or blank: Hermes takes its default home.
+    Unset,
+    /// A folder that Hermes reads the same on a second expansion.
+    Usable(PathBuf),
+    /// A value that the installer cannot match Hermes on. Hermes reads a
+    /// relative path against its working directory. It expands a value again
+    /// that the installer hands to it, so a second expansion must not change
+    /// it. Python's `ntpath` expands `%NAME%` on Windows, which the installer
+    /// does not.
+    Unusable,
+}
+
+/// `$HERMES_HOME`, read as Hermes reads it (`hermes_constants.py`,
+/// `get_process_hermes_home` and `_expand_hermes_home`): trimmed, then `$NAME`
+/// and `${NAME}` expanded, then a leading `~` that stands alone or ends at a
+/// separator. The value is `Usable` where the result is absolute and a second
+/// expansion leaves it as it is.
+pub fn hermes_home_from_env() -> HermesHomeEnv {
+    let Ok(value) = std::env::var("HERMES_HOME") else {
+        return HermesHomeEnv::Unset;
+    };
+    if value.trim().is_empty() {
+        return HermesHomeEnv::Unset;
+    }
+    let expanded = expand_hermes_home(&value);
+    let path = PathBuf::from(&expanded);
+    if path.is_absolute() && expand_hermes_home(&expanded) == expanded {
+        HermesHomeEnv::Usable(path)
+    } else {
+        HermesHomeEnv::Unusable
+    }
+}
+
+fn expand_hermes_home(value: &str) -> String {
+    expand_user(&expand_variables(value.trim()))
+}
+
+/// Python's `os.path.expandvars`: `$NAME` and `${NAME}` become the value of that
+/// variable, and a reference to an unset variable stays as written.
+fn expand_variables(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(dollar) = rest.find('$') {
+        expanded.push_str(&rest[..dollar]);
+        let after = &rest[dollar + 1..];
+        // `length` counts the `$`; a `${` with no `}` is no reference.
+        let (name, length) = match after.strip_prefix('{') {
+            Some(braced) => braced
+                .find('}')
+                .map_or(("", 1), |end| (&braced[..end], end + 3)),
+            None => {
+                let end = after
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after.len());
+                (&after[..end], end + 1)
+            }
+        };
+        match std::env::var(name) {
+            Ok(value) if !name.is_empty() => expanded.push_str(&value),
+            _ => expanded.push_str(&rest[dollar..dollar + length]),
+        }
+        rest = &rest[dollar + length..];
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+/// Python's `os.path.expanduser` for a leading `~` that stands alone or ends at
+/// a separator. It becomes the home folder of the user. A `~name` form stays as
+/// written.
+fn expand_user(value: &str) -> String {
+    let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let Some(tail) = value
+        .strip_prefix('~')
+        .filter(|tail| tail.is_empty() || tail.starts_with(separators))
+    else {
+        return value.to_string();
+    };
+    let home = home_dir().to_string_lossy().into_owned();
+    match format!("{}{tail}", home.trim_end_matches(separators)) {
+        expanded if expanded.is_empty() => "/".to_string(),
+        expanded => expanded,
+    }
+}
+
 /// Gemini CLI config directory, respecting the GEMINI_CLI_HOME env var.
 /// GEMINI_CLI_HOME points to the user home root, and Gemini stores config under .gemini.
 pub fn gemini_config_dir() -> PathBuf {
@@ -513,6 +636,27 @@ pub fn ensure_parent_dir(path: &Path) -> Result<(), GitAiError> {
         })?;
     }
     Ok(())
+}
+
+/// Whether a line of `content` equals `marker`, ignoring surrounding whitespace.
+/// Installers use it to tell the files they wrote from files of other tools.
+pub fn has_marker_line(content: &str, marker: &str) -> bool {
+    content.lines().any(|line| line.trim() == marker.trim())
+}
+
+/// Read a text file, or `None` when it does not exist. Any other error names
+/// `label`, the thing the file belongs to, so the user can tell what failed.
+pub fn read_file_if_exists(path: &Path, label: &str) -> Result<Option<String>, GitAiError> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(GitAiError::Generic(format!(
+            "Unable to access {} at {}: {}",
+            label,
+            path.display(),
+            error
+        ))),
+    }
 }
 
 /// Check if a command is a git-ai checkpoint command
@@ -1510,5 +1654,91 @@ mod tests {
         // A path with no parent component should not error
         let path = Path::new("standalone_file.txt");
         ensure_parent_dir(path).unwrap();
+    }
+
+    fn path_of(dirs: &[&Path]) -> OsString {
+        std::env::join_paths(dirs).unwrap()
+    }
+
+    fn touch(path: &Path) {
+        fs::write(path, "").unwrap();
+    }
+
+    #[test]
+    fn test_find_binary_in_returns_the_file_that_the_search_finds() {
+        let dir = TempDir::new().unwrap();
+        let launcher = dir.path().join("tool.cmd");
+        touch(&launcher);
+        let path_var = path_of(&[dir.path()]);
+
+        let extensions = [".cmd".to_string()];
+        assert_eq!(
+            find_binary_in("tool", Some(path_var.clone()), &extensions),
+            Some(launcher)
+        );
+        assert_eq!(find_binary_in("absent", Some(path_var), &extensions), None);
+        assert_eq!(find_binary_in("tool", None, &extensions), None);
+    }
+
+    #[test]
+    fn test_find_binary_in_without_extensions_returns_the_name_in_the_first_folder() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool"));
+        touch(&second.path().join("tool"));
+
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[first.path(), second.path()])), &[]),
+            Some(first.path().join("tool"))
+        );
+    }
+
+    /// A file without an extension, such as a Git Bash shim, is not a program
+    /// that Windows starts, so a launcher with an extension wins over it.
+    #[test]
+    fn test_find_binary_in_prefers_a_launcher_with_an_extension_to_the_bare_name() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool"));
+        touch(&first.path().join("tool.cmd"));
+        touch(&second.path().join("tool.exe"));
+        let extensions = [".exe".to_string(), ".cmd".to_string()];
+
+        // In the same folder.
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[first.path()])), &extensions),
+            Some(first.path().join("tool.cmd"))
+        );
+        // In a later folder.
+        let bare_only = TempDir::new().unwrap();
+        touch(&bare_only.path().join("tool"));
+        assert_eq!(
+            find_binary_in(
+                "tool",
+                Some(path_of(&[bare_only.path(), second.path()])),
+                &extensions
+            ),
+            Some(second.path().join("tool.exe"))
+        );
+        // The bare name is the last resort.
+        assert_eq!(
+            find_binary_in("tool", Some(path_of(&[bare_only.path()])), &extensions),
+            Some(bare_only.path().join("tool"))
+        );
+    }
+
+    #[test]
+    fn test_find_binary_in_keeps_the_order_of_the_folders_among_launchers() {
+        let (first, second) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        touch(&first.path().join("tool.cmd"));
+        touch(&second.path().join("tool.exe"));
+        let extensions = [".exe".to_string(), ".cmd".to_string()];
+
+        assert_eq!(
+            find_binary_in(
+                "tool",
+                Some(path_of(&[first.path(), second.path()])),
+                &extensions
+            ),
+            Some(first.path().join("tool.cmd"))
+        );
     }
 }

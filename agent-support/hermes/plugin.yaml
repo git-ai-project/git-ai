@@ -1,0 +1,11 @@
+name: git-ai
+version: 1.0.0
+description: "Attribute the edits of Hermes agents with git-ai. Runs git-ai checkpoints around write_file, patch, terminal and execute_code."
+author: git-ai
+kind: standalone
+requires_hermes: ">=0.22.3"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - pre_tool_call
+  - post_tool_call

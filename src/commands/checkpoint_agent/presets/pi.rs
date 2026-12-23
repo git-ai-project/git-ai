@@ -1,6 +1,6 @@
 use super::{
     AgentPreset, ParsedHookEvent, PostBashCall, PostFileEdit, PreBashCall, PreFileEdit,
-    PresetContext, StreamFormat, StreamSource,
+    PresetContext, StreamFormat, StreamSource, parse,
 };
 use crate::authorship::authorship_log_serialization::generate_session_id;
 use crate::authorship::working_log::AgentId;
@@ -59,13 +59,6 @@ impl PiHookEvent {
 }
 
 impl PiPreset {
-    fn strip_provider_prefix(model: &str) -> String {
-        match model.rsplit_once('/') {
-            Some((_, name)) if !name.is_empty() => name.to_string(),
-            _ => model.to_string(),
-        }
-    }
-
     fn is_bash_tool(tool_name: &str) -> bool {
         bash_tool::classify_tool(Agent::Pi, tool_name) == ToolClass::Bash
     }
@@ -120,7 +113,7 @@ impl AgentPreset for PiPreset {
             _ => {}
         }
 
-        let model_stripped = Self::strip_provider_prefix(model.trim());
+        let model_stripped = parse::strip_provider_prefix(model.trim());
         let model_final = if model_stripped.is_empty() {
             "unknown".to_string()
         } else {
@@ -358,14 +351,14 @@ mod tests {
     #[test]
     fn test_pi_strips_provider_prefix() {
         assert_eq!(
-            PiPreset::strip_provider_prefix("anthropic/claude-opus-4-5"),
+            parse::strip_provider_prefix("anthropic/claude-opus-4-5"),
             "claude-opus-4-5"
         );
         assert_eq!(
-            PiPreset::strip_provider_prefix("claude-opus-4-5"),
+            parse::strip_provider_prefix("claude-opus-4-5"),
             "claude-opus-4-5"
         );
-        assert_eq!(PiPreset::strip_provider_prefix("gpt-5"), "gpt-5");
+        assert_eq!(parse::strip_provider_prefix("gpt-5"), "gpt-5");
     }
 
     #[test]

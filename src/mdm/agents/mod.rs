@@ -7,6 +7,7 @@ mod droid;
 mod firebender;
 mod gemini;
 mod github_copilot;
+mod hermes;
 mod jetbrains;
 mod opencode;
 mod pi;
@@ -24,6 +25,7 @@ pub use droid::DroidInstaller;
 pub use firebender::FirebenderInstaller;
 pub use gemini::GeminiInstaller;
 pub use github_copilot::GitHubCopilotInstaller;
+pub use hermes::HermesInstaller;
 pub use jetbrains::JetBrainsInstaller;
 pub use opencode::OpenCodeInstaller;
 pub use pi::PiInstaller;
@@ -46,6 +48,7 @@ pub fn get_all_installers() -> Vec<Box<dyn HookInstaller>> {
         Box::new(AmpInstaller),
         Box::new(OpenCodeInstaller),
         Box::new(PiInstaller),
+        Box::new(HermesInstaller::default()),
         Box::new(GeminiInstaller),
         Box::new(DroidInstaller),
         Box::new(FirebenderInstaller),

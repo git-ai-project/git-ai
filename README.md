@@ -59,16 +59,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://usegitai.com
 </tr>
 <tr>
 <td align="center"><img src="assets/docs/agents/gray/pi.png" alt="Pi" width="160" /></td>
+<td align="center"><img src="assets/docs/agents/gray/hermes.png" alt="Hermes Agent" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/windsurf.png" alt="Windsurf" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/droid.png" alt="Droid" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/amp.png" alt="Amp" width="160" /></td>
-<td align="center"><img src="assets/docs/agents/gray/gemini.png" alt="Gemini" width="160" /></td>
 </tr>
 <tr>
+<td align="center"><img src="assets/docs/agents/gray/gemini.png" alt="Gemini" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/continue.png" alt="Continue" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/junie_white.png" alt="Junie" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/rovodev.png" alt="Rovo Dev" width="160" /></td>
 <td align="center"><img src="assets/docs/agents/gray/firebender.png" alt="Firebender" width="160" /></td>
+</tr>
+<tr>
 <td align="center"><a href="https://usegitai.com/docs/cli/add-your-agent">+ Add an Agent</a></td>
 </tr>
 </table>

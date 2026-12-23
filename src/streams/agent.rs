@@ -189,6 +189,7 @@ const ALL_AGENT_TYPES: &[&str] = &[
     "amp",
     "opencode",
     "pi",
+    "hermes",
 ];
 
 /// Get an agent implementation by type name.
@@ -210,6 +211,7 @@ pub fn get_agent(agent_type: &str) -> Option<Box<dyn Agent>> {
         "amp" => Some(Box::new(super::agents::AmpAgent::new())),
         "opencode" => Some(Box::new(super::agents::OpenCodeAgent::new())),
         "pi" => Some(Box::new(super::agents::PiAgent::new())),
+        "hermes" => Some(Box::new(super::agents::HermesAgent::new())),
         _ => None,
     }
 }
