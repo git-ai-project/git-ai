@@ -77,6 +77,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn redacts_wide_tokens_in_nested_transcripts() {
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/_-.~";
+        for distinct in 65..=alphabet.len() {
+            for length in distinct..=90 {
+                let token = format!("{}{}", &alphabet[..distinct], "0".repeat(length - distinct));
+                let input = json!({"messages": [{"text": format!("été {token} fin")}], "session_id": "test"});
+                let output = redact_json_secrets(input);
+                let masked = format!("été ABCD********{} fin", &token[length - 4..]);
+                assert_eq!(
+                    output,
+                    json!({"messages": [{"text": masked}], "session_id": "test"})
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_redacts_high_entropy_string_in_content_field() {
         let input = json!({
             "content": "Here is my key: sk_test_4eC39HqLyjWDarjtT1zdp7dc please use it"

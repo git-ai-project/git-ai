@@ -223,6 +223,38 @@ fn test_to_hashmap_all_statuses() {
 // ==============================================================================
 
 #[test]
+fn codex_install_hooks_retires_only_the_legacy_stop_checkpoint() {
+    let mut repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
+    repo.patch_git_ai_config(|config| config.codex_hooks_format = Some("hooks_json".into()));
+    let dir = repo.test_home_path().join(".codex");
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hooks.json");
+    let checkpoint =
+        json!({"type": "command", "command": "git-ai checkpoint codex --hook-input stdin"});
+    let custom = json!({"type": "command", "command": "git-ai checkpoint codex --hook-input stdin && echo custom"});
+    let hooks = json!({"hooks": {"Stop": [{"hooks": [custom, checkpoint]}]}});
+    fs::write(&path, hooks.to_string()).unwrap();
+
+    repo.git_ai(&["install-hooks"]).unwrap();
+    let contents = fs::read_to_string(&path).unwrap();
+    let config: Value = serde_json::from_str(&contents).unwrap();
+    assert_eq!(config["hooks"]["Stop"], json!([{"hooks": [custom]}]));
+    for event in ["PreToolUse", "PostToolUse"] {
+        let groups = config["hooks"][event].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert!(
+            groups[0]["hooks"][0]["command"]
+                .as_str()
+                .unwrap()
+                .ends_with("checkpoint codex --hook-input stdin")
+        );
+    }
+
+    repo.git_ai(&["install-hooks"]).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+}
+
+#[test]
 fn copilot_camelcase_install_hooks_creates_current_events() {
     let repo = TestRepo::new_with_daemon_scope(DaemonTestScope::NoDaemon);
     let dir = repo.test_home_path().join(".copilot/hooks");

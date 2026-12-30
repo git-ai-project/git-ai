@@ -182,6 +182,12 @@ fn analyze_token(s: &[u8]) -> CharStats {
 pub fn p_random(s: &[u8]) -> f64 {
     let stats = analyze_token(s);
 
+    // The scanner accepts 68 symbols. Inputs outside the lookup tables
+    // must still be redacted, even when their character mix is atypical.
+    if stats.distinct_count > 64 || s.len() > MAX_SECRET_LENGTH {
+        return 1.0;
+    }
+
     // Determine alphabet base
     let base = if stats.is_all_hex {
         16.0
@@ -213,6 +219,11 @@ pub fn p_random(s: &[u8]) -> f64 {
 
 /// Calculate distinct values probability using pre-analyzed stats.
 fn p_random_distinct_values_with_stats(n: usize, num_distinct: usize, base: f64) -> f64 {
+    // Every outcome uses at most the entire alphabet. In particular,
+    // there is no need to evaluate S(n, k) for k beyond the table.
+    if num_distinct >= base as usize {
+        return 1.0;
+    }
     let total_possible = base.powi(n as i32);
 
     let mut num_more_extreme: f64 = 0.0;
@@ -544,6 +555,38 @@ mod tests {
         let (redacted, count) = redact_secrets_in_text(text);
         assert_eq!(text, redacted);
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn scanner_alphabet_can_exceed_the_probability_model() {
+        // The scanner accepts more punctuation than the 64-symbol model.
+        // A cumulative count at or above the alphabet includes every outcome.
+        for n in 65..=MAX_SECRET_LENGTH {
+            for distinct in 64..=n.min(68) {
+                let p = p_random_distinct_values_with_stats(n, distinct, 64.0);
+                assert!((p - 1.0).abs() < 1e-10);
+            }
+        }
+    }
+
+    #[test]
+    fn public_probability_function_handles_inputs_beyond_the_scanner_limit() {
+        let bytes = b"abc123".repeat(MAX_SECRET_LENGTH);
+        assert!(is_random(&bytes));
+        assert!(extract_tokens(std::str::from_utf8(&bytes).unwrap()).is_empty());
+    }
+
+    #[test]
+    fn wide_scanner_input_still_gets_redacted() {
+        let chars: String = (0..=127u8)
+            .filter(|&b| is_secret_char(b))
+            .map(char::from)
+            .collect();
+        let text = format!("{}0000", chars);
+        assert!(text_contains_secrets(&text));
+        let (redacted, count) = redact_secrets_in_text(&text);
+        assert_eq!(count, 1);
+        assert!(!redacted.contains(&text));
     }
 
     #[test]

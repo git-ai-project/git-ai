@@ -12,7 +12,9 @@ use toml::Value as TomlValue;
 use toml::map::Map;
 
 const CODEX_CHECKPOINT_CMD: &str = "checkpoint codex --hook-input stdin";
-const CODEX_HOOK_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "Stop"];
+const CODEX_HOOK_EVENTS: [&str; 2] = ["PreToolUse", "PostToolUse"];
+// Legacy installations also wrote Stop, which the Codex checkpoint preset rejects.
+const CODEX_CLEANUP_EVENTS: [&str; 3] = ["PreToolUse", "PostToolUse", "Stop"];
 
 pub struct CodexInstaller;
 
@@ -71,6 +73,33 @@ impl CodexInstaller {
 
     fn is_git_ai_codex_command(cmd: &str) -> bool {
         is_git_ai_checkpoint_command(cmd) && cmd.contains("checkpoint codex")
+    }
+
+    fn owns_hook(event: &str, cmd: &str, binary_path: &Path) -> bool {
+        if event != "Stop" {
+            return Self::is_git_ai_codex_command(cmd);
+        }
+        // Only migrate the old installer command, not a user's wrapper.
+        let Some(bin) = cmd
+            .strip_suffix(CODEX_CHECKPOINT_CMD)
+            .and_then(|s| s.strip_suffix(' '))
+        else {
+            return false;
+        };
+        // Older installers wrote the path verbatim, including spaces in user profiles.
+        if binary_path.as_os_str() == bin {
+            return true;
+        }
+        // A shell wrapper can itself start with an absolute executable.
+        if bin.contains(char::is_whitespace) || bin.contains([';', '&', '|', '>', '<', '$', '`']) {
+            return false;
+        }
+        let path = Path::new(bin);
+        (path.has_root() || matches!(bin, "git-ai" | "git-ai.exe"))
+            && matches!(
+                path.file_name().and_then(|s| s.to_str()),
+                Some("git-ai" | "git-ai.exe")
+            )
     }
 
     fn is_git_ai_codex_notify_args(args: &[String]) -> bool {
@@ -235,7 +264,8 @@ impl CodexInstaller {
         config: &TomlValue,
         binary_path: &Path,
     ) -> Result<TomlValue, GitAiError> {
-        let mut merged = Self::config_with_hooks_feature_enabled(config)?;
+        let (config, _) = Self::remove_inline_hooks_from_config(config, binary_path)?;
+        let mut merged = Self::config_with_hooks_feature_enabled(&config)?;
         let root = merged
             .as_table_mut()
             .ok_or_else(|| GitAiError::Generic("Codex config root must be a table".to_string()))?;
@@ -255,48 +285,11 @@ impl CodexInstaller {
         let mut installed_positions: Vec<(&str, usize, usize)> = Vec::new();
 
         for event_name in CODEX_HOOK_EVENTS {
-            let blocks = hooks_obj
+            let mut cleaned_blocks = hooks_obj
                 .get(event_name)
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut cleaned_blocks = Vec::new();
-
-            for block in blocks {
-                let mut cleaned_block = block;
-                let original_hook_count = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .map(|hooks| hooks.len())
-                    .unwrap_or(0);
-
-                let cleaned_hooks = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|hook| {
-                        hook.get("command")
-                            .and_then(|value| value.as_str())
-                            .map(|cmd| !Self::is_git_ai_codex_command(cmd))
-                            .unwrap_or(true)
-                    })
-                    .collect::<Vec<_>>();
-
-                if let Some(block_tbl) = cleaned_block.as_table_mut() {
-                    block_tbl.insert("hooks".to_string(), TomlValue::Array(cleaned_hooks));
-                }
-
-                let remaining_hook_count = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .map(|hooks| hooks.len())
-                    .unwrap_or(0);
-                if remaining_hook_count > 0 || original_hook_count == 0 {
-                    cleaned_blocks.push(cleaned_block);
-                }
-            }
 
             let target_idx = cleaned_blocks
                 .iter()
@@ -375,6 +368,7 @@ impl CodexInstaller {
 
     fn remove_inline_hooks_from_config(
         config: &TomlValue,
+        binary_path: &Path,
     ) -> Result<(TomlValue, bool), GitAiError> {
         let mut merged = config.clone();
         let root = merged
@@ -392,76 +386,56 @@ impl CodexInstaller {
         })?;
 
         let mut changed = false;
-        for event_name in CODEX_HOOK_EVENTS {
-            let Some(blocks) = hooks_obj.get(event_name).and_then(|value| value.as_array()) else {
+        let config_path = Self::config_path();
+        let mut updates = Vec::new();
+        for event_name in CODEX_CLEANUP_EVENTS {
+            let Some(blocks) = hooks_obj.get_mut(event_name).and_then(|v| v.as_array_mut()) else {
                 continue;
             };
-
-            let mut cleaned_blocks = Vec::new();
-            for block in blocks.clone() {
-                let mut cleaned_block = block;
-                let original_hook_count = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .map(|hooks| hooks.len())
-                    .unwrap_or(0);
-                let cleaned_hooks = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .cloned()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|hook| {
-                        hook.get("command")
-                            .and_then(|value| value.as_str())
-                            .map(|cmd| !Self::is_git_ai_codex_command(cmd))
-                            .unwrap_or(true)
-                    })
-                    .collect::<Vec<_>>();
-                if cleaned_hooks.len() != original_hook_count {
-                    changed = true;
+            let snake = Self::event_name_to_snake_case(event_name);
+            let key = |i, j| format!("{}:{snake}:{i}:{j}", config_path.display());
+            let mut kept = Vec::new();
+            for (i, mut block) in std::mem::take(blocks).into_iter().enumerate() {
+                let Some(handlers) = block.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+                    kept.push(block);
+                    continue;
+                };
+                let originally_empty = handlers.is_empty();
+                for (j, handler) in std::mem::take(handlers).into_iter().enumerate() {
+                    if handler
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|cmd| Self::owns_hook(event_name, cmd, binary_path))
+                    {
+                        updates.push((key(i, j), None));
+                        changed = true;
+                        continue;
+                    }
+                    if (i, j) != (kept.len(), handlers.len()) {
+                        updates.push((key(i, j), Some(key(kept.len(), handlers.len()))));
+                    }
+                    handlers.push(handler);
                 }
-
-                if let Some(block_tbl) = cleaned_block.as_table_mut() {
-                    block_tbl.insert("hooks".to_string(), TomlValue::Array(cleaned_hooks));
-                }
-
-                let remaining_hook_count = cleaned_block
-                    .get("hooks")
-                    .and_then(|value| value.as_array())
-                    .map(|hooks| hooks.len())
-                    .unwrap_or(0);
-                if remaining_hook_count > 0 {
-                    cleaned_blocks.push(cleaned_block);
+                if originally_empty || !handlers.is_empty() {
+                    kept.push(block);
                 }
             }
-
-            if cleaned_blocks.is_empty() {
+            if kept.is_empty() {
                 hooks_obj.remove(event_name);
             } else {
-                hooks_obj.insert(event_name.to_string(), TomlValue::Array(cleaned_blocks));
+                *blocks = kept;
             }
         }
 
-        // Remove trust state entries for git-ai hooks
-        let config_path_str = Self::config_path().to_string_lossy().to_string();
-        if let Some(state_table) = hooks_obj.get_mut("state").and_then(|v| v.as_table_mut()) {
-            let keys_to_remove: Vec<String> = state_table
-                .keys()
-                .filter(|key| {
-                    key.starts_with(&config_path_str)
-                        && CODEX_HOOK_EVENTS.iter().any(|event| {
-                            let snake = Self::event_name_to_snake_case(event);
-                            key.contains(&format!(":{snake}:"))
-                        })
-                })
-                .cloned()
-                .collect();
-            for key in &keys_to_remove {
-                state_table.remove(key);
-                changed = true;
+        // Trust keys include both array indices. Move state with a surviving
+        // handler if removing a checkpoint shifted it to an earlier slot.
+        if changed && let Some(state) = hooks_obj.get_mut("state").and_then(|v| v.as_table_mut()) {
+            for (old, new) in updates {
+                if let (Some(entry), Some(key)) = (state.remove(&old), new) {
+                    state.insert(key, entry);
+                }
             }
-            if state_table.is_empty() {
+            if state.is_empty() {
                 hooks_obj.remove("state");
             }
         }
@@ -496,6 +470,7 @@ impl CodexInstaller {
 
     fn remove_codex_hooks_from_json(
         hooks_json: &JsonValue,
+        binary_path: &Path,
     ) -> Result<(JsonValue, bool), GitAiError> {
         let mut merged = hooks_json.clone();
         let root = merged.as_object_mut().ok_or_else(|| {
@@ -512,7 +487,7 @@ impl CodexInstaller {
         })?;
 
         let mut changed = false;
-        for event_name in CODEX_HOOK_EVENTS {
+        for event_name in CODEX_CLEANUP_EVENTS {
             let Some(blocks) = hooks_obj.get(event_name).and_then(|value| value.as_array()) else {
                 continue;
             };
@@ -534,7 +509,7 @@ impl CodexInstaller {
                     .filter(|hook| {
                         hook.get("command")
                             .and_then(|value| value.as_str())
-                            .map(|cmd| !Self::is_git_ai_codex_command(cmd))
+                            .map(|cmd| !Self::owns_hook(event_name, cmd, binary_path))
                             .unwrap_or(true)
                     })
                     .collect::<Vec<_>>();
@@ -551,7 +526,7 @@ impl CodexInstaller {
                     .and_then(|value| value.as_array())
                     .map(|hooks| hooks.len())
                     .unwrap_or(0);
-                if remaining_hook_count > 0 {
+                if remaining_hook_count > 0 || original_hook_count == 0 {
                     cleaned_blocks.push(cleaned_block);
                 }
             }
@@ -570,7 +545,7 @@ impl CodexInstaller {
         hooks_json: &JsonValue,
         binary_path: &Path,
     ) -> Result<JsonValue, GitAiError> {
-        let (mut merged, _) = Self::remove_codex_hooks_from_json(hooks_json)?;
+        let (mut merged, _) = Self::remove_codex_hooks_from_json(hooks_json, binary_path)?;
         let root = merged.as_object_mut().ok_or_else(|| {
             GitAiError::Generic("Codex hooks.json root must be a JSON object".to_string())
         })?;
@@ -584,6 +559,28 @@ impl CodexInstaller {
 
         let desired_command = Self::desired_command(binary_path);
         for event_name in CODEX_HOOK_EVENTS {
+            // Moving a valid handler changes its index in Codex's trust registry.
+            if let Some(original) = hooks_json["hooks"][event_name].as_array() {
+                let mut checkpoints = original.iter().flat_map(|group| {
+                    group["hooks"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(move |hook| {
+                            let cmd = hook["command"].as_str()?;
+                            Self::is_git_ai_codex_command(cmd).then_some((group, hook))
+                        })
+                });
+                if let Some((group, hook)) = checkpoints.next()
+                    && checkpoints.next().is_none()
+                    && group.get("matcher").is_none()
+                    && hook["type"] == "command"
+                    && hook["command"] == desired_command
+                {
+                    hooks_obj.insert(event_name.to_string(), JsonValue::Array(original.clone()));
+                    continue;
+                }
+            }
             let mut blocks = hooks_obj
                 .get(event_name)
                 .and_then(|value| value.as_array())
@@ -637,8 +634,8 @@ impl CodexInstaller {
             .unwrap_or(false)
     }
 
-    fn hooks_json_has_git_ai_entries(hooks_json: &JsonValue) -> bool {
-        CODEX_HOOK_EVENTS.iter().any(|event_name| {
+    fn hooks_json_has_git_ai_entries(hooks_json: &JsonValue, binary_path: &Path) -> bool {
+        CODEX_CLEANUP_EVENTS.iter().any(|event_name| {
             hooks_json
                 .get("hooks")
                 .and_then(|hooks| hooks.get(*event_name))
@@ -652,7 +649,7 @@ impl CodexInstaller {
                                 hooks.iter().any(|hook| {
                                     hook.get("command")
                                         .and_then(|value| value.as_str())
-                                        .map(Self::is_git_ai_codex_command)
+                                        .map(|cmd| Self::owns_hook(event_name, cmd, binary_path))
                                         .unwrap_or(false)
                                 })
                             })
@@ -706,12 +703,13 @@ impl HookInstaller for CodexInstaller {
             let config_without_notify =
                 Self::remove_notify_if_git_ai(&config)?.unwrap_or(config.clone());
             let (config_without_inline_hooks, _) =
-                Self::remove_inline_hooks_from_config(&config_without_notify)?;
+                Self::remove_inline_hooks_from_config(&config_without_notify, &params.binary_path)?;
             let desired_config =
                 Self::config_with_hooks_feature_enabled(&config_without_inline_hooks)?;
             let desired_hooks_json =
                 Self::hooks_json_with_installed_hooks(&hooks_json, &params.binary_path)?;
-            let has_json_hooks = Self::hooks_json_has_git_ai_entries(&hooks_json);
+            let has_json_hooks =
+                Self::hooks_json_has_git_ai_entries(&hooks_json, &params.binary_path);
             let hooks_installed = Self::config_hooks_feature_enabled(&config) && has_json_hooks;
             let hooks_up_to_date = config == desired_config && hooks_json == desired_hooks_json;
 
@@ -724,7 +722,8 @@ impl HookInstaller for CodexInstaller {
 
         let desired_config = Self::config_with_installed_hooks(&config, &params.binary_path)?;
         let has_inline_hooks = Self::config_has_inline_hooks(&config);
-        let has_legacy_hooks_json = Self::hooks_json_has_git_ai_entries(&hooks_json);
+        let has_legacy_hooks_json =
+            Self::hooks_json_has_git_ai_entries(&hooks_json, &params.binary_path);
         let hooks_installed = Self::config_hooks_feature_enabled(&config)
             && (has_inline_hooks || has_legacy_hooks_json);
         let hooks_up_to_date = config == desired_config && !has_legacy_hooks_json;
@@ -767,7 +766,7 @@ impl HookInstaller for CodexInstaller {
             let config_without_notify =
                 Self::remove_notify_if_git_ai(&existing_config)?.unwrap_or(existing_config.clone());
             let (config_without_inline_hooks, _) =
-                Self::remove_inline_hooks_from_config(&config_without_notify)?;
+                Self::remove_inline_hooks_from_config(&config_without_notify, &params.binary_path)?;
             let merged_config =
                 Self::config_with_hooks_feature_enabled(&config_without_inline_hooks)?;
             let merged_hooks =
@@ -815,7 +814,8 @@ impl HookInstaller for CodexInstaller {
 
         // Check if legacy hooks.json needs migration
         let (hooks_json_changed, existing_hooks_content) = if hooks_json_path.exists() {
-            let (_cleaned_hooks, changed) = Self::remove_codex_hooks_from_json(&existing_hooks)?;
+            let (_cleaned_hooks, changed) =
+                Self::remove_codex_hooks_from_json(&existing_hooks, &params.binary_path)?;
             (changed, existing_hooks_content)
         } else {
             (false, String::new())
@@ -846,7 +846,8 @@ impl HookInstaller for CodexInstaller {
         // THEN clean up legacy hooks.json (safe: config.toml already has the hooks)
         if hooks_json_changed {
             let existing_hooks = Self::parse_hooks_json(&existing_hooks_content)?;
-            let (cleaned_hooks, _) = Self::remove_codex_hooks_from_json(&existing_hooks)?;
+            let (cleaned_hooks, _) =
+                Self::remove_codex_hooks_from_json(&existing_hooks, &params.binary_path)?;
             if Self::hooks_json_has_any_entries(&cleaned_hooks) {
                 let new_hooks_content = serde_json::to_string_pretty(&cleaned_hooks)?;
                 diff_output.push(generate_diff(
@@ -870,7 +871,7 @@ impl HookInstaller for CodexInstaller {
 
     fn uninstall_hooks(
         &self,
-        _params: &HookInstallerParams,
+        params: &HookInstallerParams,
         dry_run: bool,
     ) -> Result<Option<String>, GitAiError> {
         let config_path = Self::config_path();
@@ -890,14 +891,15 @@ impl HookInstaller for CodexInstaller {
         let config_without_notify =
             Self::remove_notify_if_git_ai(&existing_config)?.unwrap_or(existing_config.clone());
         let (config_without_hooks, inline_hooks_changed) =
-            Self::remove_inline_hooks_from_config(&config_without_notify)?;
+            Self::remove_inline_hooks_from_config(&config_without_notify, &params.binary_path)?;
         let merged_config = Self::remove_feature_flags(&config_without_hooks)?;
 
         // Check if legacy hooks.json needs cleanup
         let (hooks_json_changed, existing_hooks_content) = if hooks_json_path.exists() {
             let content = fs::read_to_string(&hooks_json_path)?;
             let existing_hooks = Self::parse_hooks_json(&content)?;
-            let (_cleaned_hooks, changed) = Self::remove_codex_hooks_from_json(&existing_hooks)?;
+            let (_cleaned_hooks, changed) =
+                Self::remove_codex_hooks_from_json(&existing_hooks, &params.binary_path)?;
             (changed, content)
         } else {
             (false, String::new())
@@ -928,7 +930,8 @@ impl HookInstaller for CodexInstaller {
         // Then clean up legacy hooks.json
         if hooks_json_changed {
             let existing_hooks = Self::parse_hooks_json(&existing_hooks_content)?;
-            let (cleaned_hooks, _) = Self::remove_codex_hooks_from_json(&existing_hooks)?;
+            let (cleaned_hooks, _) =
+                Self::remove_codex_hooks_from_json(&existing_hooks, &params.binary_path)?;
             if Self::hooks_json_has_any_entries(&cleaned_hooks) {
                 let new_hooks_content = serde_json::to_string_pretty(&cleaned_hooks)?;
                 diff_output.push(generate_diff(
@@ -1169,6 +1172,151 @@ codex_hooks = true
     }
 
     #[test]
+    #[serial]
+    fn reinstall_keeps_personal_stop_and_checkpoint_positions() {
+        with_temp_home(|_| {
+            let bin = test_binary_path();
+            let checkpoint =
+                json!({"type": "command", "command": CodexInstaller::desired_command(&bin)});
+            let personal = json!({"type": "command", "command": "echo personal"});
+            let initial = json!({"hooks": {
+                "PreToolUse": [{"hooks": []}, {"matcher": "Bash", "hooks": [personal.clone()]}, {"hooks": [checkpoint.clone()]}],
+                "PostToolUse": [{"hooks": [checkpoint.clone()]}],
+                "Stop": [{"hooks": [personal.clone()]}]
+            }});
+            let mut legacy = initial.clone();
+            legacy["hooks"]["Stop"][0]["hooks"]
+                .as_array_mut()
+                .unwrap()
+                .push(checkpoint);
+            for input in [&initial, &legacy] {
+                assert_eq!(
+                    CodexInstaller::hooks_json_with_installed_hooks(input, &bin).unwrap(),
+                    initial
+                );
+            }
+
+            let key = format!("{}:stop:0:0", CodexInstaller::config_path().display());
+            let legacy_key = format!("{}:stop:0:1", CodexInstaller::config_path().display());
+            let inline = CodexInstaller::parse_config_toml(&format!(
+                r#"
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "echo personal"
+[[hooks.Stop.hooks]]
+type = "command"
+command = "/usr/local/bin/git-ai checkpoint codex --hook-input stdin"
+[hooks.state."{key}"]
+enabled = false
+[hooks.state."{legacy_key}"]
+enabled = true
+"#
+            ))
+            .unwrap();
+            let installed = CodexInstaller::config_with_installed_hooks(&inline, &bin).unwrap();
+            let (removed, _) =
+                CodexInstaller::remove_inline_hooks_from_config(&inline, &bin).unwrap();
+            for config in [installed, removed] {
+                let stop = config["hooks"]["Stop"][0]["hooks"].as_array().unwrap();
+                assert_eq!(stop.len(), 1);
+                assert_eq!(stop[0]["command"].as_str(), personal["command"].as_str());
+                assert_eq!(
+                    config["hooks"]["state"][&key]
+                        .get("enabled")
+                        .unwrap()
+                        .as_bool(),
+                    Some(false)
+                );
+                assert!(config["hooks"]["state"].get(&legacy_key).is_none());
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn stop_cleanup_matches_only_the_known_spaced_path_in_both_formats() {
+        with_temp_home(|home| {
+            let installer = CodexInstaller;
+            let params = HookInstallerParams {
+                binary_path: home.join("Jane Doe/.git-ai/bin").join(if cfg!(windows) {
+                    "git-ai.exe"
+                } else {
+                    "git-ai"
+                }),
+            };
+            let legacy = CodexInstaller::desired_command(&params.binary_path);
+            let wrapped = format!("/bin/check && {legacy}");
+            let other = format!("/usr/bin/env {legacy}");
+            let keep = json!([{"command": wrapped}, {"command": other}]);
+            let input = json!({"hooks":{"Stop":[{"hooks":[
+                {"command": legacy}, {"command": wrapped}, {"command": other}
+            ]}]}});
+            let dir = home.join(".codex");
+            fs::create_dir_all(&dir).unwrap();
+            let config = dir.join("config.toml");
+            let hooks = dir.join("hooks.json");
+            for uninstall in [false, true] {
+                fs::write(&config, toml::to_string(&input).unwrap()).unwrap();
+                fs::write(&hooks, input.to_string()).unwrap();
+                if uninstall {
+                    installer.uninstall_hooks(&params, false).unwrap();
+                } else {
+                    installer.install_hooks(&params, false).unwrap();
+                    assert!(installer.check_hooks(&params).unwrap().hooks_up_to_date);
+                }
+                let inline =
+                    CodexInstaller::parse_config_toml(&fs::read_to_string(&config).unwrap())
+                        .unwrap();
+                let json =
+                    CodexInstaller::parse_hooks_json(&fs::read_to_string(&hooks).unwrap()).unwrap();
+                for output in [serde_json::to_value(inline).unwrap(), json] {
+                    assert_eq!(output["hooks"]["Stop"][0]["hooks"], keep);
+                }
+            }
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn stop_cleanup_keeps_wrappers_and_moves_their_disabled_state() {
+        with_temp_home(|_| {
+            let path = CodexInstaller::config_path().display().to_string();
+            let wrapper = "/bin/check && /usr/bin/git-ai checkpoint codex --hook-input stdin";
+            let input = CodexInstaller::parse_config_toml(&format!(
+                r#"
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "git-ai checkpoint codex --hook-input stdin"
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "{wrapper}"
+[hooks.state."{path}:stop:0:0"]
+enabled = true
+[hooks.state."{path}:stop:1:0"]
+enabled = false
+"#
+            ))
+            .unwrap();
+            let (output, changed) =
+                CodexInstaller::remove_inline_hooks_from_config(&input, &test_binary_path())
+                    .unwrap();
+            assert!(changed);
+            let groups = output["hooks"]["Stop"].as_array().unwrap();
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["hooks"][0]["command"].as_str(), Some(wrapper));
+            let state = output["hooks"]["state"].as_table().unwrap();
+            assert_eq!(state.len(), 1);
+            assert_eq!(
+                state[&format!("{path}:stop:0:0")]["enabled"].as_bool(),
+                Some(false)
+            );
+        });
+    }
+
+    #[test]
     fn test_config_with_installed_hooks_adds_inline_hooks_for_all_events() {
         let existing = CodexInstaller::parse_config_toml("model = \"gpt-5\"\n").unwrap();
 
@@ -1296,7 +1444,8 @@ command = "/usr/local/bin/git-ai checkpoint codex --hook-input stdin"
         )
         .unwrap();
 
-        let (merged, changed) = CodexInstaller::remove_inline_hooks_from_config(&config).unwrap();
+        let (merged, changed) =
+            CodexInstaller::remove_inline_hooks_from_config(&config, &test_binary_path()).unwrap();
         assert!(changed);
         assert!(
             merged.get("hooks").is_none(),
@@ -1323,7 +1472,8 @@ command = "echo keep-me"
         )
         .unwrap();
 
-        let (merged, changed) = CodexInstaller::remove_inline_hooks_from_config(&config).unwrap();
+        let (merged, changed) =
+            CodexInstaller::remove_inline_hooks_from_config(&config, &test_binary_path()).unwrap();
         assert!(changed);
         let pre_blocks = merged
             .get("hooks")
@@ -1384,7 +1534,8 @@ codex_hooks = true
             }
         });
 
-        let (merged, changed) = CodexInstaller::remove_codex_hooks_from_json(&existing).unwrap();
+        let (merged, changed) =
+            CodexInstaller::remove_codex_hooks_from_json(&existing, &test_binary_path()).unwrap();
         assert!(changed);
         assert_eq!(
             merged["hooks"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
@@ -1912,7 +2063,7 @@ codex_hooks = true
             let hooks_content = fs::read_to_string(&hooks_json_path).unwrap();
             let hooks_json: serde_json::Value = serde_json::from_str(&hooks_content).unwrap();
             assert!(
-                CodexInstaller::hooks_json_has_git_ai_entries(&hooks_json),
+                CodexInstaller::hooks_json_has_git_ai_entries(&hooks_json, &params.binary_path),
                 "git-ai hooks should be installed into hooks.json"
             );
             let pre_blocks = hooks_json["hooks"]["PreToolUse"].as_array().unwrap();
@@ -2016,7 +2167,7 @@ command = "/usr/local/bin/git-ai checkpoint codex --hook-input stdin"
             let hooks_content = fs::read_to_string(&hooks_json_path).unwrap();
             let hooks_json: serde_json::Value = serde_json::from_str(&hooks_content).unwrap();
             assert!(
-                CodexInstaller::hooks_json_has_git_ai_entries(&hooks_json),
+                CodexInstaller::hooks_json_has_git_ai_entries(&hooks_json, &params.binary_path),
                 "git-ai hooks should be installed into hooks.json"
             );
 
@@ -2326,7 +2477,8 @@ codex_hooks = true
                 .expect("hooks.state should exist");
 
             let config_path_str = config_path.to_string_lossy().to_string();
-            for event in ["pre_tool_use", "post_tool_use", "stop"] {
+            assert!(!state.contains_key(&format!("{config_path_str}:stop:0:0")));
+            for event in ["pre_tool_use", "post_tool_use"] {
                 let key = format!("{config_path_str}:{event}:0:0");
                 let entry = state
                     .get(&key)
