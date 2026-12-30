@@ -82,8 +82,9 @@ fn test_fetch_notes_with_locally_corrupted_mixed_fanout_tree() {
     let commit_a = mirror
         .stage_all_and_commit("commit A")
         .expect("commit A should succeed");
+    // Bypass the daemon: its notes push could merge the fixture refs below.
     mirror
-        .git(&["push", "origin", "main"])
+        .git_og(&["push", "origin", "main"])
         .expect("push should succeed");
     let sha_a = commit_a.commit_sha;
 

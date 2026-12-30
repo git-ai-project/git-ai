@@ -1,3 +1,4 @@
+use crate::repos::test_file::ExpectedLineExt;
 use crate::repos::test_repo::{TestRepo, real_git_executable};
 use serde_json::json;
 use std::fs;
@@ -347,24 +348,22 @@ fn test_push_authorship_notes_survives_corrupted_remote_notes_tree() {
     );
 }
 
-/// Simulates the race condition on busy monorepos where another developer
-/// pushes notes between our fetch-merge and push steps, causing a
-/// non-fast-forward rejection. The retry loop should re-fetch, re-merge,
-/// and push successfully.
-#[test]
-fn test_push_authorship_notes_retries_on_concurrent_push() {
-    let (mirror, upstream) = TestRepo::new_with_remote();
-
-    // 1. Create initial commit and push
-    fs::write(mirror.path().join("a.txt"), "a\n").expect("write a");
-    let commit1 = mirror
-        .stage_all_and_commit("first commit")
-        .expect("commit1");
+/// Publish the other clone's notes either immediately or to a staging ref
+/// for the update hook. Return the three commits whose notes must survive.
+fn setup_concurrent_notes_pusher(
+    mirror: &TestRepo,
+    upstream: &TestRepo,
+    notes_push_refspec: &str,
+) -> [String; 3] {
+    let mut first = mirror.filename("a.txt");
+    first.set_contents(vec!["a".ai()]);
+    let initial = mirror.stage_all_and_commit("first commit").unwrap();
+    first.assert_committed_lines(vec!["a".ai()]);
     mirror
         .git_og(&["push", "origin", "main"])
         .expect("setup branch push should succeed");
 
-    // 2. Ensure mirror's initial notes are present on upstream. The preceding
+    // Ensure mirror's initial notes are present on upstream. The preceding
     // branch push can already push authorship notes through the normal push
     // path, so set the bare fixture ref directly instead of racing remote
     // receive policy during test setup.
@@ -378,9 +377,10 @@ fn test_push_authorship_notes_retries_on_concurrent_push() {
         None,
     );
 
-    // 3. Create a second clone that simulates the concurrent pusher
-    let clone2_path = mirror.path().with_extension("concurrent-clone");
-    let _ = fs::remove_dir_all(&clone2_path);
+    // A second clone simulates the concurrent pusher. Its committer identity
+    // comes from git_plumbing's -c flags, so no repo config is needed.
+    let clone2 = tempfile::tempdir().expect("create second clone");
+    let clone2_path = clone2.path();
     git_plumbing(
         mirror.path(),
         &[
@@ -390,27 +390,20 @@ fn test_push_authorship_notes_retries_on_concurrent_push() {
         ],
         None,
     );
-    // Configure clone2 and fetch notes
     git_plumbing(
-        &clone2_path,
-        &["config", "user.email", "other@test.com"],
-        None,
-    );
-    git_plumbing(&clone2_path, &["config", "user.name", "Other"], None);
-    git_plumbing(
-        &clone2_path,
+        clone2_path,
         &["fetch", "origin", "+refs/notes/ai:refs/notes/ai"],
         None,
     );
 
-    // 4. Other clone makes a commit with a note and pushes notes to upstream.
-    //    This advances remote refs/notes/ai beyond what mirror has fetched.
+    // The clone makes a commit, annotates it on top of the fetched remote
+    // notes, and pushes that notes tip to `notes_push_refspec` on upstream.
     fs::write(clone2_path.join("b.txt"), "b\n").expect("write b");
-    git_plumbing(&clone2_path, &["add", "b.txt"], None);
-    git_plumbing(&clone2_path, &["commit", "-m", "other commit"], None);
-    let other_sha = git_plumbing(&clone2_path, &["rev-parse", "HEAD"], None);
+    git_plumbing(clone2_path, &["add", "b.txt"], None);
+    git_plumbing(clone2_path, &["commit", "-m", "other commit"], None);
+    let other_sha = git_plumbing(clone2_path, &["rev-parse", "HEAD"], None);
     git_plumbing(
-        &clone2_path,
+        clone2_path,
         &[
             "notes",
             "--ref=ai",
@@ -421,46 +414,372 @@ fn test_push_authorship_notes_retries_on_concurrent_push() {
         ],
         None,
     );
+    git_plumbing(clone2_path, &["push", "origin", notes_push_refspec], None);
+
+    let mut last = mirror.filename("c.txt");
+    last.set_contents(vec!["c".ai()]);
+    let local = mirror.stage_all_and_commit("mirror commit").unwrap();
+    last.assert_committed_lines(vec!["c".ai()]);
+    [initial.commit_sha, other_sha, local.commit_sha]
+}
+
+fn assert_upstream_notes(upstream: &TestRepo, commits: [String; 3]) {
+    let notes = git_plumbing(upstream.path(), &["notes", "--ref=ai", "list"], None);
+    for sha in commits {
+        assert!(
+            notes.lines().any(|line| line
+                .split_once(' ')
+                .is_some_and(|(_, target)| target == sha)),
+            "missing note for {sha} in {notes}"
+        );
+    }
+}
+
+/// Notes already on the remote are merged by the first pre-push fetch.
+#[test]
+fn test_push_authorship_notes_merges_existing_remote_notes() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    let commits = setup_concurrent_notes_pusher(&mirror, &upstream, "refs/notes/ai:refs/notes/ai");
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let output = result.expect("push should succeed on the first attempt");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap()["ok"],
+        true
+    );
+    assert_eq!(transport, ["fetch", "push"]);
+    assert_upstream_notes(&upstream, commits);
+}
+
+/// Publish the staged notes from an update hook, after receive-pack has
+/// advertised its refs. The old value also covers a ref that didn't exist.
+#[cfg(unix)]
+fn advance_notes_during_update(upstream: &TestRepo) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let hook = upstream.path().join("hooks/update");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+if [ "$1" = "refs/notes/ai" ] && [ ! -f mid-push-race-done ]; then
+    git update-ref refs/notes/ai refs/notes/pending-ai "$2" && : > mid-push-race-done
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Advance the advertised notes tip just before receive-pack commits the
+/// update. The first push must lose the compare-and-swap on the server.
+#[cfg(unix)]
+#[test]
+fn test_push_authorship_notes_retries_when_remote_notes_advance_mid_push() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    let commits =
+        setup_concurrent_notes_pusher(&mirror, &upstream, "refs/notes/ai:refs/notes/pending-ai");
+    advance_notes_during_update(&upstream);
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    assert!(
+        upstream.path().join("mid-push-race-done").exists(),
+        "update hook should have advanced refs/notes/ai mid-push"
+    );
+    let output = result.expect("push should recover from the remote rejection");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output).unwrap()["ok"],
+        true
+    );
+    assert_eq!(transport, ["fetch", "push", "fetch", "push"]);
+    assert_upstream_notes(&upstream, commits);
+}
+
+/// The first two writers can both see a remote without a notes ref. The
+/// server then reports that the ref already exists, without an actual OID.
+#[cfg(unix)]
+#[test]
+fn test_push_authorship_notes_retries_when_remote_notes_are_created_mid_push() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    let local = add_note(&mirror, "ai", "local");
+    let other = add_note(&upstream, "pending-ai", "other");
+    advance_notes_during_update(&upstream);
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    assert!(
+        upstream.path().join("mid-push-race-done").exists(),
+        "update hook should have created refs/notes/ai mid-push"
+    );
+    result.expect("push should recover from the concurrent creation");
+    assert_eq!(transport, ["fetch", "push", "fetch", "push"]);
+
+    let notes = git_plumbing(upstream.path(), &["notes", "--ref=ai", "list"], None);
+    for entry in [local, other] {
+        assert!(
+            notes.lines().any(|line| line == entry),
+            "missing {entry} in {notes}"
+        );
+    }
+}
+
+/// Older Git versions put the reason in a remote diagnostic, which the
+/// client colors even without a terminal if the user forces it.
+#[cfg(unix)]
+#[test]
+fn test_push_authorship_notes_retries_with_forced_color() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "pending-ai", "other");
+    advance_notes_during_update(&upstream);
+    mirror
+        .git_og(&["config", "color.remote", "always"])
+        .unwrap();
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    result.expect("push should recover from the concurrent creation");
+    assert_eq!(transport, ["fetch", "push", "fetch", "push"]);
+}
+
+/// Return the exact "<note blob> <annotated object>" entry expected on the remote.
+fn add_note(repo: &TestRepo, notes_ref: &str, text: &str) -> String {
+    let object = git_plumbing(
+        repo.path(),
+        &["hash-object", "-w", "--stdin"],
+        Some(text.as_bytes()),
+    );
     git_plumbing(
-        &clone2_path,
-        &["push", "origin", "refs/notes/ai:refs/notes/ai"],
+        repo.path(),
+        &["notes", "--ref", notes_ref, "add", "-m", text, &object],
         None,
     );
+    let blob = git_plumbing(
+        repo.path(),
+        &["notes", "--ref", notes_ref, "list", &object],
+        None,
+    );
+    format!("{blob} {object}")
+}
 
-    // 5. Mirror makes another commit (notes auto-created by hook).
-    //    Mirror's local refs/notes/ai is now behind remote.
-    fs::write(mirror.path().join("c.txt"), "c\n").expect("write c");
-    let _commit3 = mirror
-        .stage_all_and_commit("mirror commit")
-        .expect("commit3");
-
-    // 6. Push authorship notes. The retry loop should:
-    //    - Attempt 1: fetch, merge, push → fails (non-fast-forward if
-    //      remote was updated between merge and push, or succeeds on first try)
-    //    - Attempt 2+: re-fetch, re-merge, push → succeeds
-    //    In this test, the remote is already ahead, so the first attempt's
-    //    fetch+merge will incorporate the other clone's notes, and push succeeds.
+fn push_notes_with_trace(mirror: &TestRepo) -> (Result<String, String>, Vec<String>) {
+    let log = mirror.test_home_path().join("notes-spawns.log");
     let request = json!({"remote_name": "origin"}).to_string();
-    let push_output = mirror
-        .git_ai(&["push-authorship-notes", "--json", &request])
-        .expect("push-authorship-notes should succeed after retry");
-    let push_json: serde_json::Value =
-        serde_json::from_str(push_output.trim()).expect("push output should be JSON");
-    assert_eq!(
-        push_json["ok"],
-        true,
-        "push should eventually succeed, got: {}",
-        push_output.trim()
+    let result = mirror.git_ai_with_env(
+        &["push-authorship-notes", "--json", &request],
+        &[("GIT_AI_SPAWN_LOG", log.to_str().unwrap())],
     );
+    let transport = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter(|cmd| matches!(*cmd, "fetch" | "push"))
+        .map(str::to_owned)
+        .collect();
+    (result, transport)
+}
 
-    // 7. Verify all notes are present on upstream
-    let notes_list = git_plumbing(upstream.path(), &["notes", "--ref=ai", "list"], None);
-    assert!(
-        notes_list.contains(&commit1.commit_sha),
-        "upstream should have note for mirror's first commit"
+#[test]
+fn test_push_authorship_notes_retries_after_fetch_first() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+
+    // Build two independent notes commits on a shared base. Keep the competing
+    // tip out of the mirror so Git reports "fetch first" on the first push.
+    let base = add_note(&mirror, "ai", "shared");
+    mirror.git_og(&["push", "origin", "refs/notes/ai"]).unwrap();
+    let local = add_note(&mirror, "ai", "local");
+    upstream
+        .git_og(&["update-ref", "refs/notes/other", "refs/notes/ai"])
+        .unwrap();
+    let other = add_note(&upstream, "other", "other");
+
+    // Git passes the bare repo path as the final argument. Publish the other
+    // tip after our fetch, just before receive-pack advertises it. Setting the
+    // same tip again on the retry is a no-op.
+    let receive_pack = r#"publish() {
+        git -C "$1" update-ref refs/notes/ai refs/notes/other &&
+        exec git receive-pack "$1"
+    }; publish"#;
+    mirror
+        .git_og(&["config", "remote.origin.receivepack", receive_pack])
+        .unwrap();
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    result.expect("push should recover from the stale notes tip");
+    assert_eq!(transport, ["fetch", "push", "fetch", "push"]);
+
+    let notes = git_plumbing(upstream.path(), &["notes", "--ref=ai", "list"], None);
+    for entry in [base, local, other] {
+        assert!(
+            notes.lines().any(|line| line == entry),
+            "missing {entry} in {notes}"
+        );
+    }
+    upstream
+        .git_og(&[
+            "merge-base",
+            "--is-ancestor",
+            "refs/notes/other",
+            "refs/notes/ai",
+        ])
+        .unwrap();
+}
+
+#[test]
+fn test_push_authorship_notes_bounds_repeated_fetch_first_rejections() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "ai", "other");
+
+    // Annotate the previous notes tip to advance the remote on every push.
+    let receive_pack = r#"advance() {
+        git -C "$1" -c user.name=Test -c user.email=test@example.org notes --ref=ai add -m other refs/notes/ai &&
+        exec git receive-pack "$1"
+    }; advance"#;
+    mirror
+        .git_og(&["config", "remote.origin.receivepack", receive_pack])
+        .unwrap();
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let error = result.expect_err("the remote kept moving");
+    assert!(error.contains("fetch first"), "{error}");
+    assert_eq!(
+        transport,
+        ["fetch", "push", "fetch", "push", "fetch", "push"]
     );
-    assert!(
-        notes_list.contains(&other_sha),
-        "upstream should have note from concurrent pusher"
+}
+
+#[test]
+fn test_push_authorship_notes_does_not_retry_policy_rejection() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    add_note(&mirror, "ai", "local");
+    upstream
+        .git_og(&["config", "receive.hideRefs", "refs/notes/ai"])
+        .unwrap();
+
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let error = result.expect_err("the remote forbids updating this ref");
+    assert!(error.contains("deny updating a hidden ref"), "{error}");
+    assert_eq!(transport, ["fetch", "push"]);
+}
+
+fn set_push_urls(mirror: &TestRepo, urls: [&std::path::Path; 2]) {
+    for url in urls {
+        mirror
+            .git_og(&[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                url.to_str().unwrap(),
+            ])
+            .unwrap();
+    }
+}
+
+#[test]
+fn test_push_authorship_notes_does_not_retry_mixed_push_url_results() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    let other = TestRepo::new_bare();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "ai", "shared");
+    add_note(&other, "ai", "other");
+    set_push_urls(&mirror, [upstream.path(), other.path()]);
+
+    // Only the first URL is fetched. Repeating that fetch can't reconcile
+    // the second URL, and the first one already accepted our update.
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let error = result.expect_err("the second push URL has its own notes");
+    assert!(error.contains("fetch first"), "{error}");
+    assert_eq!(transport, ["fetch", "push"]);
+}
+
+/// Answer each push of the notes ref with the next line, through a
+/// proc-receive hook. "ok" ends the exchange without updating the ref.
+#[cfg(unix)]
+fn push_notes_with_replies(replies: &str) -> (Result<String, String>, Vec<String>) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "ai", "other");
+    upstream
+        .git_og(&["config", "receive.procReceiveRefs", "refs/notes/ai"])
+        .unwrap();
+    fs::write(upstream.path().join("replies"), replies).unwrap();
+    let hook = upstream.path().join("hooks/proc-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        r#"#!/bin/sh
+echo push >> pushes
+reply=$(sed -n "$(($(wc -l < pushes)))p" replies)
+printf '000eversion=1\n0000%04x%s0000' $((${#reply} + 4)) "$reply"
+cat >/dev/null
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    push_notes_with_trace(&mirror)
+}
+
+/// JGit reports "failed to lock" both for a lost race and for permanent
+/// failures.
+#[cfg(unix)]
+#[test]
+fn test_push_authorship_notes_retries_failed_to_lock_once() {
+    let (result, transport) = push_notes_with_replies(
+        "ng refs/notes/ai failed to lock\nng refs/notes/ai failed to lock\nok refs/notes/ai\n",
     );
+    let error = result.expect_err("the second lock failure should be final");
+    assert!(error.contains("(failed to lock)"), "{error}");
+    assert_eq!(transport, ["fetch", "push", "fetch", "push"]);
+}
+
+/// An earlier race must not use up the retry for "failed to lock".
+#[cfg(unix)]
+#[test]
+fn test_push_authorship_notes_retries_failed_to_lock_after_a_race() {
+    let (result, transport) = push_notes_with_replies(
+        "ng refs/notes/ai fetch first\nng refs/notes/ai failed to lock\nok refs/notes/ai\n",
+    );
+    result.expect("the third push should be accepted");
+    assert_eq!(
+        transport,
+        ["fetch", "push", "fetch", "push", "fetch", "push"]
+    );
+}
+
+#[test]
+fn test_push_authorship_notes_does_not_retry_a_fatal_second_push_url() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    let other = TestRepo::new_bare();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "ai", "shared");
+    add_note(&other, "ai", "other");
+    let missing = mirror.path().join("missing.git");
+    set_push_urls(&mirror, [other.path(), &missing]);
+
+    // Only the first destination produces a porcelain status. The second
+    // fails before it can advertise any refs.
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let error = result.expect_err("the second push URL does not exist");
+    assert!(
+        error.contains("fetch first") && error.contains("fatal:"),
+        "{error}"
+    );
+    assert_eq!(transport, ["fetch", "push"]);
+}
+
+#[test]
+fn test_push_authorship_notes_stops_if_retry_fetch_fails() {
+    let (mirror, upstream) = TestRepo::new_with_remote();
+    add_note(&mirror, "ai", "local");
+    add_note(&upstream, "ai", "other");
+    mirror
+        .git_og(&["config", "remote.origin.uploadpack", "false"])
+        .unwrap();
+
+    // The initial fetch is best effort. Once Git reports a stale tip, another
+    // push without a successful refresh cannot resolve the rejection.
+    let (result, transport) = push_notes_with_trace(&mirror);
+    let error = result.expect_err("push needs the other writer's notes");
+    assert!(error.contains("fetch first"), "{error}");
+    assert_eq!(transport, ["fetch", "push", "fetch"]);
 }
