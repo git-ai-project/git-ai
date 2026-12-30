@@ -19,6 +19,7 @@ pub mod install_wsl;
 pub mod log;
 pub mod login;
 pub mod logout;
+pub mod metrics_db;
 pub mod notes_migrate;
 pub mod personal_dashboard;
 pub mod reingest;

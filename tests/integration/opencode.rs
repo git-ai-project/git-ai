@@ -19,6 +19,72 @@ fn opencode_sqlite_fixture_path() -> std::path::PathBuf {
 }
 
 #[test]
+fn test_replayed_claude_hook_does_not_override_opencode_attribution() {
+    use crate::repos::test_file::ExpectedLineExt;
+    use crate::repos::test_repo::TestRepo;
+
+    let storage = tempfile::tempdir().unwrap();
+    let db_path = storage.path().join("opencode.db");
+    fs::copy(opencode_sqlite_fixture_path().join("opencode.db"), &db_path).unwrap();
+    let session_id = "ses_fixture_oc_1";
+    {
+        let conn = git_ai::sqlite::open_with_memory_limits(&db_path).unwrap();
+        conn.execute(
+            "UPDATE message SET session_id = ?1, data = replace(data, 'gpt-5', 'claude-opus-5.5')",
+            [session_id],
+        )
+        .unwrap();
+    }
+
+    let repo = TestRepo::new();
+    let root = repo.canonical_path();
+    let path = root.join("o.ts");
+    let checkpoint = |preset: &str, event: &str| {
+        let payload = if preset == "claude" {
+            json!({
+                "session_id": session_id,
+                "transcript_path": storage.path().join("nonexistent.jsonl"),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": path},
+                "tool_use_id": "call1",
+                "hook_event_name": event,
+                "cwd": root,
+            })
+        } else {
+            json!({
+                "session_id": session_id,
+                "tool_name": "edit",
+                "tool_input": {"filePath": path},
+                "tool_use_id": "call1",
+                "hook_event_name": event,
+                "cwd": root,
+            })
+        };
+        repo.git_ai_with_env(
+            &["checkpoint", preset, "--hook-input", &payload.to_string()],
+            &[("GIT_AI_OPENCODE_STORAGE_PATH", db_path.to_str().unwrap())],
+        )
+        .unwrap();
+    };
+    checkpoint("opencode", "PreToolUse");
+    checkpoint("claude", "PreToolUse");
+    fs::write(&path, "export const a = 1\nexport const b = 2\n").unwrap();
+    checkpoint("claude", "PostToolUse");
+    checkpoint("opencode", "PostToolUse");
+    repo.stage_all_and_commit("OpenCode edit").unwrap();
+    repo.filename("o.ts").assert_committed_lines(crate::lines![
+        "export const a = 1".ai(),
+        "export const b = 2".ai(),
+    ]);
+    let stats = repo.git_ai(&["stats", "HEAD", "--json"]).unwrap();
+    let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(
+        stats["tool_model_breakdown"],
+        json!({"opencode::claude-opus-5.5": {"ai_additions": 2, "ai_accepted": 2}})
+    );
+}
+
+#[test]
 fn test_opencode_raw_event_fidelity() {
     use chrono::{DateTime, Utc};
     use git_ai::streams::agent::Agent;

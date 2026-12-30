@@ -1820,6 +1820,139 @@ fn test_rename_and_edit_same_commit() {
     renamed.assert_committed_lines(crate::lines!["ai-1".ai(), "ai-2".ai(), "new-ai".ai(),]);
 }
 
+#[test]
+fn test_checkpointed_ai_edit_follows_pre_commit_rename() {
+    let repo = TestRepo::new();
+    let source = "changes/live/design.txt";
+    let destination = "changes/archive/design.txt";
+    let source_path = repo.path().join(source);
+    let destination_path = repo.path().join(destination);
+    fs::create_dir_all(source_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(destination_path.parent().unwrap()).unwrap();
+
+    let baseline = (1..=10)
+        .map(|n| format!("tracked design line {n}"))
+        .collect::<Vec<_>>();
+    let baseline_text = format!("{}\n", baseline.join("\n"));
+    let mut expected = baseline
+        .iter()
+        .map(|line| line.as_str().unattributed_human())
+        .collect::<Vec<_>>();
+    fs::write(&source_path, &baseline_text).unwrap();
+    repo.stage_all_and_commit("Track design").unwrap();
+    repo.filename(source)
+        .assert_committed_lines(expected.clone());
+
+    let ai_line = "AI design recommendation";
+    repo.git_ai(&["checkpoint", "human", source]).unwrap();
+    fs::write(&source_path, format!("{baseline_text}{ai_line}\n")).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", source]).unwrap();
+    fs::rename(&source_path, &destination_path).unwrap();
+    repo.stage_all_and_commit("Move edited design").unwrap();
+
+    let diff = repo
+        .git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "HEAD",
+        ])
+        .unwrap();
+    assert!(diff.starts_with('R'), "Git must detect the rename: {diff}");
+    assert!(
+        diff.trim_end()
+            .ends_with(&format!("\t{source}\t{destination}"))
+    );
+    expected.push(ai_line.ai());
+    repo.filename(destination).assert_committed_lines(expected);
+}
+
+#[rstest::rstest]
+#[case::insertion(false)]
+#[case::replacement(true)]
+fn test_staged_rename_carries_unstaged_ai_edit(#[case] replace: bool) {
+    let repo = TestRepo::new();
+    let baseline = "first baseline line\nsecond baseline line\n";
+    let source = repo.path().join("original.txt");
+    fs::write(&source, baseline).unwrap();
+    repo.stage_all_and_commit("Track original").unwrap();
+    let original_lines = crate::lines![
+        "first baseline line".unattributed_human(),
+        "second baseline line".unattributed_human(),
+    ];
+    repo.filename("original.txt")
+        .assert_committed_lines(original_lines.clone());
+
+    let ai_line = "Generated recommendation";
+    repo.git_ai(&["checkpoint", "human", "original.txt"])
+        .unwrap();
+    let edited = if replace {
+        format!("first baseline line\n{ai_line}\n")
+    } else {
+        format!("{baseline}{ai_line}\n")
+    };
+    fs::write(&source, &edited).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "original.txt"])
+        .unwrap();
+    repo.git(&["mv", "original.txt", "renamed.txt"]).unwrap();
+    let rename = repo.commit("Stage only the rename").unwrap();
+    assert_eq!(repo.git(&["show", "HEAD:renamed.txt"]).unwrap(), baseline);
+    assert!(rename.authorship_log.attestations.is_empty());
+
+    let mut expected = original_lines;
+    if replace {
+        expected.pop();
+    }
+    expected.push(ai_line.ai());
+    repo.stage_all_and_commit("Commit the AI edit").unwrap();
+    repo.filename("renamed.txt")
+        .assert_committed_lines(expected);
+}
+
+#[test]
+fn test_checkpointed_ai_edit_follows_nfd_source_rename() {
+    let repo = TestRepo::new();
+    repo.git_og(&["config", "core.quotePath", "false"]).unwrap();
+    repo.git_og(&["config", "core.precomposeUnicode", "false"])
+        .unwrap();
+    let source = "cafe\u{0301}.txt";
+    let destination = "renamed.txt";
+    let baseline = "first tracked design line\nsecond tracked design line\n";
+    let mut expected = crate::lines![
+        "first tracked design line".unattributed_human(),
+        "second tracked design line".unattributed_human(),
+    ];
+    let source_path = repo.path().join(source);
+    fs::write(&source_path, baseline).unwrap();
+    repo.stage_all_and_commit("Track the decomposed filename")
+        .unwrap();
+    repo.filename(source)
+        .assert_committed_lines(expected.clone());
+
+    let ai_line = "Generated recommendation";
+    repo.git_ai(&["checkpoint", "human", source]).unwrap();
+    fs::write(&source_path, format!("{baseline}{ai_line}\n")).unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", source]).unwrap();
+    fs::rename(&source_path, repo.path().join(destination)).unwrap();
+    repo.stage_all_and_commit("Move the edited file").unwrap();
+
+    let diff = repo
+        .git(&[
+            "diff-tree",
+            "--no-commit-id",
+            "--name-status",
+            "-r",
+            "-M",
+            "HEAD",
+        ])
+        .unwrap();
+    assert!(diff.starts_with('R') && diff.contains(source), "{diff}");
+    expected.push(ai_line.ai());
+    repo.filename(destination).assert_committed_lines(expected);
+}
+
 // =============================================================================
 // Category F: Secondary file missing from multi-file commit note
 //

@@ -161,7 +161,8 @@ pub(super) fn parse_vscode_native_hooks(
     let tool_input = data.get("tool_input").or_else(|| data.get("toolInput"));
     let tool_response = data
         .get("tool_response")
-        .or_else(|| data.get("toolResponse"));
+        .or_else(|| data.get("toolResponse"))
+        .or_else(|| data.get("toolResult"));
 
     // Extract file paths from tool_input and tool_response only (not session-level data)
     let extracted_paths =

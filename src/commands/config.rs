@@ -122,6 +122,9 @@ fn print_config_help() {
     println!(
         "  transcript_streaming_lookback_days  Days to look back when sweeping transcripts (0 = unlimited)"
     );
+    println!(
+        "  metrics_retention_days        Days to keep local metrics, uploaded or not (default: 365)"
+    );
     println!("  max_checkpoint_file_size_bytes      Per-file checkpoint content limit in bytes");
     println!("  max_checkpoint_total_size_bytes     Per-checkpoint content limit in bytes");
     println!("  max_checkpoint_total_lines          Per-checkpoint content limit in lines");
@@ -160,6 +163,7 @@ fn print_config_help() {
     println!("  git-ai config set codex_hooks_format hooks_json");
     println!("  git-ai config set allow_superuser true");
     println!("  git-ai config set transcript_streaming_lookback_days 1");
+    println!("  git-ai config set metrics_retention_days 7");
     println!("  git-ai config set daemon_memory_limit_mb 1024");
     println!("  git-ai config set custom_attributes '{{\"team\":\"platform\"}}'");
     println!("  git-ai config --add custom_attributes.team platform");
@@ -386,6 +390,11 @@ fn show_all_config() -> Result<(), String> {
         Value::Bool(runtime_config.allow_superuser()),
     );
 
+    effective_config.insert(
+        "metrics_retention_days".to_string(),
+        Value::Number(runtime_config.metrics_retention_days().into()),
+    );
+
     // transcript_streaming_lookback_days: runtime normalizes 0 -> None (unlimited).
     // Surface unlimited as 0 so it round-trips through `config set`.
     effective_config.insert(
@@ -548,6 +557,9 @@ fn get_config_value(key: &str) -> Result<(), String> {
                 Value::String(runtime_config.codex_hooks_format().as_str().to_string())
             }
             "allow_superuser" => Value::Bool(runtime_config.allow_superuser()),
+            "metrics_retention_days" => {
+                Value::Number(runtime_config.metrics_retention_days().into())
+            }
             "transcript_streaming_lookback_days" => Value::Number(
                 runtime_config
                     .transcript_streaming_lookback_days()
@@ -868,6 +880,17 @@ fn set_config_value(key: &str, value: &str, add_mode: bool) -> Result<(), String
                 file_config.allow_superuser = Some(bool_value);
                 crate::config::save_file_config(&file_config)?;
                 println!("[allow_superuser]: {}", bool_value);
+            }
+            "metrics_retention_days" => {
+                let days = value
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&days| days > 0)
+                    .ok_or("metrics_retention_days must be a positive integer")?;
+                file_config.metrics_retention_days = Some(days);
+                crate::config::save_file_config(&file_config)?;
+                println!("[metrics_retention_days]: {days}");
             }
             "transcript_streaming_lookback_days" => {
                 let days = value.trim().parse::<u32>().map_err(|_| {
@@ -1267,6 +1290,13 @@ fn unset_config_value(key: &str) -> Result<(), String> {
                 crate::config::save_file_config(&file_config)?;
                 if let Some(v) = old_value {
                     println!("- [allow_superuser]: {}", v);
+                }
+            }
+            "metrics_retention_days" => {
+                let old_value = file_config.metrics_retention_days.take();
+                crate::config::save_file_config(&file_config)?;
+                if let Some(days) = old_value {
+                    println!("- [metrics_retention_days]: {days}");
                 }
             }
             "transcript_streaming_lookback_days" => {

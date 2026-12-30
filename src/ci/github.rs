@@ -1,5 +1,6 @@
 use crate::ci::ci_context::{CiContext, CiEvent};
 use crate::error::GitAiError;
+use crate::git::refs::ref_exists;
 use crate::git::repository::exec_git;
 use crate::git::repository::find_repository_in_path;
 use serde::{Deserialize, Serialize};
@@ -99,12 +100,12 @@ pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
     if pull_request.merged
         && let Some(merge_commit_sha) = pull_request.merge_commit_sha
     {
-        // Clone the repo
+        // The payload's base branch can already be gone when a stacked PR's
+        // merge job runs.
         exec_git(&[
             "clone".to_string(),
-            "--branch".to_string(),
-            base_ref.clone(),
-            authenticated_url.clone(),
+            "--no-checkout".to_string(),
+            authenticated_url,
             clone_dir.clone(),
         ])?;
 
@@ -116,19 +117,42 @@ pub fn get_github_ci_context() -> Result<Option<CiContext>, GitAiError> {
             "-C".to_string(),
             clone_dir.clone(),
             "fetch".to_string(),
-            authenticated_url.clone(),
+            "origin".to_string(),
             format!("pull/{}/head:refs/github/pr/{}", pr_number, pr_number),
         ])?;
 
-        let repo = find_repository_in_path(&clone_dir.clone())?;
+        let repo = find_repository_in_path(&clone_dir)?;
+
+        // A squash or rebase result is not necessarily reachable from the PR head.
+        if repo
+            .revparse_single(&format!("{merge_commit_sha}^{{commit}}"))
+            .is_err()
+        {
+            exec_git(&[
+                "-C".to_string(),
+                clone_dir.clone(),
+                "fetch".to_string(),
+                "--no-tags".to_string(),
+                "--".to_string(),
+                "origin".to_string(),
+                format!("{merge_commit_sha}:refs/git-ai/github/pr/{pr_number}/merge-commit"),
+            ])?;
+        }
+
+        let remote_base_ref = format!("refs/remotes/origin/{base_ref}");
+        let base_ref = if ref_exists(&repo, &remote_base_ref) {
+            remote_base_ref
+        } else {
+            base_sha.clone()
+        };
 
         return Ok(Some(CiContext {
             repo,
             event: CiEvent::Merge {
                 merge_commit_sha,
-                head_ref: head_ref.clone(),
-                head_sha: head_sha.clone(),
-                base_ref: base_ref.clone(),
+                head_ref,
+                head_sha,
+                base_ref,
                 base_sha,
                 fork_clone_url: authenticated_fork_url,
             },

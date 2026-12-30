@@ -29,6 +29,11 @@ impl ClaudePreset {
                 .map(|p| p.contains(".cursor"))
                 .unwrap_or(false)
     }
+
+    fn is_opencode_hook_payload(data: &serde_json::Value) -> bool {
+        parse::optional_str(data, "hook_source") == Some("opencode-plugin")
+            || parse::optional_str(data, "session_id").is_some_and(|id| id.starts_with("ses_"))
+    }
 }
 
 impl AgentPreset for ClaudePreset {
@@ -46,6 +51,9 @@ impl AgentPreset for ClaudePreset {
             return Err(GitAiError::PresetError(
                 "Skipping Cursor hook payload in Claude preset; use cursor hooks.".to_string(),
             ));
+        }
+        if Self::is_opencode_hook_payload(&data) {
+            return Ok(Vec::new());
         }
 
         let tool_class = parse::optional_str_multi(&data, &["tool_name", "toolName"])
@@ -324,5 +332,55 @@ mod tests {
         })
         .to_string();
         assert!(ClaudePreset.parse(&input, "t_test123456789a").is_err());
+    }
+
+    #[test]
+    fn test_claude_ignores_replayed_opencode_payloads() {
+        for event in ["PreToolUse", "PostToolUse"] {
+            for (field, value) in [
+                ("session_id", "ses_fixture_oc_1"),
+                ("hook_source", "opencode-plugin"),
+            ] {
+                let mut input: serde_json::Value =
+                    serde_json::from_str(&make_claude_hook_input(event, "Edit")).unwrap();
+                input[field] = json!(value);
+                let events = ClaudePreset
+                    .parse(&input.to_string(), "t_test123456789a")
+                    .unwrap();
+                assert!(events.is_empty(), "{event}: {field}={value}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_claude_missing_transcript_still_uses_unknown_model() {
+        let temp = tempfile::tempdir().unwrap();
+        let input = json!({
+            "session_id": "cb947e5b-246e-4253-a953-631f7e464c6b",
+            "transcript_path": temp.path().join("not-created-yet.jsonl"),
+            "cwd": temp.path(),
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "src/main.rs"},
+        });
+        let events = ClaudePreset
+            .parse(&input.to_string(), "t_test123456789a")
+            .unwrap();
+        let [ParsedHookEvent::PostFileEdit(event)] = events.as_slice() else {
+            panic!("Expected a single PostFileEdit event");
+        };
+        assert_eq!(event.context.agent_id.tool, "claude");
+        assert_eq!(event.context.agent_id.model, "unknown");
+
+        let mut invalid_input = input;
+        invalid_input
+            .as_object_mut()
+            .unwrap()
+            .remove("transcript_path");
+        assert!(
+            ClaudePreset
+                .parse(&invalid_input.to_string(), "t_test123456789a")
+                .is_err()
+        );
     }
 }

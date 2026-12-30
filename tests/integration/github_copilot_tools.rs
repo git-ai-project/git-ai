@@ -11,6 +11,72 @@ fn fake_copilot_transcript_path(repo: &TestRepo) -> String {
         .to_string()
 }
 
+#[test]
+fn copilot_camelcase_checkpoint_hooks_attribute_file_edits() {
+    for (tool, transcript, named_events) in [
+        ("Write", false, true),
+        ("replace_string_in_file", true, true),
+        ("edit", false, false),
+    ] {
+        let repo = TestRepo::new();
+        let path = repo.path().join("example.txt");
+        if tool != "Write" {
+            std::fs::write(&path, "Existing line\n").unwrap();
+            repo.stage_all_and_commit("Initial commit").unwrap();
+            repo.filename("example.txt")
+                .assert_committed_lines(crate::lines!["Existing line".unattributed_human()]);
+        }
+
+        let mut input = json!({
+            "cwd": repo.path(),
+            "sessionId": "copilot-camelcase-test",
+            "toolName": tool,
+            "toolArgs": {"path": path}
+        });
+        if transcript {
+            input["transcriptPath"] = json!(fake_copilot_transcript_path(&repo));
+        }
+        if named_events {
+            input["hookEventName"] = json!("preToolUse");
+        }
+        let output = repo
+            .git_ai_with_stdin(
+                &["checkpoint", "github-copilot", "--hook-input", "stdin"],
+                input.to_string().as_bytes(),
+            )
+            .unwrap();
+        assert!(output.contains("checkpoint_requests=1"), "{tool}: {output}");
+
+        let contents = if tool == "Write" {
+            "AI line\n"
+        } else {
+            "Existing line\nAI line\n"
+        };
+        std::fs::write(&path, contents).unwrap();
+        if named_events {
+            input["hookEventName"] = json!("postToolUse");
+        } else {
+            input["toolArgs"] = json!(input["toolArgs"].to_string());
+            input["toolResult"] = json!({"resultType": "success", "textResultForLlm": ""});
+        }
+        let output = repo
+            .git_ai_with_stdin(
+                &["checkpoint", "github-copilot", "--hook-input", "stdin"],
+                input.to_string().as_bytes(),
+            )
+            .unwrap();
+        assert!(output.contains("checkpoint_requests=1"), "{tool}: {output}");
+
+        repo.stage_all_and_commit("Copilot edit").unwrap();
+        let mut file = repo.filename("example.txt");
+        if tool == "Write" {
+            file.assert_committed_lines(crate::lines!["AI line".ai()]);
+        } else {
+            file.assert_committed_lines(crate::lines!["Existing line".human(), "AI line".ai()]);
+        }
+    }
+}
+
 /// Test replace_string_in_file with realistic hook data
 /// This is a normal file edit tool, not a bash tool
 #[test]

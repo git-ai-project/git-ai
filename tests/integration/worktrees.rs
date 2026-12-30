@@ -477,6 +477,161 @@ crate::worktree_test_wrappers! {
     }
 }
 
+#[test]
+fn cross_worktree_update_ref_migrates_pending_working_log() {
+    assert_cross_worktree_update_ref_attribution(false, true);
+}
+
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_for_next_checkpoint() {
+    assert_cross_worktree_update_ref_attribution(true, true);
+}
+
+#[test]
+fn cross_worktree_update_ref_does_not_adopt_working_log_from_unrelated_tip() {
+    assert_cross_worktree_update_ref_attribution(false, false);
+}
+
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_after_status() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Status);
+}
+
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_across_successive_moves() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::FastForward);
+}
+
+#[test]
+fn cross_worktree_update_ref_does_not_recover_across_intermediate_rewrite() {
+    assert_cross_worktree_update_ref_attribution_with(false, false, AfterRefUpdate::FastForward);
+}
+
+#[test]
+fn cross_worktree_update_ref_preserves_working_log_for_amend() {
+    assert_cross_worktree_update_ref_attribution_with(false, true, AfterRefUpdate::Amend);
+}
+
+enum AfterRefUpdate {
+    Commit,
+    Status,
+    FastForward,
+    Amend,
+}
+
+fn assert_cross_worktree_update_ref_attribution(checkpoint_after_update: bool, fast_forward: bool) {
+    assert_cross_worktree_update_ref_attribution_with(
+        checkpoint_after_update,
+        fast_forward,
+        AfterRefUpdate::Commit,
+    );
+}
+
+fn assert_cross_worktree_update_ref_attribution_with(
+    checkpoint_after_update: bool,
+    fast_forward: bool,
+    after_update: AfterRefUpdate,
+) {
+    let repo = crate::repos::test_repo::TestRepo::new();
+    let mut seed = repo.filename("seed.txt");
+    seed.set_contents(crate::lines!["seed".human()]);
+    repo.stage_all_and_commit("initial").unwrap();
+
+    seed.assert_committed_lines(crate::lines!["seed".human()]);
+
+    let worktrees = tempfile::tempdir().unwrap();
+    let linked_wt = worktrees.path().join("linked");
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "feature",
+        linked_wt.to_str().unwrap(),
+    ])
+    .unwrap();
+
+    let file_path = linked_wt.join("ai.txt");
+    fs::write(&file_path, "AI line\n").unwrap();
+    repo.git_ai_from_working_dir(&linked_wt, &["checkpoint", "mock_ai", "ai.txt"])
+        .unwrap();
+    repo.sync_daemon();
+
+    repo.git(&["commit", "--allow-empty", "-m", "destination"])
+        .unwrap();
+    seed.assert_committed_lines(crate::lines!["seed".human()]);
+    let destination = if fast_forward {
+        repo.git(&["rev-parse", "HEAD"]).unwrap()
+    } else {
+        let tree = repo.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
+        repo.git(&["commit-tree", tree.trim(), "-m", "unrelated"])
+            .unwrap()
+    };
+    repo.git(&["update-ref", "refs/heads/feature", destination.trim()])
+        .unwrap();
+    repo.sync_daemon();
+
+    match after_update {
+        AfterRefUpdate::Status => {
+            repo.git_ai_from_working_dir(&linked_wt, &["status", "--json"])
+                .unwrap();
+        }
+        AfterRefUpdate::FastForward => {
+            if fast_forward {
+                repo.git(&["commit", "--allow-empty", "-m", "second destination"])
+                    .unwrap();
+            } else {
+                repo.git(&[
+                    "merge",
+                    "--allow-unrelated-histories",
+                    "--no-edit",
+                    destination.trim(),
+                ])
+                .unwrap();
+            }
+            seed.assert_committed_lines(crate::lines!["seed".human()]);
+            let destination = repo.git(&["rev-parse", "HEAD"]).unwrap();
+            repo.git(&["update-ref", "refs/heads/feature", destination.trim()])
+                .unwrap();
+            repo.sync_daemon();
+        }
+        AfterRefUpdate::Commit | AfterRefUpdate::Amend => {}
+    }
+
+    if checkpoint_after_update {
+        let second_path = linked_wt.join("second.txt");
+        fs::write(&second_path, "Second AI line\n").unwrap();
+        repo.git_ai_from_working_dir(&linked_wt, &["checkpoint", "mock_ai", "second.txt"])
+            .unwrap();
+        repo.sync_daemon();
+        repo.git_from_working_dir(&linked_wt, &["add", "second.txt"])
+            .unwrap();
+    }
+
+    repo.git_from_working_dir(&linked_wt, &["add", "ai.txt"])
+        .unwrap();
+    let commit_args: &[&str] = if matches!(after_update, AfterRefUpdate::Amend) {
+        &["commit", "--amend", "--no-edit"]
+    } else {
+        &["commit", "-qm", "result"]
+    };
+    repo.git_from_working_dir(&linked_wt, commit_args).unwrap();
+
+    let linked_repo = crate::repos::test_repo::TestRepo::new_at_path(&linked_wt);
+    let expected = if fast_forward {
+        "AI line".ai()
+    } else {
+        "AI line".unattributed_human()
+    };
+    linked_repo
+        .filename("ai.txt")
+        .assert_committed_lines(crate::lines![expected]);
+    if checkpoint_after_update {
+        linked_repo
+            .filename("second.txt")
+            .assert_committed_lines(crate::lines!["Second AI line".ai()]);
+    }
+}
+
 // ── Linked-worktree checkpoint routing ──────────────────────────────────────
 //
 // These tests reproduce the bug where an agent whose CWD is the *main* repo

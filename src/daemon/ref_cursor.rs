@@ -2,7 +2,7 @@ use crate::daemon::analyzers::{command_args, normalized_args};
 use crate::daemon::domain::{Confidence, FamilyKey, FamilyState, NormalizedCommand, RefChange};
 use crate::error::GitAiError;
 use crate::git::cli_parser::{
-    explicit_rebase_branch_arg, parse_git_cli_args, summarize_rebase_args,
+    explicit_rebase_branch_arg, is_dry_run, parse_git_cli_args, summarize_rebase_args,
 };
 use crate::git::fast_reader::{FastRefReader, HeadKind};
 use crate::git::find_repository_in_path;
@@ -262,23 +262,24 @@ impl RefCursor {
         &mut self,
         cmd: &mut NormalizedCommand,
         state: &FamilyState,
-    ) -> Result<HashMap<String, String>, GitAiError> {
+    ) -> Result<(HashMap<String, String>, bool), GitAiError> {
         cmd.ref_changes.clear();
         self.initialize_from_command_reflog_start_offsets(cmd)?;
         let command_start_refs =
             refs_at_reflog_start_offsets(&self.family, &cmd.reflog_start_offsets)?;
 
         if cmd.exit_code != 0 && !command_can_move_refs_on_nonzero(cmd.primary_command.as_deref()) {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         }
 
         let Some(primary) = cmd.primary_command.as_deref() else {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         };
         if !command_uses_ref_cursor(primary) {
-            return Ok(command_start_refs);
+            return Ok((command_start_refs, false));
         }
 
+        let mut merge_fast_forward = false;
         match primary {
             "commit" => self.enrich_commit(cmd, state),
             "revert" => self.enrich_revert(cmd, state),
@@ -311,12 +312,23 @@ impl RefCursor {
                 &["checkout:", "switch:"],
                 self.head_expected_transition(cmd, state),
             ),
-            "merge" => self.consume_head_transition_for_command(
-                cmd,
-                state,
-                &["merge"],
-                self.head_expected_transition(cmd, state),
-            ),
+            "merge" => {
+                if let Some(entry) = self.find_head_entry(
+                    cmd.worktree.as_deref(),
+                    &["merge"],
+                    self.head_expected_transition(cmd, state),
+                )? {
+                    // A new merge commit also descends from the old HEAD.
+                    let fast_forward = entry.message.ends_with(": Fast-forward")
+                        || entry
+                            .message
+                            .ends_with(": Fast-forward (no commit created; -m option ignored)");
+                    merge_fast_forward =
+                        fast_forward && merge_entry_at_command_boundary(cmd, &entry);
+                    self.consume_head_entry_for_command(cmd, entry)?;
+                }
+                Ok(())
+            }
             "cherry-pick" => self.enrich_cherry_pick(cmd, state),
             "rebase" => self.consume_rebase_transition(cmd, state),
             "pull" => self.consume_pull_transition(cmd, state),
@@ -329,7 +341,7 @@ impl RefCursor {
         if !cmd.ref_changes.is_empty() {
             cmd.confidence = Confidence::High;
         }
-        Ok(command_start_refs)
+        Ok((command_start_refs, merge_fast_forward))
     }
 
     fn initialize_from_command_reflog_start_offsets(
@@ -378,6 +390,12 @@ impl RefCursor {
                     self.command_start_hints.insert(key.clone(), offset);
                 }
                 self.initialize_reflog_cursor(&key, seed)?;
+            } else if cmd.primary_command.as_deref() == Some("commit")
+                && !is_dry_run(&cmd.invoked_args)
+            {
+                // An EOF capture cannot seed HEAD, but it can distinguish this
+                // commit from older matching entries in the reflog.
+                self.command_start_hints.insert(key, offset);
             } else if command_can_clamp_non_authoritative_cold_seed(cmd) {
                 let seed = self.clamp_seed_to_own_entry(&key, offset, cmd)?;
                 if seed != offset {
@@ -3856,6 +3874,14 @@ fn read_reflog_record_ending_at(
     path: &Path,
     end_offset: u64,
 ) -> Result<Option<ReflogRecord>, GitAiError> {
+    read_reflog_record_ending_at_with_limit(path, end_offset, u64::MAX)
+}
+
+fn read_reflog_record_ending_at_with_limit(
+    path: &Path,
+    end_offset: u64,
+    byte_limit: u64,
+) -> Result<Option<ReflogRecord>, GitAiError> {
     if end_offset == 0 {
         return Ok(None);
     }
@@ -3877,10 +3903,11 @@ fn read_reflog_record_ending_at(
         return Ok(None);
     }
 
+    let lower_bound = end_offset.saturating_sub(byte_limit);
     let mut cursor = end_offset;
     let mut suffix = Vec::new();
-    loop {
-        let chunk_start = cursor.saturating_sub(8192);
+    while cursor > lower_bound {
+        let chunk_start = cursor.saturating_sub(8192).max(lower_bound);
         let chunk_len = (cursor - chunk_start) as usize;
         let mut chunk = vec![0; chunk_len];
         file.seek(SeekFrom::Start(chunk_start))
@@ -3915,6 +3942,81 @@ fn read_reflog_record_ending_at(
         }
         cursor = chunk_start;
     }
+    Ok(None)
+}
+
+pub(super) fn unmirrored_branch_tips(
+    git_dir: &Path,
+    common_dir: &Path,
+    base: &str,
+    commit: Option<&str>,
+) -> Option<Vec<String>> {
+    const RECORD_BYTE_LIMIT: u64 = 8192;
+    const MAX_BRANCH_MOVES: usize = 4;
+
+    fn record_before_commit(path: &Path, base: &str, commit: Option<&str>) -> Option<ReflogRecord> {
+        let end = fs::metadata(path).ok()?.len();
+        let record =
+            read_reflog_record_ending_at_with_limit(path, end, RECORD_BYTE_LIMIT).ok()??;
+        let Some(commit) = commit else {
+            return Some(record);
+        };
+        // The commit itself appends a record; only step back over that exact transition.
+        if record.old != base || record.new != commit {
+            return None;
+        }
+        read_reflog_record_ending_at_with_limit(path, record.start_offset, RECORD_BYTE_LIMIT)
+            .ok()?
+    }
+
+    let HeadKind::Symbolic(reference) = FastRefReader::new(git_dir, common_dir).try_read_head()?
+    else {
+        return None;
+    };
+    if !reference.starts_with("refs/heads/")
+        || !Path::new(&reference)
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return None;
+    }
+    let branch_log = common_dir.join("logs").join(reference);
+    let mut branch = record_before_commit(&branch_log, base, commit)?;
+    if branch.new != base {
+        return None;
+    }
+
+    // Updates from another worktree leave this worktree's HEAD log untouched.
+    // Follow only a short, contiguous branch reflog suffix back to that HEAD.
+    let head_log = git_dir.join("logs").join("HEAD");
+    let head = record_before_commit(&head_log, base, commit)?;
+    if head.new == base {
+        return None;
+    }
+    let mut tips = vec![branch.new.clone()];
+    for move_index in 0..MAX_BRANCH_MOVES {
+        if branch.old == branch.new || !valid_non_zero_oid(&branch.old) {
+            return None;
+        }
+        tips.push(branch.old.clone());
+        if head.new == branch.old {
+            return Some(tips);
+        }
+        if move_index + 1 == MAX_BRANCH_MOVES {
+            break;
+        }
+        let previous = read_reflog_record_ending_at_with_limit(
+            &branch_log,
+            branch.start_offset,
+            RECORD_BYTE_LIMIT,
+        )
+        .ok()??;
+        if previous.new != branch.old {
+            return None;
+        }
+        branch = previous;
+    }
+    None
 }
 
 fn parse_reflog_line(line: &str, start_offset: u64, end_offset: u64) -> Option<ReflogRecord> {
@@ -4473,6 +4575,23 @@ fn reflog_timestamp_window(cmd: &NormalizedCommand) -> ReflogTimestampWindow {
         start_secs: start.min(end),
         end_secs: start.max(end),
     }
+}
+
+fn merge_entry_at_command_boundary(cmd: &NormalizedCommand, entry: &CursorEntry) -> bool {
+    let Some(&start) = cmd.reflog_start_offsets.get(&entry.key) else {
+        return true;
+    };
+    if entry.start_offset >= start {
+        return true;
+    }
+
+    // If ingress captured the reflog late, the merge itself can be the record
+    // ending at the captured offset. A still-earlier record is not evidence
+    // that a no-op merge moved HEAD.
+    entry.end_offset == start
+        && entry
+            .timestamp_secs
+            .is_some_and(|timestamp| reflog_timestamp_window(cmd).contains(timestamp))
 }
 
 fn unix_nanos_to_reflog_secs(value: u128) -> i64 {

@@ -1,8 +1,12 @@
 use git_ai::authorship::authorship_log_serialization::AuthorshipLog;
+use git_ai::daemon::open_local_socket_stream_with_timeout;
 
 use crate::repos::test_file::ExpectedLineExt;
-use crate::repos::test_repo::{DaemonTestScope, TestRepo};
+use crate::repos::test_repo::{
+    DaemonTestScope, TestRepo, live_pid_trace_sid, trace_atexit_frame, write_trace_frames,
+};
 use std::fs;
+use std::time::{Duration, SystemTime};
 
 const TRACE2_DISABLED_ENV: [(&str, &str); 3] = [
     ("GIT_TRACE2", "0"),
@@ -651,6 +655,115 @@ fn test_cold_repo_first_traced_merge_is_processed() {
     );
     assert_eq!(read_file(&repo, "feature.txt"), "feature\n");
     assert_no_ai_authorship_for_commit(&repo, &merge_commit);
+}
+
+#[test]
+fn test_cold_daemon_noop_merge_keeps_pending_ai_attribution() {
+    let mut repo = cold_repo();
+    let base = raw_commit_file(&repo, "base.txt", "base\n", "raw base");
+    repo.filename("base.txt")
+        .assert_committed_lines(crate::lines!["base".unattributed_human()]);
+    raw_git(&repo, &["branch", "-M", "main"]);
+    raw_git(&repo, &["checkout", "-b", "feature"]);
+    raw_git(&repo, &["checkout", "main"]);
+    let advanced = raw_commit_file(&repo, "main.txt", "main\n", "raw main advance");
+    repo.filename("main.txt")
+        .assert_committed_lines(crate::lines!["main".unattributed_human()]);
+    raw_git(&repo, &["checkout", "feature"]);
+    raw_git(&repo, &["merge", "--ff-only", "main"]);
+    assert_eq!(raw_head(&repo), advanced);
+    raw_git(&repo, &["reset", "--hard", &base]);
+    raw_git(&repo, &["branch", "-f", "main", &base]);
+
+    start_cold_daemon(&mut repo);
+    write_file(&repo, "pending.txt", "pending AI\n");
+    repo.git_ai(&["checkpoint", "mock_ai", "pending.txt"])
+        .unwrap();
+    repo.sync_daemon_force();
+
+    let output = run_traced_git(&repo, &["merge", "main"]);
+    assert!(output.contains("Already up to date"), "{output}");
+    assert_eq!(raw_head(&repo), base);
+
+    repo.stage_all_and_commit("commit pending AI").unwrap();
+    repo.filename("base.txt")
+        .assert_committed_lines(crate::lines!["base".unattributed_human()]);
+    repo.filename("pending.txt")
+        .assert_committed_lines(crate::lines!["pending AI".ai()]);
+}
+
+#[test]
+fn test_cold_daemon_fast_forward_merge_with_late_reflog_capture() {
+    let mut repo = cold_repo();
+    let base = raw_commit_file(&repo, "base.txt", "base\n", "raw base");
+    repo.filename("base.txt")
+        .assert_committed_lines(crate::lines!["base".unattributed_human()]);
+    raw_git(&repo, &["branch", "-M", "main"]);
+    raw_git(&repo, &["branch", "feature"]);
+    let advanced = raw_commit_file(&repo, "main.txt", "main\n", "raw main advance");
+    repo.filename("main.txt")
+        .assert_committed_lines(crate::lines!["main".unattributed_human()]);
+    raw_git(&repo, &["checkout", "feature"]);
+    start_cold_daemon(&mut repo);
+    write_file(&repo, "pending.txt", "pending AI\n");
+    repo.git_ai(&["checkpoint", "mock_ai", "pending.txt"])
+        .unwrap();
+    repo.sync_daemon_force();
+
+    let git_dir = repo.canonical_path().join(".git");
+    let working_logs = git_dir.join("ai/working_logs");
+    assert!(working_logs.join(&base).is_dir());
+    let baseline = repo.daemon_total_completion_count();
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    let second = Duration::from_secs(now.as_secs());
+    let started_at_ns = second.as_nanos() as u64 + 1;
+    let output = raw_git(&repo, &["merge", "--ff-only", "main"]);
+    assert!(output.contains("Fast-forward"), "{output}");
+    assert_eq!(raw_head(&repo), advanced);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(git_dir.join("logs/HEAD"))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + second)
+        .unwrap();
+
+    let sid = live_pid_trace_sid("late-merge");
+    let mut stream = open_local_socket_stream_with_timeout(
+        &repo.daemon_trace_socket_path(),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    write_trace_frames(
+        &mut stream,
+        &[
+            serde_json::json!({
+                "event": "start",
+                "sid": sid,
+                "argv": ["git", "merge", "--ff-only", "main"],
+                "time_ns": started_at_ns,
+            }),
+            serde_json::json!({
+                "event": "def_repo",
+                "sid": sid,
+                "worktree": repo.path(),
+                "repo": git_dir,
+                "time_ns": started_at_ns + 1,
+            }),
+            trace_atexit_frame(&sid, 0, now.as_nanos() as u64 + 2),
+        ],
+    );
+    drop(stream);
+    repo.wait_for_daemon_total_completion_count(baseline, baseline + 1);
+    assert!(
+        !working_logs.join(base).exists(),
+        "working log stayed at pre-merge HEAD"
+    );
+    assert!(working_logs.join(advanced).is_dir());
+    repo.stage_all_and_commit("commit pending AI").unwrap();
+    repo.filename("pending.txt")
+        .assert_committed_lines(crate::lines!["pending AI".ai()]);
 }
 
 #[test]

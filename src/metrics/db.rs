@@ -4,14 +4,16 @@
 //! still pending upload; delivered rows are retained as the local history.
 //! Server handles idempotency.
 
+use crate::config::Config;
 use crate::error::GitAiError;
 use crate::metrics::attrs::attr_pos;
 use crate::metrics::events::{checkpoint_pos, otel_trace_pos, session_event_pos};
 use crate::metrics::pos_encoded::sparse_get_string;
 use crate::metrics::types::{MetricEvent, MetricEventId};
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde_json::{Map, Value};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// Current schema version (must match MIGRATIONS.len())
@@ -94,6 +96,15 @@ const MIGRATIONS: &[&str] = &[
 
 /// Global database singleton
 static METRICS_DB: OnceLock<Mutex<MetricsDatabase>> = OnceLock::new();
+static COMPACTING: AtomicBool = AtomicBool::new(false);
+
+struct CompactionGuard;
+
+impl Drop for CompactionGuard {
+    fn drop(&mut self) {
+        COMPACTING.store(false, Ordering::Release);
+    }
+}
 
 /// Record returned from database queries
 #[derive(Debug, Clone)]
@@ -168,8 +179,8 @@ pub struct MetricsDatabase {
 }
 
 impl MetricsDatabase {
-    /// How long metric rows are retained for local history/offline retry (365 days).
-    const METRICS_RETENTION_SECS: u64 = 365 * 24 * 3600;
+    #[cfg(test)]
+    const METRICS_RETENTION_SECS: u64 = Config::DEFAULT_METRICS_RETENTION_DAYS as u64 * 24 * 3600;
     /// Minimum interval between prune passes (24 hours).
     const METRICS_PRUNE_INTERVAL_SECS: u64 = 24 * 3600;
 
@@ -190,15 +201,23 @@ impl MetricsDatabase {
 
     /// Create a new database connection
     fn new() -> Result<Self, GitAiError> {
-        let db_path = Self::database_path()?;
+        Self::open_or_create(&Self::database_path()?)
+    }
 
-        // Ensure parent directory exists
+    fn open_or_create(db_path: &std::path::Path) -> Result<Self, GitAiError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        // Open with WAL mode and performance optimizations
-        let conn = crate::sqlite::open_with_memory_limits(&db_path)?;
+        let new_db = match db_path.metadata() {
+            Ok(metadata) => metadata.len() == 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(error.into()),
+        };
+        let conn = crate::sqlite::open_with_memory_limits(db_path)?;
+        if new_db {
+            conn.pragma_update(None, "auto_vacuum", "FULL")?;
+        }
         conn.execute_batch(
             r#"
             PRAGMA journal_mode=WAL;
@@ -219,18 +238,7 @@ impl MetricsDatabase {
     }
 
     fn new_fallback_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
-        let conn = crate::sqlite::open_with_memory_limits(path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-        Ok(db)
+        Self::open_or_create(path)
     }
 
     #[cfg(test)]
@@ -253,22 +261,7 @@ impl MetricsDatabase {
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_at_path(path: &std::path::Path) -> Result<Self, GitAiError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let conn = crate::sqlite::open_with_memory_limits(path)?;
-        conn.execute_batch(
-            r#"
-            PRAGMA journal_mode=WAL;
-            PRAGMA synchronous=NORMAL;
-            PRAGMA temp_store=MEMORY;
-            "#,
-        )?;
-
-        let mut db = Self { conn };
-        db.initialize_schema()?;
-
-        Ok(db)
+        Self::open_or_create(path)
     }
 
     /// Get database path: ~/.git-ai/internal/metrics-db
@@ -282,6 +275,106 @@ impl MetricsDatabase {
         let home = dirs::home_dir()
             .ok_or_else(|| GitAiError::Generic("Could not determine home directory".to_string()))?;
         Ok(home.join(".git-ai").join("internal").join("metrics-db"))
+    }
+
+    pub(crate) fn compact(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
+        let expected = std::fs::canonicalize(Self::database_path()?)?;
+        if self
+            .conn
+            .path()
+            .and_then(|path| std::fs::canonicalize(path).ok())
+            != Some(expected)
+        {
+            return Err(GitAiError::Generic(
+                "The background service is not using the configured metrics database.".into(),
+            ));
+        }
+        COMPACTING.store(true, Ordering::Release);
+        let _guard = CompactionGuard;
+        self.compact_with_retention(retention_days)
+    }
+
+    pub(crate) fn open_compaction_reader(
+        busy_timeout: std::time::Duration,
+    ) -> Result<Option<Self>, GitAiError> {
+        if !COMPACTING.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let conn = crate::sqlite::open_with_flags_and_memory_limits(
+            Self::database_path()?,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        conn.busy_timeout(busy_timeout)?;
+        Ok(Some(Self { conn }))
+    }
+
+    fn compact_with_retention(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
+        let result = self.compact_and_checkpoint(retention_days);
+        match result {
+            Err(GitAiError::SqliteError(ref error))
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) =>
+            {
+                // A failed VACUUM can leave rolled-back frames occupying the remaining disk space.
+                if let Err(checkpoint_error) = self.truncate_wal() {
+                    tracing::warn!(%checkpoint_error, "Could not reclaim metrics WAL space after failed compaction");
+                }
+                Err(GitAiError::Generic(format!(
+                    "{error}. Free disk space and retry; retention deletions may already have been applied."
+                )))
+            }
+            _ => result,
+        }
+    }
+
+    fn compact_and_checkpoint(&mut self, retention_days: u32) -> Result<usize, GitAiError> {
+        let pruned = self.prune_old_metrics(current_unix_ts(), retention_days)?;
+        // Publish retention before VACUUM can exhaust the space needed to checkpoint it.
+        self.truncate_wal()?;
+        self.conn.pragma_update(None, "auto_vacuum", "FULL")?;
+        #[cfg(feature = "test-support")]
+        self.wait_at_compact_test_barrier()?;
+        let temp_store: i64 = self
+            .conn
+            .pragma_query_value(None, "temp_store", |row| row.get(0))?;
+        self.conn.pragma_update(None, "temp_store", "FILE")?;
+        let vacuum = self.conn.execute_batch("VACUUM");
+        let restore = self.conn.pragma_update(None, "temp_store", temp_store);
+        vacuum?;
+        restore?;
+        self.truncate_wal()?;
+        Ok(pruned)
+    }
+
+    fn truncate_wal(&self) -> Result<(), GitAiError> {
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        if busy != 0 {
+            return Err(GitAiError::Generic(
+                "Could not truncate the metrics WAL because another connection is using it. Retry when it is idle.".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "test-support")]
+    fn wait_at_compact_test_barrier(&self) -> Result<(), GitAiError> {
+        let Some(dir) = std::env::var_os("GIT_AI_TEST_METRICS_COMPACT_BARRIER") else {
+            return Ok(());
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::write(dir.join("compact-started"), [])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let release = dir.join("compact-release");
+        while !release.exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(GitAiError::Generic(
+                    "metrics compaction test barrier timed out".into(),
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
     }
 
     /// Initialize schema and handle migrations
@@ -928,7 +1021,17 @@ impl MetricsDatabase {
             return Ok(());
         }
 
-        let cutoff = now.saturating_sub(Self::METRICS_RETENTION_SECS);
+        match Config::metrics_retention_days_for_prune() {
+            Ok(days) => {
+                self.prune_old_metrics(now, days)?;
+            }
+            Err(error) => tracing::warn!("Skipping metrics retention: {error}"),
+        }
+        Ok(())
+    }
+
+    fn prune_old_metrics(&mut self, now: u64, retention_days: u32) -> Result<usize, GitAiError> {
+        let cutoff = now.saturating_sub(u64::from(retention_days) * 24 * 3600);
         let rows_to_prune = self.old_metric_row_ids(cutoff)?;
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -937,13 +1040,13 @@ impl MetricsDatabase {
         )?;
         {
             let mut stmt = tx.prepare_cached("DELETE FROM metrics WHERE id = ?1")?;
-            for id in rows_to_prune {
+            for id in &rows_to_prune {
                 stmt.execute(params![id])?;
             }
         }
         tx.commit()?;
 
-        Ok(())
+        Ok(rows_to_prune.len())
     }
 
     fn old_metric_row_ids(&self, cutoff: u64) -> Result<Vec<i64>, GitAiError> {

@@ -191,6 +191,7 @@ pub struct Config {
     codex_hooks_format: CodexHooksFormat,
     notes_backend: NotesBackendConfig,
     transcript_streaming_lookback_days: Option<u32>,
+    metrics_retention_days: u32,
     max_checkpoint_file_size_bytes: usize,
     max_checkpoint_total_size_bytes: usize,
     max_checkpoint_total_lines: usize,
@@ -279,6 +280,8 @@ pub struct FileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_streaming_lookback_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_retention_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_checkpoint_file_size_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_checkpoint_total_size_bytes: Option<usize>,
@@ -349,6 +352,7 @@ pub struct ConfigPatch {
     pub notes_backend: Option<NotesBackendConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_streaming_lookback_days: Option<u32>,
+    pub metrics_retention_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_checkpoint_file_size_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -666,6 +670,26 @@ impl Config {
 
     pub fn transcript_streaming_lookback_days(&self) -> Option<u32> {
         self.transcript_streaming_lookback_days
+    }
+
+    pub const DEFAULT_METRICS_RETENTION_DAYS: u32 = 365;
+
+    pub fn metrics_retention_days(&self) -> u32 {
+        self.metrics_retention_days
+    }
+
+    pub(crate) fn metrics_retention_days_for_prune() -> Result<u32, String> {
+        let config = load_file_config_public()?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Ok(patch_json) = env::var("GIT_AI_TEST_CONFIG_PATCH")
+            && let Ok(patch) = serde_json::from_str::<ConfigPatch>(&patch_json)
+            && let Some(days) = patch.metrics_retention_days.filter(|&days| days > 0)
+        {
+            return Ok(days);
+        }
+        Ok(resolve_metrics_retention_days(
+            config.metrics_retention_days,
+        ))
     }
 
     /// Returns the per-file size limit for checkpoint content reads.
@@ -1230,6 +1254,9 @@ fn build_config() -> Config {
         .or(Some(7))
         .and_then(|v| if v == 0 { None } else { Some(v) });
 
+    let metrics_retention_days =
+        resolve_metrics_retention_days(file_cfg.as_ref().and_then(|c| c.metrics_retention_days));
+
     // Checkpoint content limits: env > file > defaults.
     let max_checkpoint_file_size_bytes = env::var("GIT_AI_MAX_CHECKPOINT_FILE_SIZE_BYTES")
         .ok()
@@ -1289,6 +1316,7 @@ fn build_config() -> Config {
             codex_hooks_format,
             notes_backend,
             transcript_streaming_lookback_days,
+            metrics_retention_days,
             max_checkpoint_file_size_bytes,
             max_checkpoint_total_size_bytes,
             max_checkpoint_total_lines,
@@ -1324,11 +1352,21 @@ fn build_config() -> Config {
         codex_hooks_format,
         notes_backend,
         transcript_streaming_lookback_days,
+        metrics_retention_days,
         max_checkpoint_file_size_bytes,
         max_checkpoint_total_size_bytes,
         max_checkpoint_total_lines,
         daemon_memory_limit_mb,
     }
+}
+
+fn resolve_metrics_retention_days(configured_days: Option<u32>) -> u32 {
+    env::var("GIT_AI_METRICS_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|&days| days > 0)
+        .or_else(|| configured_days.filter(|&days| days > 0))
+        .unwrap_or(Config::DEFAULT_METRICS_RETENTION_DAYS)
 }
 
 fn resolve_notes_backend_url(
@@ -1614,12 +1652,13 @@ pub fn load_file_config_public() -> Result<FileConfig, String> {
     let path =
         config_file_path().ok_or_else(|| "Could not determine config file path".to_string())?;
 
-    if !path.exists() {
-        // Return empty config if file doesn't exist
-        return Ok(FileConfig::default());
-    }
-
-    let data = fs::read(&path).map_err(|e| format!("Failed to read config file: {}", e))?;
+    let data = match fs::read(&path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(FileConfig::default());
+        }
+        Err(error) => return Err(format!("Failed to read config file: {error}")),
+    };
 
     parse_file_config_bytes(&data).map_err(|e| format!("Failed to parse config file: {}", e))
 }
@@ -1822,6 +1861,9 @@ fn apply_test_config_patch(config: &mut Config) {
         if let Some(days) = patch.transcript_streaming_lookback_days {
             config.transcript_streaming_lookback_days = if days == 0 { None } else { Some(days) };
         }
+        if let Some(days) = patch.metrics_retention_days.filter(|&days| days > 0) {
+            config.metrics_retention_days = days;
+        }
         if let Some(max_bytes) = patch.max_checkpoint_file_size_bytes {
             config.max_checkpoint_file_size_bytes = max_bytes;
         }
@@ -1876,6 +1918,7 @@ mod tests {
             codex_hooks_format: CodexHooksFormat::ConfigToml,
             notes_backend: NotesBackendConfig::default(),
             transcript_streaming_lookback_days: Some(7),
+            metrics_retention_days: Config::DEFAULT_METRICS_RETENTION_DAYS,
             max_checkpoint_file_size_bytes: DEFAULT_MAX_CHECKPOINT_FILE_SIZE_BYTES,
             max_checkpoint_total_size_bytes: DEFAULT_MAX_CHECKPOINT_TOTAL_SIZE_BYTES,
             max_checkpoint_total_lines: DEFAULT_MAX_CHECKPOINT_TOTAL_LINES,
@@ -2144,6 +2187,7 @@ mod tests {
             codex_hooks_format: CodexHooksFormat::ConfigToml,
             notes_backend: NotesBackendConfig::default(),
             transcript_streaming_lookback_days: Some(7),
+            metrics_retention_days: Config::DEFAULT_METRICS_RETENTION_DAYS,
             max_checkpoint_file_size_bytes: DEFAULT_MAX_CHECKPOINT_FILE_SIZE_BYTES,
             max_checkpoint_total_size_bytes: DEFAULT_MAX_CHECKPOINT_TOTAL_SIZE_BYTES,
             max_checkpoint_total_lines: DEFAULT_MAX_CHECKPOINT_TOTAL_LINES,
@@ -2294,6 +2338,7 @@ mod tests {
             codex_hooks_format: CodexHooksFormat::ConfigToml,
             notes_backend: NotesBackendConfig::default(),
             transcript_streaming_lookback_days: Some(7),
+            metrics_retention_days: Config::DEFAULT_METRICS_RETENTION_DAYS,
             max_checkpoint_file_size_bytes: DEFAULT_MAX_CHECKPOINT_FILE_SIZE_BYTES,
             max_checkpoint_total_size_bytes: DEFAULT_MAX_CHECKPOINT_TOTAL_SIZE_BYTES,
             max_checkpoint_total_lines: DEFAULT_MAX_CHECKPOINT_TOTAL_LINES,

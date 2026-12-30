@@ -943,6 +943,53 @@ fn test_forward_reset_keep_preserves_uncommitted_ai_attribution() {
     ]);
 }
 
+#[test]
+fn test_sibling_reset_keep_preserves_uncommitted_ai_attribution() {
+    let repo = TestRepo::new();
+    let mut file = repo.filename("f");
+    let file_path = repo.path().join("f");
+
+    fs::write(&file_path, "base line\n").unwrap();
+    let base = repo.stage_all_and_commit("Base").unwrap();
+    file.assert_committed_lines(crate::lines!["base line".unattributed_human()]);
+
+    fs::write(&file_path, "base line\ncommitted line\n").unwrap();
+    repo.stage_all_and_commit("Original tip").unwrap();
+    file.assert_committed_lines(crate::lines![
+        "base line".unattributed_human(),
+        "committed line".unattributed_human(),
+    ]);
+
+    let tree = repo.git(&["rev-parse", "HEAD^{tree}"]).unwrap();
+    let sibling = repo
+        .git(&[
+            "commit-tree",
+            tree.trim(),
+            "-p",
+            &base.commit_sha,
+            "-m",
+            "Sibling tip",
+        ])
+        .unwrap();
+
+    repo.git_ai(&["checkpoint", "human", "f"]).unwrap();
+    fs::write(&file_path, "base line\ncommitted line\npending AI line\n").unwrap();
+    repo.git_ai(&["checkpoint", "mock_ai", "f"]).unwrap();
+
+    repo.git(&["reset", "--keep", sibling.trim()]).unwrap();
+    assert_eq!(
+        repo.git(&["rev-parse", "HEAD"]).unwrap().trim(),
+        sibling.trim()
+    );
+    repo.stage_all_and_commit("Commit AI work after sibling reset --keep")
+        .unwrap();
+    file.assert_committed_lines(crate::lines![
+        "base line".unattributed_human(),
+        "committed line".unattributed_human(),
+        "pending AI line".ai(),
+    ]);
+}
+
 /// Same bug via the real-world sequence that surfaced it (IDE "sync/update
 /// project": stash local changes -> forward reset onto newer upstream ->
 /// stash pop -> commit).
@@ -1007,4 +1054,5 @@ crate::reuse_tests_in_worktree!(
     test_forward_reset_mixed_preserves_uncommitted_ai_attribution,
     test_forward_reset_keep_preserves_uncommitted_ai_attribution,
     test_forward_reset_stash_pop_preserves_ai_attribution,
+    test_sibling_reset_keep_preserves_uncommitted_ai_attribution,
 );

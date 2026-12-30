@@ -524,8 +524,27 @@ fn test_lite_mode_moves_working_log_for_multi_step_checked_out_update_ref() {
 }
 
 #[test]
-fn test_lite_mode_does_not_move_working_log_for_fast_forward_merge() {
-    let repo = lite_repo();
+fn test_lite_mode_fast_forward_merge_preserves_ai_attribution() {
+    assert_fast_forward_merge_preserves_ai_attribution(
+        lite_repo(),
+        &["merge", "--ff-only", "feature"],
+    );
+}
+
+#[test]
+fn test_fast_forward_merge_preserves_ai_attribution() {
+    assert_fast_forward_merge_preserves_ai_attribution(TestRepo::new(), &["merge", "feature"]);
+}
+
+#[test]
+fn test_ff_only_merge_preserves_ai_attribution() {
+    assert_fast_forward_merge_preserves_ai_attribution(
+        TestRepo::new(),
+        &["merge", "--ff-only", "feature"],
+    );
+}
+
+fn assert_fast_forward_merge_preserves_ai_attribution(repo: TestRepo, merge_args: &[&str]) {
     let base_path = repo.path().join("base.txt");
     fs::write(&base_path, "base\n").unwrap();
     repo.git_ai(&["checkpoint", "mock_known_human", "base.txt"])
@@ -553,14 +572,22 @@ fn test_lite_mode_does_not_move_working_log_for_fast_forward_merge() {
     repo.sync_daemon();
     assert!(working_log_dir(&repo, &base_tip).exists());
 
-    repo.git(&["merge", "--ff-only", "feature"]).unwrap();
+    repo.git(merge_args).unwrap();
     assert_eq!(
         repo.git(&["rev-parse", "HEAD"]).unwrap().trim(),
         feature_tip
     );
-    assert!(working_log_dir(&repo, &base_tip).exists());
+    repo.sync_daemon();
+    assert!(!working_log_dir(&repo, &base_tip).exists());
+    assert!(working_log_dir(&repo, &feature_tip).exists());
     base.assert_committed_lines(crate::lines!["base".human()]);
     merged.assert_committed_lines(crate::lines!["merged".human()]);
+
+    repo.stage_all_and_commit("commit pending work").unwrap();
+    base.assert_committed_lines(crate::lines!["base".human()]);
+    merged.assert_committed_lines(crate::lines!["merged".human()]);
+    let mut pending = repo.filename("pending.txt");
+    pending.assert_committed_lines(crate::lines!["pending AI".ai()]);
 }
 
 #[test]

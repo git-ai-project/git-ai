@@ -55,6 +55,7 @@ pub fn reduce_family_command_with_ref_snapshot(
         seq: state.applied_seq,
         command: cmd,
         analysis: analysis.clone(),
+        merge_fast_forward: false,
     };
     Ok((applied, analysis))
 }
@@ -71,6 +72,7 @@ pub fn reduce_global_command(
         seq: state.applied_seq,
         command: cmd,
         analysis: analysis.clone(),
+        merge_fast_forward: false,
     };
     Ok((applied, analysis))
 }

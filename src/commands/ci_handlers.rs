@@ -76,7 +76,10 @@ fn handle_ci_github(args: &[String]) {
             match ci_context {
                 Ok(Some(ci_context)) => {
                     tracing::debug!("GitHub CI context: {:?}", ci_context);
-                    match ci_context.run() {
+                    match ci_context.run_with_options(CiRunOptions {
+                        skip_fetch_base: true,
+                        ..Default::default()
+                    }) {
                         Ok(result) => {
                             tracing::debug!("GitHub CI result: {:?}", result);
                             print_ci_result(&result, "GitHub CI");

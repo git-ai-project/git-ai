@@ -227,6 +227,8 @@ pub struct AppliedCommand {
     pub seq: u64,
     pub command: NormalizedCommand,
     pub analysis: AnalysisResult,
+    #[serde(default)]
+    pub merge_fast_forward: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
