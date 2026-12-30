@@ -4,7 +4,11 @@ use crate::git::refs::{
 };
 use crate::{
     error::GitAiError,
-    git::{cli_parser::ParsedGitInvocation, repository::exec_git},
+    git::{
+        cli_parser::ParsedGitInvocation,
+        repo_state::is_valid_git_oid,
+        repository::{exec_git, exec_git_allow_nonzero},
+    },
 };
 
 use super::repository::Repository;
@@ -320,6 +324,7 @@ fn is_missing_remote_notes_ref_error(error: &GitAiError) -> bool {
             || stderr_lower.contains("remote ref does not exist")
             || stderr_lower.contains("not our ref"))
 }
+
 /// Maximum number of fetch-merge-push attempts before giving up.
 /// On busy monorepos, concurrent pushers can cause non-fast-forward rejections
 /// even after a successful merge, so we retry the full cycle.
@@ -335,6 +340,7 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
     }
 
     let mut last_error = None;
+    let mut retried_failed_lock = false;
 
     for attempt in 0..PUSH_NOTES_MAX_ATTEMPTS {
         if attempt > 0 {
@@ -345,26 +351,50 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
             );
         }
 
-        fetch_and_merge_tracking_notes(repository, remote_name);
-
-        // Push notes without force (requires fast-forward)
-        let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
-
-        tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
-
-        match exec_git(&push_args) {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                tracing::debug!("authorship push failed: {}", e);
-                if is_non_fast_forward_error(&e) && attempt + 1 < PUSH_NOTES_MAX_ATTEMPTS {
-                    // Another pusher updated remote notes between our merge and push.
-                    // Retry the full fetch-merge-push cycle.
-                    last_error = Some(e);
-                    continue;
-                }
-                return Err(e);
-            }
+        // The first push may create the remote ref. After a rejection, only
+        // push again if we've actually incorporated the remote notes.
+        if !fetch_and_merge_tracking_notes(repository, remote_name)
+            && let Some(error) = last_error
+        {
+            return Err(error);
         }
+
+        let push_args = build_authorship_push_args(repository.global_args_for_exec(), remote_name);
+        tracing::debug!("pushing authorship refs (no force): {:?}", &push_args);
+        let output = exec_git_allow_nonzero(&push_args)?;
+        if output.status.success() {
+            return Ok(());
+        }
+
+        // --porcelain moves the per-ref rejection from stderr to stdout.
+        // Keep it in the error without copying the remote URL from stdout.
+        let porcelain = String::from_utf8_lossy(&output.stdout);
+        let diagnostics = String::from_utf8_lossy(&output.stderr);
+        let mut stderr = String::new();
+        for line in porcelain.lines().filter(|line| line.starts_with("!\t")) {
+            stderr.push_str(line);
+            stderr.push('\n');
+        }
+        stderr.push_str(&diagnostics);
+        let error = GitAiError::GitCliError {
+            code: output.status.code(),
+            stderr,
+            args: push_args,
+        };
+        tracing::debug!("authorship push failed: {}", error);
+        // A ref rejection exits with 1. A later push URL can fail fatally
+        // without emitting another per-ref status.
+        if output.status.code() != Some(1) {
+            return Err(error);
+        }
+        match classify_notes_push_rejection(&porcelain, &diagnostics) {
+            NotesPushRejection::Race => {}
+            NotesPushRejection::FailedToLock if !retried_failed_lock => {
+                retried_failed_lock = true;
+            }
+            _ => return Err(error),
+        }
+        last_error = Some(error);
     }
 
     Err(last_error
@@ -372,7 +402,8 @@ pub fn push_authorship_notes(repository: &Repository, remote_name: &str) -> Resu
 }
 
 /// Fetch remote notes into a tracking ref and merge into local refs/notes/ai.
-fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
+/// Return whether the remote tip was successfully incorporated.
+fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) -> bool {
     let tracking_ref = tracking_ref_for_remote(remote_name);
     let fetch_args = build_authorship_fetch_args(
         repository.global_args_for_exec(),
@@ -382,15 +413,14 @@ fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
 
     tracing::debug!("pre-push authorship fetch: {:?}", &fetch_args);
 
-    // Fetch is best-effort; if it fails (e.g., no remote notes yet), continue
     if exec_git(&fetch_args).is_err() {
-        return;
+        return false;
     }
 
     let local_notes_ref = "refs/notes/ai";
 
     if !ref_exists(repository, &tracking_ref) {
-        return;
+        return false;
     }
 
     if !ref_exists(repository, local_notes_ref) {
@@ -402,8 +432,9 @@ fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
         );
         if let Err(e) = copy_ref(repository, &tracking_ref, local_notes_ref) {
             tracing::debug!("pre-push notes copy failed: {}", e);
+            return false;
         }
-        return;
+        return true;
     }
 
     // Both exist - merge them
@@ -419,15 +450,105 @@ fn fetch_and_merge_tracking_notes(repository: &Repository, remote_name: &str) {
         // with fanout-level mismatches on older git versions like macOS)
         if let Err(e2) = fallback_merge_notes_ours(repository, &tracking_ref) {
             tracing::debug!("pre-push fallback merge also failed: {}", e2);
+            return false;
         }
+    }
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum NotesPushRejection {
+    /// Another writer moved or created the remote notes ref.
+    Race,
+    /// JGit reports this for a lost race, but also for permanent failures.
+    FailedToLock,
+    /// Another fetch and push may not help.
+    Other,
+}
+
+/// A remote can have multiple push URLs. Require a single unambiguous
+/// rejection of the authorship notes ref before repeating the whole push.
+fn classify_notes_push_rejection(porcelain: &str, diagnostics: &str) -> NotesPushRejection {
+    use NotesPushRejection::{FailedToLock, Other, Race};
+
+    let race_if = |is_race| if is_race { Race } else { Other };
+
+    if porcelain.is_empty() {
+        // Preserve the standalone non-fast-forward error. Never let advice
+        // or a second destination override a per-ref result.
+        let mut lines = diagnostics.lines();
+        return race_if(
+            lines
+                .next()
+                .and_then(|line| line.strip_prefix("error: failed to push refs/notes/ai to '"))
+                .and_then(|rest| rest.strip_suffix("': non-fast-forward"))
+                .is_some_and(|url| !url.is_empty() && !url.contains(['\'', '\r']))
+                && lines.next().is_none(),
+        );
+    }
+
+    let mut updates = porcelain.lines().filter_map(|line| line.split_once('\t'));
+    let Some(("!", update)) = updates.next() else {
+        return Other;
+    };
+    let Some((AI_AUTHORSHIP_PUSH_REFSPEC, status)) = update.split_once('\t') else {
+        return Other;
+    };
+    if updates.next().is_some() {
+        return Other;
+    }
+
+    // Git says "fetch first" when the advertised tip isn't available
+    // locally, and "non-fast-forward" when we already have its object.
+    match status {
+        "[rejected] (fetch first)"
+        | "[rejected] (non-fast-forward)"
+        | "[remote rejected] (fetch first)"
+        | "[remote rejected] (non-fast-forward)"
+        | "[remote rejected] (non-fast forward)"
+        | "[remote rejected] (incorrect old value provided)"
+        | "[remote rejected] (invalid old id sent)"
+        | "[remote rejected] (reference already exists)" => Race,
+        "[remote rejected] (failed to lock)" => FailedToLock,
+        // Older receive-pack versions explain the mismatch on the
+        // sideband. A generic update failure alone can be permanent.
+        "[remote rejected] (failed to update ref)" => {
+            let mut errors = diagnostics
+                .lines()
+                .filter_map(|line| line.strip_prefix("remote: error: "));
+            race_if(
+                errors
+                    .next()
+                    .is_some_and(|detail| is_notes_ref_mismatch(detail.trim_ascii_end()))
+                    && errors.next().is_none(),
+            )
+        }
+        _ => race_if(
+            status
+                .strip_prefix("[remote rejected] (")
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(is_notes_ref_mismatch),
+        ),
     }
 }
 
-fn is_non_fast_forward_error(error: &GitAiError) -> bool {
-    let GitAiError::GitCliError { stderr, .. } = error else {
+fn is_notes_ref_mismatch(detail: &str) -> bool {
+    let Some(reason) = detail.strip_prefix("cannot lock ref 'refs/notes/ai': ") else {
         return false;
     };
-    stderr.contains("non-fast-forward")
+    // Another writer created the ref after we saw a remote without it.
+    if reason == "reference already exists" {
+        return true;
+    }
+    reason
+        .strip_prefix("is at ")
+        .and_then(|rest| rest.split_once(" but expected "))
+        .is_some_and(|(actual, expected)| {
+            is_valid_git_oid(actual)
+                && is_valid_git_oid(expected)
+                && actual.len() == expected.len()
+                && !actual.eq_ignore_ascii_case(expected)
+        })
 }
 
 fn extract_repository_arg_from_args(args: &[String]) -> Option<String> {
@@ -511,8 +632,13 @@ pub(crate) fn build_authorship_fetch_args(
 
 fn build_authorship_push_args(global_args: Vec<String>, remote_name: &str) -> Vec<String> {
     let mut args = with_disabled_hooks(global_args);
+    // Forced colors would split the "error:" prefix of remote diagnostics.
+    args.push("-c".to_string());
+    args.push("color.remote=false".to_string());
     args.push("push".to_string());
-    args.push("--quiet".to_string());
+    // --quiet hides successful updates, making a partial failure across
+    // multiple push URLs look like a single retryable rejection.
+    args.push("--porcelain".to_string());
     args.push("--no-recurse-submodules".to_string());
     args.push("--no-verify".to_string());
     args.push("--no-signed".to_string());
@@ -670,7 +796,176 @@ mod tests {
             args.windows(2)
                 .any(|pair| pair[0] == "-c" && pair[1] == disabled_hooks)
         );
+        assert!(args.contains(&"color.remote=false".to_string()));
         assert!(args.contains(&"push".to_string()));
+    }
+
+    fn is_notes_push_race(porcelain: &str, diagnostics: &str) -> bool {
+        match classify_notes_push_rejection(porcelain, diagnostics) {
+            NotesPushRejection::Race => true,
+            NotesPushRejection::Other => false,
+            NotesPushRejection::FailedToLock => panic!("unexpected lock failure: {porcelain}"),
+        }
+    }
+
+    fn notes_push_status(summary: &str) -> String {
+        format!("!\trefs/notes/ai:refs/notes/ai\t{summary}")
+    }
+
+    #[test]
+    fn notes_push_retries_only_unambiguous_stale_ref_rejections() {
+        for summary in [
+            "[rejected] (fetch first)",
+            "[rejected] (non-fast-forward)",
+            "[remote rejected] (fetch first)",
+            "[remote rejected] (non-fast-forward)",
+            "[remote rejected] (non-fast forward)",
+            "[remote rejected] (incorrect old value provided)",
+            "[remote rejected] (invalid old id sent)",
+            "[remote rejected] (reference already exists)",
+        ] {
+            let output = format!("To origin\r\n{}\r\nDone\r\n", notes_push_status(summary));
+            let diagnostics = "error: failed to push some refs to 'origin'\n\
+                               hint: Updates were rejected because the remote contains work that you do not\n\
+                               hint: have locally.";
+            assert!(is_notes_push_race(&output, diagnostics), "{summary}");
+        }
+
+        let stale = notes_push_status("[rejected] (fetch first)");
+        for output in [
+            format!("remote: {stale}"),
+            format!("{stale}\n{stale}"),
+            format!("{stale}\n=\trefs/notes/ai:refs/notes/ai\t[up to date]"),
+            stale.replace("refs/notes/ai:", "refs/notes/other:"),
+            stale.replace(":refs/notes/ai", ":refs/notes/ai-backup"),
+            notes_push_status("[remote rejected] (pre-receive hook declined)"),
+            notes_push_status("[remote rejected] (policy: non-fast-forward)"),
+            notes_push_status("[remote failure] (fetch first)"),
+        ] {
+            assert!(!is_notes_push_race(&output, ""), "{output}");
+        }
+    }
+
+    #[test]
+    fn notes_push_distinguishes_failed_to_lock_from_a_race() {
+        for (summary, expected) in [
+            (
+                "[remote rejected] (failed to lock)",
+                NotesPushRejection::FailedToLock,
+            ),
+            (
+                "[remote rejected] (policy: failed to lock)",
+                NotesPushRejection::Other,
+            ),
+            ("[rejected] (failed to lock)", NotesPushRejection::Other),
+        ] {
+            let output = notes_push_status(summary);
+            assert_eq!(
+                classify_notes_push_rejection(&output, ""),
+                expected,
+                "{summary}"
+            );
+        }
+    }
+
+    #[test]
+    fn notes_push_preserves_a_standalone_non_fast_forward_error() {
+        let reason =
+            "error: failed to push refs/notes/ai to 'github.com:org/repo.git': non-fast-forward";
+        assert!(is_notes_push_race("", reason));
+        let denied = notes_push_status("[remote rejected] (pre-receive hook declined)");
+        assert!(!is_notes_push_race(&denied, reason));
+        for diagnostic in [
+            reason.replace("refs/notes/ai", "refs/heads/main"),
+            format!("remote: {reason}"),
+            format!("{reason}\n{reason}"),
+            format!("{reason}\nfatal: Authentication failed"),
+        ] {
+            assert!(!is_notes_push_race("", &diagnostic), "{diagnostic}");
+        }
+    }
+
+    #[test]
+    fn notes_push_ignores_unrelated_failures_and_advice() {
+        for diagnostic in [
+            "remote: Invalid username or token.\nfatal: Authentication failed for 'https://github.com/org/repo.git/'",
+            "fatal: unable to access 'https://github.com/org/repo.git/': Could not resolve host: github.com",
+            "fatal: 'origin' does not appear to be a git repository\nfatal: Could not read from remote repository.",
+            "some non-git-cli failure",
+            "hint: fetch first or non-fast-forward",
+        ] {
+            assert!(!is_notes_push_race("", diagnostic), "{diagnostic}");
+        }
+    }
+
+    #[test]
+    fn notes_push_requires_a_specific_mismatched_old_value_for_lock_errors() {
+        let generic = notes_push_status("[remote rejected] (failed to update ref)");
+        for (len, other_len) in [(40, 64), (64, 40)] {
+            let actual = "a".repeat(len);
+            let expected = "b".repeat(len);
+            let other_len = "c".repeat(other_len);
+            for (old, retry) in [
+                (expected.as_str(), true),
+                (actual.as_str(), false),
+                (other_len.as_str(), false),
+                ("unknown", false),
+            ] {
+                let detail =
+                    format!("cannot lock ref 'refs/notes/ai': is at {actual} but expected {old}");
+                let inline = notes_push_status(&format!("[remote rejected] ({detail})"));
+                assert_eq!(is_notes_push_race(&inline, ""), retry, "{inline}");
+
+                // Git 2.31 and 2.39 pad the remote diagnostic on stderr.
+                let sideband = format!(
+                    "remote: error: {detail}        \r\nerror: failed to push some refs to 'origin'\r\n"
+                );
+                assert_eq!(is_notes_push_race(&generic, &sideband), retry, "{sideband}");
+            }
+        }
+    }
+
+    #[test]
+    fn notes_push_retries_a_concurrent_ref_creation() {
+        let generic = notes_push_status("[remote rejected] (failed to update ref)");
+        for (name, retry) in [("refs/notes/ai", true), ("refs/heads/main", false)] {
+            let detail = format!("cannot lock ref '{name}': reference already exists");
+            let inline = notes_push_status(&format!("[remote rejected] ({detail})"));
+            assert_eq!(is_notes_push_race(&inline, ""), retry, "{inline}");
+            let sideband = format!("remote: error: {detail}        \n");
+            assert_eq!(is_notes_push_race(&generic, &sideband), retry, "{sideband}");
+        }
+    }
+
+    #[test]
+    fn notes_push_requires_matching_status_and_remote_diagnostic_on_older_git() {
+        let generic = notes_push_status("[remote rejected] (failed to update ref)");
+        let detail = format!(
+            "cannot lock ref 'refs/notes/ai': is at {} but expected {}",
+            "a".repeat(40),
+            "b".repeat(40)
+        );
+        let remote = format!("remote: error: {detail}");
+        for diagnostic in [
+            String::new(),
+            format!("error: {detail}"),
+            format!("hint: {remote}"),
+            format!("{remote} (permission denied)"),
+            format!("{remote}\nremote: error: access denied"),
+            remote.replace("refs/notes/ai", "refs/heads/main"),
+            "remote: error: cannot lock ref 'refs/notes/ai': File exists".to_owned(),
+        ] {
+            assert!(!is_notes_push_race(&generic, &diagnostic), "{diagnostic}");
+        }
+        for output in [
+            String::new(),
+            generic.replace("refs/notes/ai", "refs/heads/main"),
+            format!("{generic}\n=\trefs/notes/ai:refs/notes/ai\t[up to date]"),
+            notes_push_status("[rejected] (failed to update ref)"),
+            notes_push_status("[remote rejected] (pre-receive hook declined)"),
+        ] {
+            assert!(!is_notes_push_race(&output, &remote), "{output}");
+        }
     }
 
     #[test]
