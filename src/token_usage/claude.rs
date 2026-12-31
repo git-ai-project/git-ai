@@ -150,6 +150,8 @@ fn extract_claude_line(line: &str) -> Vec<UsageEntry> {
     }
 
     let is_sidechain = raw.is_sidechain == Some(true);
+    let mut parent = raw.message.usage;
+    let advisors = split_iteration_usage(line, &mut parent);
     let mut entries = vec![usage_entry(
         raw.message.id.clone(),
         raw.request_id.as_deref(),
@@ -157,11 +159,11 @@ fn extract_claude_line(line: &str) -> Vec<UsageEntry> {
         "",
         ts,
         resolve_model(raw.message.model.as_deref()),
-        &raw.message.usage,
+        &parent,
         raw.cost_usd,
         is_sidechain,
     )];
-    for (index, advisor) in advisor_usages_from_line(line).into_iter().enumerate() {
+    for (index, advisor) in advisors.into_iter().enumerate() {
         // Advisor sub-entries get synthetic ids so they never dedupe against
         // their parent, and their cost is always computed from the advisor
         // model (the parent costUSD does not cover them).
@@ -377,20 +379,53 @@ struct AdvisorUsage {
     usage: RawUsage,
 }
 
-/// Advisor iterations embedded in a usage entry (ccusage
-/// `advisor_usages_from_line`): each becomes its own entry under the advisor
-/// model.
-fn advisor_usages_from_line(line: &str) -> Vec<AdvisorUsage> {
-    if !line.contains(r#""advisor_message""#) {
+/// A parent can report the full cache-write count but only the first
+/// iteration's TTLs. Recover both durations only when the message iterations
+/// agree with the parent count and do not discard any reported duration.
+fn confirmed_cache_creation(
+    parent: &RawUsage,
+    iterations: &[AdvisorIteration],
+) -> Option<RawCacheCreation> {
+    let reported = parent.cache_creation?;
+    let mut sum = RawCacheCreation::default();
+    for iteration in iterations {
+        match iteration.kind.as_str() {
+            "advisor_message" => continue, // accounted for separately
+            "message" => {}
+            _ => return None,
+        }
+        let usage = &iteration.usage;
+        let split = usage.cache_creation?;
+        let short = split.ephemeral_5m_input_tokens;
+        let long = split.ephemeral_1h_input_tokens;
+        if short.checked_add(long)? != usage.cache_creation_input_tokens {
+            return None;
+        }
+        sum.ephemeral_5m_input_tokens = sum.ephemeral_5m_input_tokens.checked_add(short)?;
+        sum.ephemeral_1h_input_tokens = sum.ephemeral_1h_input_tokens.checked_add(long)?;
+    }
+    let short = sum.ephemeral_5m_input_tokens;
+    let long = sum.ephemeral_1h_input_tokens;
+    (short >= reported.ephemeral_5m_input_tokens
+        && long >= reported.ephemeral_1h_input_tokens
+        && short.checked_add(long)? == parent.cache_creation_input_tokens)
+        .then_some(sum)
+}
+
+/// Reuse the advisor parse for cache reconciliation. Most lines need neither.
+fn split_iteration_usage(line: &str, parent: &mut RawUsage) -> Vec<AdvisorUsage> {
+    let partial = parent.cache_creation_tokens() < parent.cache_creation_input_tokens;
+    if !(line.contains(r#""advisor_message""#) || partial && line.contains(r#""iterations""#)) {
         return Vec::new();
     }
     let Ok(envelope) = serde_json::from_str::<AdvisorEnvelope>(line) else {
         return Vec::new();
     };
-    envelope
-        .message
-        .usage
-        .iterations
+    let iterations = envelope.message.usage.iterations;
+    if partial && let Some(split) = confirmed_cache_creation(parent, &iterations) {
+        parent.cache_creation = Some(split);
+    }
+    iterations
         .into_iter()
         .filter_map(|iteration| {
             (iteration.kind == "advisor_message")
@@ -459,6 +494,87 @@ mod tests {
         let entries = extract(line);
         assert_eq!(entries[0].tokens.cache_write, 30);
         assert_eq!(entries[0].cache_write_1h, 20);
+    }
+
+    fn partial_cache_breakdown() -> serde_json::Value {
+        serde_json::json!({
+            "timestamp":"2026-01-01T00:00:00Z", "requestId":"req",
+            "message":{"id":"m","model":"main","usage":{
+                "input_tokens":5,"output_tokens":11,"cache_read_input_tokens":21,
+                "cache_creation_input_tokens":120,
+                "cache_creation":{"ephemeral_1h_input_tokens":100,"ephemeral_5m_input_tokens":0},
+                "iterations":[
+                    {"type":"message","input_tokens":2,"output_tokens":5,
+                     "cache_creation_input_tokens":100,"cache_creation":{"ephemeral_1h_input_tokens":100}},
+                    {"type":"advisor_message","model":"advisor","input_tokens":30,"output_tokens":4,
+                     "cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":7}},
+                    {"type":"message","input_tokens":3,"output_tokens":6,
+                     "cache_creation_input_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":20}}
+                ]
+            }}
+        })
+    }
+
+    #[test]
+    fn recovers_parent_cache_writes_without_counting_advisor_twice() {
+        let entries = extract(&partial_cache_breakdown().to_string());
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].tokens.cache_write, 120);
+        assert_eq!(entries[0].cache_write_1h, 100);
+        assert_eq!(entries[0].tokens.total, 157);
+        assert_eq!(entries[1].entry_key, "m:advisor:0|req");
+        assert_eq!(entries[1].tokens.cache_write, 7);
+        assert_eq!(entries[1].tokens.total, 41);
+    }
+
+    #[test]
+    fn recovers_missing_hour_writes_without_an_advisor() {
+        let mut line = partial_cache_breakdown();
+        let usage = &mut line["message"]["usage"];
+        usage["iterations"].as_array_mut().unwrap().remove(1);
+        usage["cache_creation"] = serde_json::json!({"ephemeral_5m_input_tokens":20});
+        let entries = extract(&line.to_string());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].tokens.cache_write, 120);
+        assert_eq!(entries[0].cache_write_1h, 100);
+    }
+
+    #[test]
+    fn keeps_parent_breakdown_when_iterations_do_not_confirm_it_is_partial() {
+        for case in [
+            "inflated",
+            "missing",
+            "inconsistent",
+            "conflict",
+            "unknown",
+            "overflow",
+        ] {
+            let mut line = partial_cache_breakdown();
+            let usage = &mut line["message"]["usage"];
+            let last = &mut usage["iterations"][2];
+            match case {
+                "inflated" => usage["cache_creation_input_tokens"] = 999.into(),
+                "missing" => {
+                    last.as_object_mut().unwrap().remove("cache_creation");
+                }
+                "inconsistent" => last["cache_creation_input_tokens"] = 21.into(),
+                "conflict" => usage["cache_creation"]["ephemeral_1h_input_tokens"] = 101.into(),
+                "unknown" => last["type"] = "unknown".into(),
+                "overflow" => {
+                    last["cache_creation"]["ephemeral_5m_input_tokens"] = u64::MAX.into();
+                    last["cache_creation_input_tokens"] = u64::MAX.into();
+                    usage["cache_creation_input_tokens"] = u64::MAX.into();
+                }
+                _ => unreachable!(),
+            }
+            let entries = extract(&line.to_string());
+            assert_eq!(
+                entries[0].tokens.cache_write,
+                if case == "conflict" { 101 } else { 100 },
+                "{case}"
+            );
+            assert_eq!(entries[1].tokens.cache_write, 7, "{case}");
+        }
     }
 
     #[test]
